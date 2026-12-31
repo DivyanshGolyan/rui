@@ -15,8 +15,6 @@ const Offered = records.Offered;
 const Description = records.Description;
 const max_name_bytes = records.max_name_bytes;
 const record = records.record;
-const bash_record = records.bash_record;
-const start_agent_record = records.start_agent_record;
 
 pub const max_bash_description_bytes = 100;
 
@@ -84,7 +82,8 @@ pub const CallFacts = struct {
 
     pub fn lineSource(self: *const CallFacts) LineSource {
         if (self.tool) |*tool| {
-            const runner = records.runnerOf(tool);
+            const runner = records.runnerOf(tool) orelse return .none;
+            if (tool.owner == .rui and records.storedRunner(tool.name) == null) return .{ .text = tool.name };
             if (runner == .imported) return .{ .text = tool.name };
             if (runner.takesForeignArguments()) return if (self.invalid_json_arguments) .{ .text = tool.name } else .{ .description = tool.name };
         }
@@ -128,13 +127,13 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
         while (length < name_length) : (length += 1) name[length] = (try name_source.next()) orelse break;
     }
     const complete = name_length <= name.len and length == name_length and try name_source.next() == null;
-    const named = complete and std.mem.eql(u8, name[0..length], bash_record.name);
+    const named = complete and std.mem.eql(u8, name[0..length], @tagName(Tool.bash));
     const core = if (complete) records.coreTool(name[0..length]) else null;
     const finding = core == .find_tools;
     const skill = core == .skill;
     const transcript = core == .read_transcript;
     const messaging = core == .message_agent;
-    const provider = if (complete) if (records.builtIn(name[0..length])) |builtin| record(builtin).owner == .provider else false else false;
+    const provider = complete and std.mem.eql(u8, name[0..length], records.web_search_record.name);
     const tool = if (complete) offered.function(name[0..length]) else null;
     const removed = tool == null and complete and !provider and offered.wasWithdrawn(name[0..length]);
     var discard: Discard = .{};
@@ -277,7 +276,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
 }
 
 pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
-    if (facts.tool == null) return .unknown_tool;
+    if (facts.tool == null or records.runnerOf(&facts.tool.?) == null) return .unknown_tool;
     if (facts.cut_off) return .invalid_arguments;
     if (facts.read_image == false or facts.github_pr_watch == false or facts.timer == false) return .invalid_arguments;
     if (facts.invalid_json_arguments) return .invalid_arguments;

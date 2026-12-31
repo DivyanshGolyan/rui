@@ -213,7 +213,7 @@ pub const Closing = struct {
 const SessionRef = @FieldType(@FieldType(store.ConfigureReply, "accepted"), "session");
 const protocol = @import("protocol.zig");
 const action_read = @import("action_read.zig");
-const read_image = @import("server_read_image.zig");
+const read_image = @import("product").bundled.image;
 const chosen: std.Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = 1_000 * std.time.ns_per_ms }, .clock = .awake };
 
 const Fixture = struct {
@@ -349,7 +349,7 @@ test "EXR-95 full custody leaves the call ready" {
     var fx: Fixture = undefined;
     try fx.open();
     defer fx.close();
-    var local: @import("server_hosted_actions.zig").Local = .{};
+    var local: @import("product").bundled.hosted.Local = .{};
     var held: [fx.records.len]execution.CustodyToken = undefined;
     for (&held) |*token| token.* = fx.custody.reserve().?;
     try local.admit(.read_image, fx.parts(), fx.results(), fx.selected, &fx.unit, &.{});

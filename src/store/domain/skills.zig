@@ -525,8 +525,7 @@ pub const SettleTool = struct {
 
     pub fn step(t: *SettleTool, r: *transition.Round(SettleTool), ran: ?rounds.At) !transition.Next(SettleTool) {
         const at = ran orelse {
-            const names: action_domain.CoreNames = .of();
-            r.read(action_domain.core_facts, names.call(&t.input.binding), &t.facts);
+            r.read(action_domain.core_facts, action_domain.callArgs(&t.input.binding), &t.facts);
             return .{ .round = .facts };
         };
         switch (at) {

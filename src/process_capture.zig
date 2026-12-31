@@ -1,7 +1,7 @@
 const std = @import("std");
 const process = @import("os/process.zig");
 const ChildObservation = extern struct { kind: c_int, value: c_int };
-extern fn rui_bash_observe(pid: c_int, observation: *ChildObservation) c_int;
+extern fn rui_process_observe(pid: c_int, observation: *ChildObservation) c_int;
 pub const Cancel = *const std.atomic.Value(bool);
 pub const Deadline = std.Io.Clock.Timestamp;
 const rules = @import("helper_capture.zig");
@@ -60,7 +60,7 @@ pub fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []
     while (true) {
         try checkHelper(io, deadline, cancel, clock);
         var observation: ChildObservation = undefined;
-        const observed = rui_bash_observe(child.id.?, &observation);
+        const observed = rui_process_observe(child.id.?, &observation);
         if (observed < 0) {
             // POSIX: ECHILD means the child was already reaped, and its group ID
             // may since have been recycled.

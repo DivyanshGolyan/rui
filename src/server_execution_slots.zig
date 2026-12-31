@@ -1,3 +1,4 @@
+const bundled = @import("build_options").bundled_tools;
 const Slots = @This();
 
 table: SlotTable = .{},
@@ -12,7 +13,7 @@ const pause = @import("testing/pause.zig");
 const connection = @import("connection.zig");
 const server_mcp = @import("server_mcp.zig");
 const action_attempt = @import("action_attempt.zig");
-const bash = @import("bash.zig");
+const bash = @import("product").bundled.bash;
 const bash_lanes = @import("bash_lanes.zig");
 const change_ring = @import("change_ring.zig");
 const execution = @import("execution.zig");
@@ -81,7 +82,7 @@ pub fn status(self: *const Slots) Status {
         .len = self.table.entries().len,
         .preparing = self.table.count(.model_preparing) + auth,
         .authenticating = auth != 0,
-        .bash_open = preparing_bash < store_module.cohort_max,
+        .bash_open = bundled and preparing_bash < store_module.cohort_max,
         .has_bash = preparing_bash + self.table.count(.bash) + self.table.count(.bash_quiet) != 0,
         .has_transport = self.table.count(.launching) + self.table.count(.provider) != 0,
     };
@@ -117,7 +118,7 @@ pub fn finishingBash(self: *const Slots, index: usize, observed: std.Io.Clock.Ti
     const entries = self.table.entries();
     if (index >= entries.len) return false;
     const slot = &entries[index].slot;
-    return slot.* == .bash and slot.bash.execution.defersBackground(observed);
+    return bundled and slot.* == .bash and slot.bash.execution.defersBackground(observed);
 }
 
 pub fn take(self: *Slots) ?execution.CustodyToken {
@@ -175,7 +176,7 @@ const NamedScratchSlot = struct {
 const BashSlot = struct {
     completed: ?Completed = null,
     attempt: action_attempt.Attempt,
-    execution: *bash.Execution,
+    execution: *if (bundled) bash.Execution else opaque {},
     stop_accepted: bool = false,
     gate: pause.Gate = if (pause.Gate == void) {} else .unpassed,
     delivery: union(enum) {
@@ -191,7 +192,7 @@ const BashSlot = struct {
 const BashPreparedCleanupSlot = struct {
     binding: store_module.ActionAttemptBinding,
     closing: action_attempt.Closing,
-    cleanup: bash.PreparedCleanup,
+    cleanup: if (bundled) bash.PreparedCleanup else void,
 };
 
 const BashPreparingSlot = struct {
@@ -299,7 +300,7 @@ fn shelfOf(slot: *const ExecutionSlot) Shelf {
         .model_failure_preparing => .model_failure_preparing,
         .provider => |*active| if (active.awaiting_sync != null) .launching else .provider,
         .bash_preparing => .bash_preparing,
-        .bash => |*active| if (active.execution.awaitsEvents()) .bash_quiet else .bash,
+        .bash => |*active| if (bundled and active.execution.awaitsEvents()) .bash_quiet else .bash,
         .bash_prepared_cleanup => .bash_prepared_cleanup,
         .named_scratch => .named_scratch,
     };
@@ -307,7 +308,7 @@ fn shelfOf(slot: *const ExecutionSlot) Shelf {
 
 pub fn testExecution(leader: std.process.Child.Id, started: std.Io.Clock.Timestamp, timeout_ms: u64, exit_watch: ?std.posix.fd_t) bash.Execution {
     comptime std.debug.assert(@import("builtin").is_test);
-    var lifecycle: @import("BashLifecycle.zig") = .start(started, timeout_ms);
+    var lifecycle: @import("product").bundled.BashLifecycle = .start(started, timeout_ms);
     for ([_]@TypeOf(lifecycle).Stream{ .stdout, .stderr }) |stream| _ = lifecycle.apply(.{ .pipe = .{ .stream = stream, .read = .end, .at = started } });
     return .{
         .lifecycle = lifecycle,
@@ -850,7 +851,7 @@ pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, shared: anytype)
             self.release(slot, shared);
             return .dropped_transfer;
         },
-        .stop_bash => if (!slot.bash.execution.retired()) {
+        .stop_bash => if (bundled and !slot.bash.execution.retired()) {
             self.changeBash(slot, bash.Execution.requestInfrastructureShutdown, .{std.Io.Clock.Timestamp.now(shared.io, .awake)});
         },
     }

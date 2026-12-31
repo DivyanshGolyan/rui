@@ -2097,7 +2097,7 @@ test "store.mysql cross home guarded peer delivery refuses a replaced birth or f
         homes.attach(&db);
         {
             defer homes.detach();
-            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files.capture = Failure.bind;
+            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files.?.capture = Failure.bind;
             while (try homes.sweep()) {}
         }
         try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{two.slice()}));

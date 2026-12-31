@@ -7,7 +7,9 @@ const ReasoningEffort = catalog.ReasoningEffort;
 pub fn offered(facts: []const catalog.Entry, protocols: provider_route.Protocols, model: []const u8) catalog.Efforts {
     var efforts: catalog.Efforts = .empty;
     for (std.enums.values(ReasoningEffort)) |effort| {
-        if (capability.admitsReasoningEffort(facts, protocols.creation(model, effort), model, effort)) efforts.insert(effort);
+        const codec = protocols.creation(model, effort);
+        if (protocols.formats != null and codec == null) continue;
+        if (capability.admitsReasoningEffort(facts, codec, model, effort)) efforts.insert(effort);
     }
     return efforts;
 }
@@ -37,7 +39,9 @@ test "the offered efforts use only the supplied facts and creation protocol" {
     try std.testing.expect(!limited.contains(.high));
     try std.testing.expect(!limited.contains(.persistent));
     const plan = offered(&custom, .ofProvider(.chatgpt), id);
-    try std.testing.expect(plan.contains(.persistent));
+    try std.testing.expectEqual(@import("build_options").bundled_tools, plan.contains(.persistent));
+    const hosted = offered(&custom, provider_route.builtIns(.endpoint).protocols("openai"), id);
+    try std.testing.expect(hosted.contains(.persistent));
     try std.testing.expect(!plan.contains(.high));
     const unknown = offered(&.{}, .{ .formats = .{ .fixed = .{ .codec = .@"open-responses/1", .web_search = false } } }, id);
     try std.testing.expect(unknown.contains(.high));

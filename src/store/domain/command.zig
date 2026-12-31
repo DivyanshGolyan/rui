@@ -965,8 +965,7 @@ pub const SendAgentMessage = struct {
         const at = ran orelse {
             t.outcome = .ofBytes(t.input.message, false);
             content_domain.lookup(r, &t.outcome);
-            const names: action_domain.CoreNames = .of();
-            r.read(action_domain.sending_facts, names.call(&t.input.binding), &t.facts);
+            r.read(action_domain.sending_facts, action_domain.callArgs(&t.input.binding), &t.facts);
             return .{ .round = .facts };
         };
         const caller = t.facts orelse return error.StaleActionAttemptBinding;
@@ -1774,8 +1773,7 @@ pub const StartAgent = struct {
         const binding = &t.input.binding;
         const configuration = t.input.configuration;
         t.key = startAgentKey(&t.key_buffer, binding.action_id);
-        const names: action_domain.CoreNames = .of();
-        r.read(action_domain.core_facts, names.call(binding), &t.facts);
+        r.read(action_domain.core_facts, action_domain.callArgs(binding), &t.facts);
         t.later = .{ .taken = undefined };
 
         configuration.parent.state = .value;
@@ -2306,8 +2304,7 @@ pub const ResolveCoreCall = struct {
     pub fn step(t: *ResolveCoreCall, r: *transition.Round(ResolveCoreCall), ran: ?rounds.At) !transition.Next(ResolveCoreCall) {
         const binding = t.input.binding;
         if (ran == null) {
-            const names: action_domain.CoreNames = .of();
-            r.read(action_domain.core_facts, names.call(&t.input.binding), &t.facts);
+            r.read(action_domain.core_facts, action_domain.callArgs(&t.input.binding), &t.facts);
             t.outcome = .ofBytes(t.input.result, false);
             content_domain.lookup(r, &t.outcome);
             return .{ .round = .facts };

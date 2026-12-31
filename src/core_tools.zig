@@ -11,10 +11,10 @@ pub const max_preset_name_bytes = @import("preset_value.zig").max_preset_name_by
 pub const validPresetName = @import("preset_value.zig").validPresetName;
 
 pub const message_agent_max_text_bytes = @import("tool_record.zig").message_agent_max_text_bytes;
-pub const message_agent_description = @import("tool_record.zig").message_agent_description;
-pub const message_agent_schema = @import("tool_record.zig").message_agent_schema;
-pub const find_tools_description = @import("tool_record.zig").find_tools_description;
-pub const find_tools_schema = @import("tool_record.zig").find_tools_schema;
+pub const message_agent_description = @import("tool_record.zig").catalog.message_agent_description;
+pub const message_agent_schema = @import("tool_record.zig").catalog.message_agent_schema;
+pub const find_tools_description = @import("tool_record.zig").catalog.find_tools_description;
+pub const find_tools_schema = @import("tool_record.zig").catalog.find_tools_schema;
 
 pub const find_tools_max_word_bytes = 64;
 pub const find_tools_max_argument_bytes = 4096;
@@ -110,8 +110,8 @@ fn canonicalActionNumber(text: []const u8) ?u64 {
 
 pub const read_transcript_max_argument_bytes = 4096;
 
-pub const read_transcript_description = @import("tool_record.zig").read_transcript_description;
-pub const read_transcript_schema = @import("tool_record.zig").read_transcript_schema;
+pub const read_transcript_description = @import("tool_record.zig").catalog.read_transcript_description;
+pub const read_transcript_schema = @import("tool_record.zig").catalog.read_transcript_schema;
 
 pub const TranscriptAddress = struct { position: u64, ordinal: ?u64 = null };
 pub const ReadTranscriptCheck = StartAgentCheck;
@@ -226,8 +226,8 @@ pub fn checkReadTranscript(arena: std.mem.Allocator, bytes: []const u8, out: *Re
 
 pub const start_agent_max_argument_bytes = 6 * message_agent_max_text_bytes + 16 * 1024;
 
-pub const start_agent_description = @import("tool_record.zig").start_agent_description;
-pub const start_agent_schema = @import("tool_record.zig").start_agent_schema;
+pub const start_agent_description = @import("tool_record.zig").catalog.start_agent_description;
+pub const start_agent_schema = @import("tool_record.zig").catalog.start_agent_schema;
 
 pub const StartAgent = struct {
     task: []const u8,
@@ -1077,8 +1077,8 @@ test "start_agent presets cannot supply workspace even with overrides" {
     }
 }
 
-pub const skill_description = @import("tool_record.zig").skill_description;
-pub const skill_schema = @import("tool_record.zig").skill_schema;
+pub const skill_description = @import("tool_record.zig").catalog.skill_description;
+pub const skill_schema = @import("tool_record.zig").catalog.skill_schema;
 
 pub const skill_max_argument_bytes = 4096;
 
@@ -1172,7 +1172,7 @@ test "start_agent declares and accepts every Session start effort in both fields
     const arena = memory.allocator();
     const cli = @import("cli_args.zig").Command.session_start.definition();
     const choices = cli.optionNamed("reasoning-effort").?.choices.?;
-    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, @import("tool_record.zig").start_agent_record.input_schema, .{});
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, @import("tool_record.zig").catalog.start_agent_record.input_schema, .{});
     const spec = schema.object.get("properties").?.object.get("spec").?.object.get("properties").?.object;
     const direct = spec.get("effort").?.object.get("enum").?.array.items;
     const preferred = spec.get("preferences").?.object.get("properties").?.object.get("reasoning_effort").?.object.get("enum").?.array.items;

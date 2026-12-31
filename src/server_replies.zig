@@ -312,13 +312,14 @@ pub const Client = struct {
                 if (client.preset.?.rejection != null) return client.saveConfigure(replies, null);
             }
         }
-        switch (skill_owner.configureStep(original, &client.configuration.configuration, result)) {
+        const guidance = skill_owner.host orelse return client.saveConfigure(replies, null);
+        switch (guidance.configureStep(original, &client.configuration.configuration, result)) {
             .read => |read| return request.submitRead(read),
             .unknown => return client.unknownSession(replies),
-            .capture => |workspace| return client.saveConfigure(replies, try skill_owner.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home)),
+            .capture => |workspace| return client.saveConfigure(replies, try guidance.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home)),
             .reload => {
                 client.reload = try alloc.create(store_module.CapturedSkill);
-                client.reload.?.* = try skill_owner.reloadCatalog(alloc, replies.allocator, replies.io, result.skills.workspace.slice(), replies.bash_home);
+                client.reload.?.* = try guidance.reloadCatalog(alloc, replies.allocator, replies.io, result.skills.workspace.slice(), replies.bash_home);
                 if (client.reload.?.* == .reload) return request.submitRead(.{ .latest = session });
             },
             .latest => client.reload.?.reload.agents_md = try agents_md.changedSince(alloc, replies.allocator, replies.io, result.latest),
@@ -2400,7 +2401,37 @@ fn orderedMessage(case: *const store_module.testing.Case) !void {
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
     var replies = testing_parts.startReplies(&host, &execution_state);
-    const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
+    const bundled = @import("build_options").bundled_tools;
+    const Probe = struct {
+        threadlocal var accessed: bool = false;
+
+        fn realPath(context: ?*anyopaque, dir: std.Io.Dir, path: []const u8, out: []u8) std.Io.Dir.RealPathFileError!usize {
+            accessed = true;
+            return std.testing.io.vtable.dirRealPathFile(context, dir, path, out);
+        }
+
+        fn openDir(context: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            accessed = true;
+            return std.testing.io.vtable.dirOpenDir(context, dir, path, options);
+        }
+
+        fn stat(context: ?*anyopaque, opened: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            accessed = true;
+            return std.testing.io.vtable.fileStat(context, opened);
+        }
+    };
+    Probe.accessed = false;
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirRealPathFile = Probe.realPath;
+    vtable.dirOpenDir = Probe.openDir;
+    vtable.fileStat = Probe.stat;
+    replies.io.vtable = &vtable;
+    var suggestions = try replies.readSkillSuggestions(std.testing.allocator, .{ .workspace = root }, "");
+    defer suggestions.deinit(std.testing.allocator);
+    const expected: u64 = @intFromBool(bundled);
+    try std.testing.expectEqual(expected, suggestions.total);
+    var configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
+    configure.configuration.tools = try .of(&.{});
     const session, const configured = try configureForTest(&replies, &configure);
     try std.testing.expect(configured.result == .accepted);
     var used: std.atomic.Value(u64) = .init(0);
@@ -2442,22 +2473,43 @@ fn orderedMessage(case: *const store_module.testing.Case) !void {
     var observed: store_module.Observed = undefined;
     try storage.observeCommand(request.message.key.slice(), null, &observed);
     try std.testing.expectEqualDeep(@import("content_value.zig").Available{ .value = content }, observed.full.observation.kind.message.?.content);
+    const text = "first /demo";
+    const digest = protocol.contentDigest(text);
+    var create: wire_request.Request = .{ .message = .{
+        .configuration = configure.configuration,
+        .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = digest },
+    } };
+    try create.message.key.set("parts-host-create");
+    try create.message.store.set(root);
+    const captures = "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'";
+    for ([_]bool{ false, true }) |replayed| {
+        const created, const answer = try testing_parts.mutation(&replies, &create, null, .{ .message = .{ .bytes = text.len, .digest = digest, .creates_session = true } });
+        try std.testing.expect(answer.result == .accepted);
+        try std.testing.expectEqual(replayed, answer.replayed);
+        try std.testing.expectEqual(expected, try store_module.testing.queryU64(&storage, captures, .{created.slice()}));
+    }
     try tmp.dir.deleteFile(std.testing.io, file);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "edited" });
+    _, const configure_replay = try configureForTest(&replies, &configure);
+    try std.testing.expect(configure_replay.replayed);
     _, const replay = try testing_parts.mutation(&replies, &request, loan, target);
     try std.testing.expect(replay.replayed);
     try std.testing.expectEqual(accepted.result.accepted.message.admission, replay.result.accepted.message.admission);
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{session.slice()}));
-    const captures = "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'";
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+    try std.testing.expectEqual(expected, try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{session.slice()}));
+    try std.testing.expectEqual(expected, try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
     var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
     try reload.key.set("parts-host-reload");
     for ([_]bool{ false, true }) |replayed| {
         _, const answer = try configureForTest(&replies, &reload);
         try std.testing.expectEqual(replayed, answer.replayed);
+        if (!bundled) {
+            try std.testing.expectEqualStrings("skills_unavailable", answer.result.rejected.slice());
+            continue;
+        }
         try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
         try std.testing.expectEqual(@as(u64, 2), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
     }
+    try std.testing.expectEqual(bundled, Probe.accessed);
 }
 
 pub const MutationWitness = struct {

@@ -149,6 +149,7 @@ const cores = .{
     .{ "BashLifecycle.zig", @import("BashLifecycle.zig") },
     .{ "bounded.zig", @import("bounded.zig") },
     .{ "built_in_tool.zig", @import("built_in_tool.zig") },
+    .{ "bundled_records.zig", @import("bundled_records.zig") },
     .{ "byte_size.zig", @import("byte_size.zig") },
     .{ "call_classification.zig", @import("call_classification.zig") },
     .{ "caller_error.zig", @import("caller_error.zig") },

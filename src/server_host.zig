@@ -1,3 +1,4 @@
+const bundled = @import("build_options").bundled_tools;
 const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const connection = @import("connection.zig");
@@ -9,7 +10,7 @@ const core_tools = @import("core_tools.zig");
 const TestObservation = @import("TestObservation.zig");
 const HostDiagnostics = @import("HostDiagnostics.zig");
 const trace_native = @import("posix");
-const bash = @import("bash.zig");
+const bash = @import("product").bundled.bash;
 const environment = @import("environment.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const model_adapter = @import("model_adapter.zig");
@@ -26,6 +27,22 @@ const store_module = @import("store.zig");
 const stderr = @import("stderr.zig");
 const host_drain = @import("host_drain.zig");
 const host_settings = @import("host_settings.zig");
+
+pub const LocalTools = struct {
+    facts: if (bundled) environment.HostFacts else void,
+
+    pub fn init(io: std.Io, allocator: std.mem.Allocator, home_path: ?[]const u8) !LocalTools {
+        return .{ .facts = if (bundled) try bash.readHostFacts(io, allocator, home_path) else {} };
+    }
+
+    pub fn deinit(self: LocalTools, allocator: std.mem.Allocator) void {
+        if (bundled) bash.freeHostFacts(allocator, self.facts);
+    }
+
+    pub fn home(self: LocalTools) ?[]const u8 {
+        return if (bundled) self.facts.home else null;
+    }
+};
 
 pub const default_bash_timeout_ms = @import("host_settings.zig").default_bash_timeout_ms;
 pub const default_bash_path = @import("host_settings.zig").default_bash_path;
@@ -47,7 +64,7 @@ pub const Limits = struct {
 
 pub const Hooks = struct {
     failures: std.EnumSet(Failure) = .empty,
-    bash_lifecycle: bash.LifecycleFault = .none,
+    bash_lifecycle: if (bundled) bash.LifecycleFault else enum { none } = .none,
     pauses: std.EnumArray(std.meta.Tag(Pause), Hold) = .initFill(.{}),
     bash_reclaim_gate_path: ?[]const u8 = null,
     retry_recovery_gate_path: ?[]const u8 = null,
@@ -134,7 +151,7 @@ pub const Hooks = struct {
     }
 
     pub fn inject(self: *Hooks, name: []const u8) error{UnknownFault}!void {
-        if (std.mem.startsWith(u8, name, "bash-")) {
+        if (bundled and std.mem.startsWith(u8, name, "bash-")) {
             if (fromOptionName(bash.LifecycleFault, name["bash-".len..])) |lifecycle| if (lifecycle != .none) {
                 self.bash_lifecycle = lifecycle;
                 return;

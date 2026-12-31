@@ -109,7 +109,7 @@ pub const Stop = struct {
         };
         const at = ran orelse {
             switch (t.input.source) {
-                .model => |*m| r.read(action.core_facts, action.CoreNames.of().call(&m.binding), &t.source),
+                .model => |*m| r.read(action.core_facts, action.callArgs(&m.binding), &t.source),
                 .command => |c| {
                     r.resetDeclarations();
                     try command.lookupMutation(r, c.key.slice(), &t.saved);

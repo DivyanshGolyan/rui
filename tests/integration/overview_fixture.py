@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from functools import partial
 import json
 import os
 import shutil
@@ -6,7 +7,7 @@ import subprocess
 
 import model_fixture as fixture
 import codex_fixture
-from host_process import dispose_all, screen_fixture_root, stop_process
+from host_process import dispose_all, screen_fixture_root, stop_host_cleanly, stop_process
 
 
 class World:
@@ -29,13 +30,19 @@ class World:
                 store_setup(self)
             self.endpoint = endpoint_factory([], responses_by_input or {})
             self.endpoint.start()
-            start_host = host_factory or fixture.start_host
-            self.host = start_host(self.store, f"http://127.0.0.1:{self.endpoint.server_port}/responses",
-                                   *host_options, call_ceiling=call_ceiling)
+            self._start_host = partial(host_factory or fixture.start_host, self.store,
+                                       f"http://127.0.0.1:{self.endpoint.server_port}/responses",
+                                       *host_options, call_ceiling=call_ceiling)
+            self.host = self._start_host()
             self.run("defaults", "configure", "--store", self.store, "--connection", "codex", "--model", "gpt-6-luna")
         except BaseException:
             self.close()
             raise
+
+    def restart(self):
+        stop_host_cleanly(self.host)
+        self.host = None
+        self.host = self._start_host()
 
     def close(self):
         dispose_all(lambda: stop_process(self.host, timeout=5) if self.host is not None else None,

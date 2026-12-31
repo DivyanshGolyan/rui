@@ -4,9 +4,9 @@ const c = std.c;
 const process = @import("../os/process.zig");
 
 const Observation = extern struct { kind: c_int, value: c_int };
-extern fn rui_bash_observe(posix.pid_t, *Observation) c_int;
-extern fn rui_bash_group_holds_only(posix.pid_t, posix.pid_t) c_int;
-extern fn rui_bash_pipe_queued_bytes(posix.fd_t, *u64) c_int;
+extern fn rui_process_observe(posix.pid_t, *Observation) c_int;
+extern fn rui_process_group_holds_only(posix.pid_t, posix.pid_t) c_int;
+extern fn rui_process_pipe_queued_bytes(posix.fd_t, *u64) c_int;
 
 extern fn rui_stdio_spawn(
     argv: [*:null]const ?[*:0]const u8,
@@ -181,7 +181,7 @@ pub const Child = struct {
     fn snapshotOutput(self: *Child, now_ms: u64) Tail {
         var queued: u64 = undefined;
         const output = self.fds[@backingInt(Stream.output)];
-        const remaining = if (rui_bash_pipe_queued_bytes(output, &queued) == 0) @as(usize, @intCast(queued)) else tail_fallback_bytes;
+        const remaining = if (rui_process_pipe_queued_bytes(output, &queued) == 0) @as(usize, @intCast(queued)) else tail_fallback_bytes;
         self.close(.input);
         return .{ .remaining = remaining, .deadline_ms = now_ms +| shutdown_grace_ms };
     }
@@ -206,7 +206,7 @@ pub const Child = struct {
     fn exited(self: *Child) bool {
         const pid = self.pid orelse return true;
         var observation: Observation = undefined;
-        const result = rui_bash_observe(pid, &observation);
+        const result = rui_process_observe(pid, &observation);
         if (result == -@as(c_int, @backingInt(posix.E.CHILD))) self.pid = null;
         return result > 0 or self.pid == null;
     }
@@ -215,7 +215,7 @@ pub const Child = struct {
         if (!self.exited()) return false;
         const pid = self.pid orelse return true;
         // POSIX: the unreaped leader reserves its PID and the group's ID.
-        if (!escalated and rui_bash_group_holds_only(pid, pid) != 1) return false;
+        if (!escalated and rui_process_group_holds_only(pid, pid) != 1) return false;
         const result = c.waitpid(pid, null, c.W.NOHANG);
         if (result == pid or (result < 0 and posix.errno(result) == .CHILD)) self.pid = null;
         return self.pid == null;

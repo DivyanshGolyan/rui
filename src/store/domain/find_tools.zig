@@ -206,8 +206,7 @@ pub const FindTools = struct {
         t.key = try std.fmt.allocPrint(t.input.arena, "rui.core/find_tools/{d}", .{binding.action_id});
         t.early = .{ .saved = undefined };
         command.lookupCommand(r, t.key, &t.early.saved);
-        const names: action.CoreNames = .of();
-        r.read(action.core_facts, names.call(&t.input.binding), &t.facts);
+        r.read(action.core_facts, action.callArgs(&t.input.binding), &t.facts);
         return .{ .round = .facts };
     }
 

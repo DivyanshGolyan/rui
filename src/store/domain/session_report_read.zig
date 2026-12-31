@@ -819,6 +819,7 @@ fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[
     if (row.tool_owner) |owner| {
         const record: tool_defs.Record = .{ .name = tool, .owner = owner, .server = server orelse return error.CorruptStore };
         if (!record.validMetadata()) return error.CorruptStore;
+        if (owner == .rui) return .{ .name = tool, .server = null, .built_in = tool_defs.storedBuiltIn(&content_string.digest(tool)) };
         if (tool_defs.ownerRunner(owner)) |runner| switch (runner) {
             .app, .mcp => return .{ .name = tool, .server = if (runner == .mcp) server else null, .built_in = null },
             else => return error.CorruptStore,
@@ -854,7 +855,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
     if (row.permission_mode == 1 and !row.authorized) return error.CorruptStore;
     const tool = try reportedTool(row);
-    const core = if (tool.built_in) |built_in| !tool_defs.asksFirst(built_in) else false;
+    const core = if (tool.built_in) |built_in| !(tool_defs.storedAsksFirst(built_in.name) orelse return error.CorruptStore) else false;
     if (core and !row.authorized) return error.CorruptStore;
     return .{
         .unresolved_actions = .{

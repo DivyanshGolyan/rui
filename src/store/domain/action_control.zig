@@ -24,10 +24,10 @@ pub const target = rsql.Read(.{
 const facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id," ++
-        "action.session_ref=?2 AS matches,action.background_position,action.acceptance_position," ++ action_domain.coreCallSql(3) ++ " AS core_tool," ++
+        "action.session_ref=?2 AS matches,action.background_position,action.acceptance_position," ++ action_domain.runnerCallSql(.core) ++ " AS core_tool," ++
         rules.render(action_domain.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE action.action_id=?1",
-    .Args = action_domain.CoreNames.Args(struct { action_id: u64, session: []const u8 }),
+    .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
         parent_operation_id: rsql.Positive,
@@ -135,7 +135,7 @@ pub const Control = struct {
             try command_domain.lookupMutation(r, request.key.slice(), &t.saved);
             if (t.input.source == .command and session_id.valid(request.session.slice())) r.read(target, .{ .session = request.session.slice() }, &t.receiver);
             if (validId(request.action_id)) {
-                r.read(facts, action_domain.CoreNames.of().args(.{ .action_id = request.action_id, .session = request.session.slice() }), &t.action);
+                r.read(facts, .{ .action_id = request.action_id, .session = request.session.slice() }, &t.action);
                 t.text = action_receipt.format(request.action_id, &t.input.scratch.receipt);
                 t.content = .ofBytes(t.text, false);
                 content_domain.lookup(r, &t.content);

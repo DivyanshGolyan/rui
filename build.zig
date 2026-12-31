@@ -62,6 +62,7 @@ pub fn build(b: *std.Build) void {
         b.step("ci-export-linux-transport", "Pack the pinned Linux transport libraries").dependOn(&pack.step);
     }
 
+    product.bundled_tools = b.option(bool, "bundled-tools", "Include the bundled Host tools") orelse true;
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const split_release_host = b.option(bool, "split-release-host", "Compile the serving Host separately in the native release") orelse false;
     const split_release_target = (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) or
@@ -75,6 +76,12 @@ pub fn build(b: *std.Build) void {
     else
         product.addRui(b, target, optimize, "rui", pinned_transport);
     b.installArtifact(rui);
+    if (!product.bundled_tools) {
+        const empty = b.addSystemCommand(&.{ "python3", "-B" });
+        empty.addFileArg(b.path("tests/integration/empty_install.py"));
+        empty.addArtifactArg(rui);
+        b.step("empty-install", "Run a conversation, compaction and restart without bundled tools").dependOn(&empty.step);
+    }
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
 
     const test_filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain this text (repeatable)") orelse &.{};

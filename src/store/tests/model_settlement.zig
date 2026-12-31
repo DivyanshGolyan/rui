@@ -172,6 +172,106 @@ test "call classification uses the proposing Operation frozen tool set" {
     }.run);
 }
 
+test "a frozen local call cannot launch inline after the installation is withdrawn during retry" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "retry-local-config");
+            try submitTestMessage(&storage, &tmp, "retry-input", "retry-message", session.slice(), "retry");
+            const original = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(original, .{ .unanswered = .{
+                .code = "provider_transport_failure",
+                .report = .ofMessage("connection refused"),
+            } }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+            try store_testing.exec(&storage, "UPDATE store SET host_tool_set_id=NULL", .{});
+            const retry = (try admitRetryForTesting(&storage)).?.permit.binding;
+            try std.testing.expectEqual(original.operation_id, retry.operation_id);
+            try std.testing.expectEqual(original.attempt_ordinal + 1, retry.attempt_ordinal);
+            const capacity = action_domain.Capacity.fromFree(1, false);
+            storage.testingLane().ready.distrust();
+            _ = try storage.dispatchWork(false, capacity);
+            var input: action_domain.ActionExecutionInput = undefined;
+            try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, retry, capacity, .{}, &input, false) == null);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item item JOIN content args ON args.content_id=item.arguments_content_id JOIN content refusal ON refusal.content_id=item.rejection_content_id " ++
+                "WHERE item.rejection_code='unknown_tool' AND item.call_label='Run' AND args.digest=?1 AND refusal.digest=?2", .{ store_testing.Blob{ .bytes = &protocol.contentDigest(shared_fixtures.launch_arguments) }, store_testing.Blob{ .bytes = &protocol.contentDigest(@import("../../call_classification.zig").removed_tool_result) } }));
+        }
+    }.run);
+}
+
+test "a frozen local with a changed or unregistered identity leaves its sibling intact" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_][]const u8{ "bash", "former_tool" }) |name| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var digests: [shared_fixtures.membership_records.len][32]u8 = undefined;
+                const host = shared_fixtures.membershipToolSet(&digests);
+                var storage: Store = undefined;
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+                defer storage.close() catch unreachable;
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                var command = try completeConfiguration("old-config", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+                command.configuration.tools = try .of(&.{ "fetch_page", "read_transcript" });
+                const session = (try storage.configure(&command, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, "old-input", "old-message", session.slice(), "classify");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.exec(&storage, "UPDATE tool_record SET name=?1,owner='rui',server='' WHERE name='fetch_page'", .{name});
+                var detail: [128]u8 = undefined;
+                try store_testing.exec(&storage, "UPDATE tool_set SET detail=?1 WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?2)", .{ try std.fmt.bufPrint(&detail, "{{\"rui\":[\"{s}\",\"read_transcript\"]}}", .{name}), model.operation_id });
+                const calls = [_]TestingCall{
+                    .{ .item_id = "old-item", .name = name, .encoded_call_id = "old", .decoded_call_id = "old", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"cmd\":\"true\"}" },
+                    .{ .item_id = "valid-item", .name = "read_transcript", .encoded_call_id = "valid", .decoded_call_id = "valid", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                };
+                try settleCallsForTesting(&storage, &tmp, model, "old-output", &calls);
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item item JOIN content refusal ON refusal.content_id=item.rejection_content_id WHERE item.call_ordinal=0 AND item.rejection_code='unknown_tool' AND refusal.digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest(@import("../../call_classification.zig").removed_tool_result) }}));
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE call_ordinal=1", .{}));
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+            }
+        }
+    }.run);
+}
+
+test "a frozen local clock is callable only for a saved codec requiring the private read" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            const Route = struct { provider: protocol.Provider, route: protocol.Route, changed: bool = false };
+            for ([_]Route{
+                .{ .provider = .codex, .route = .chatgpt_device },
+                .{ .provider = .chatgpt, .route = .chatgpt_plan },
+                .{ .provider = .codex, .route = .chatgpt_device, .changed = true },
+            }) |case| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                var served: protocol.Served = .{};
+                try served.put(protocol.servedEntry(case.provider, case.route));
+                try store_testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .served = served });
+                defer storage.close() catch unreachable;
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                var command = try completeConfiguration("clock-config", "", try canonicalCwd(std.testing.io, &cwd), "gpt-6.3-astra");
+                try command.configuration.provider.value.set(@tagName(case.provider));
+                command.configuration.reasoning_effort.state = .value;
+                try command.configuration.reasoning_effort.value.set("persistent");
+                command.configuration.tools = try .of(&.{});
+                const session = (try storage.configure(&command, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, "clock-input", "clock-message", session.slice(), "time");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                if (case.changed) try store_testing.exec(&storage, "UPDATE session_revision SET codec='openai-responses/1'", .{});
+                const call: TestingCall = .{ .item_id = "clock", .name = "curr_time", .encoded_call_id = "time", .decoded_call_id = "time", .encoded_arguments = "{}", .decoded_arguments = "{}" };
+                try settleCallsForTesting(&storage, &tmp, model, "clock-output", &.{call});
+                try std.testing.expectEqual(@as(u64, @intFromBool(!case.changed)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(case.changed)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code='unknown_tool'", .{}));
+            }
+        }
+    }.run);
+}
+
 test "duplicate trustworthy call identity rolls back every imported consequence" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -176,7 +176,9 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
     return readSelected(allocator, io, binder.selected.items);
 }
 
-pub const mail_files: @FieldType(storage.MailLoop, "files") = .{ .directories = mailDirectories, .capture = mailCapture };
+pub const host: ?type = if (@import("build_options").bundled_tools) @This() else null;
+pub const bundled_mail_files: @FieldType(storage.MailLoop, "files") = .{ .directories = mailDirectories, .capture = mailCapture };
+pub const mail_files = if (host != null) bundled_mail_files else null;
 
 fn mailDirectories(arena: std.mem.Allocator, io: std.Io, workspace: []const u8) ![]const []const u8 {
     return agents_md_chain.directoriesWithFiles(arena, io, &.{workspace});
@@ -285,7 +287,7 @@ pub fn suggestions(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allo
     defer memory.deinit();
     const found = switch (scope) {
         .session => |session| (try store.readSkills(memory.allocator(), session)).catalog,
-        .workspace => |workspace| try catalog.discoverWithScratch(memory.allocator(), scratch_allocator, io, workspace, home),
+        .workspace => |workspace| if (host != null) try catalog.discoverWithScratch(memory.allocator(), scratch_allocator, io, workspace, home) else return .{},
     };
     return selectSuggestions(allocator, found, prefix);
 }
@@ -842,6 +844,7 @@ pub const MessagePreparation = struct {
         const alloc = request.arena();
         const session = command.session.slice();
         const text = try messageText(command, parts);
+        if (host == null) return PreparedMessage{};
         var input: PreparedMessage = .{};
         switch (result) {
             .start => {

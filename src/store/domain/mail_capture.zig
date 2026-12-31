@@ -31,7 +31,7 @@ pub fn result(arena: std.mem.Allocator, handle: content.Field.Present, bytes: []
     return commands.endingPayload(&frame.facts);
 }
 
-pub const Files = struct {
+pub const Files = ?struct {
     directories: *const fn (std.mem.Allocator, std.Io, []const u8) anyerror![]const []const u8,
     capture: *const fn (std.mem.Allocator, std.Io, []const catalog.Entry, []const []const u8) anyerror!?skills.MessageCapture,
 };
@@ -126,7 +126,7 @@ pub const Prepare = struct {
                 return .{ .round = .lookup };
             }
         }
-        if (at != .text and at != .directory) {
+        if (p.files != null and at != .text and at != .directory) {
             if (at == .latest and !p.reading.found.get()) return .{ .done = {} };
             switch (try p.reading.step(r, switch (at) {
                 .latest => .latest,
@@ -142,7 +142,7 @@ pub const Prepare = struct {
                 if (at == .text) {
                     const size = @min(p.buffer.len, text.length - p.offset);
                     p.hash.update(p.buffer[0..size]);
-                    for (p.buffer[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
+                    if (p.files != null) for (p.buffer[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
                         _ = try p.selection.visit(name);
                     };
                     p.offset += size;
@@ -152,9 +152,10 @@ pub const Prepare = struct {
                     return .{ .round = .text };
                 }
                 if (!std.mem.eql(u8, &p.hash.finalResult(), &text.digest)) return error.CorruptStore;
-                if (p.scanner.finish()) |name| _ = try p.selection.visit(name);
             };
-            p.dirs = try p.files.directories(arena, p.io, p.reading.workspacePath());
+            const files = p.files orelse return .{ .done = {} };
+            if (p.scanner.finish()) |name| _ = try p.selection.visit(name);
+            p.dirs = try files.directories(arena, p.io, p.reading.workspacePath());
         } else {
             if (p.shown == null) try p.unseen.append(arena, p.dirs[0]);
             p.dirs = p.dirs[1..];
@@ -163,7 +164,7 @@ pub const Prepare = struct {
             r.read(agents.captured, .{ .session = p.reading.session, .directory_digest = agents.directoryDigest(p.dirs[0]) }, &p.shown);
             return .{ .round = .directory };
         }
-        p.captured = try p.files.capture(arena, p.io, p.selection.selected.items, p.unseen.items);
+        p.captured = try p.files.?.capture(arena, p.io, p.selection.selected.items, p.unseen.items);
         return .{ .done = {} };
     }
 };
