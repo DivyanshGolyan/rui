@@ -1577,7 +1577,7 @@ def read_image_cases(state, processes, endpoints):
 
 def builtin_instruction_cases(state, processes, endpoints, releases):
     state = state / 'store-root{} "quoted"\\雪'
-    state.mkdir()
+    state.mkdir(mode=0o700)
     baseline = 'Caller baseline {} "quoted"\n雪'
 
     def tool_free_prompt(request):
