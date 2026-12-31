@@ -6,6 +6,7 @@ const sqlite = @import("../sqlite.zig");
 const Store = @import("../Store.zig").Store;
 const action_domain = @import("../domain/action.zig");
 const store_testing = @import("../testing.zig");
+const opening = @import("../opening.zig");
 
 const Runner = tool_defs.Runner;
 const runners = [_]Runner{ .bash, .mcp, .read_image, .github_pr_watch };
@@ -116,6 +117,7 @@ test "retired tools fail before dispatch, keep approvals and never replay interr
             open = false;
             try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
             open = true;
+            try opening.retireUnavailable(&storage);
             try std.testing.expect((try nextAny(&storage)) == null);
             try std.testing.expectEqual(stage == .interrupted and pass == 0, try storage.recoverOneUncertainAction(.empty()));
             if (!attempted) try store_testing.expectActionEvidence(&storage, session.slice(), id, .unattempted, .{ .primary = .{ .effect = .excluded } });
@@ -156,6 +158,7 @@ test "a damaged chat with a retired tool neither stops the Store opening nor kee
         try storage.close();
         try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
+        try opening.retireUnavailable(&storage);
         try expectResolution(&storage, healthy_action, "failed", "This tool was removed.");
     }
 }

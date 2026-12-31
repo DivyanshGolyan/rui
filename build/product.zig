@@ -4,8 +4,21 @@ const darwin = @import("darwin.zig");
 const code_digest = @import("../src/code_digest.zig");
 const store_sources = @import("store_sources.zig");
 
+pub var bundled_tools: bool = true;
+
+fn productRoot(b: *std.Build, host: bool) std.Build.LazyPath {
+    if (host) return b.path(if (bundled_tools) "src/bundled_host.zig" else "src/host_serve_object.zig");
+    return b.path(if (bundled_tools) "src/bundled_cli.zig" else "src/cli.zig");
+}
+
 pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool) void {
     configureOptions(b, compile, enabled, "");
+}
+
+fn packOptions(b: *std.Build) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "bundled_tools", bundled_tools);
+    return options;
 }
 
 fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool, reach_prefix: []const u8) void {
@@ -14,9 +27,10 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
         .optimize = compile.root_module.optimize.?,
     });
     compile.root_module.addImport("pele", diagrams.module("pele"));
-    const options = b.addOptions();
+    const options = packOptions(b);
     options.addOption([]const u8, "pele_hash", diagrams.builder.pkg_hash);
     options.addOption(bool, "test_pauses", enabled);
+    compile.root_module.addImport("product", compile.root_module);
     if (metrics_prefix == null) metrics_prefix = b.option([]const u8, "store-metrics-prefix", "Absolute path prefix for per-process MySQL benchmark counters") orelse "";
     const prefix = metrics_prefix.?;
     if (prefix.len != 0 and !std.fs.path.isAbsolute(prefix)) @panic("store-metrics-prefix must be absolute");
@@ -157,7 +171,7 @@ pub fn configureUnitRoot(
     configurePauses(b, compile, true);
     configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?, true);
     configureYaml(b, compile, true);
-    configureBashPlatform(b, compile);
+    configureChildProcesses(b, compile, true);
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
@@ -257,7 +271,7 @@ fn addActorObject(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?Pinn
     const object = b.addObject(.{
         .name = if (host) "rui-host" else if (linkage == .pr_core) "rui-pr-core" else "rui-cli",
         .root_module = b.createModule(.{
-            .root_source_file = b.path(if (host) "src/host_serve_object.zig" else "src/cli.zig"),
+            .root_source_file = productRoot(b, host),
             .target = target,
             .optimize = .ReleaseSafe,
         }),
@@ -307,7 +321,7 @@ const ActorLink = struct {
             final.root_module.addObject(host.object);
             configureSqlite(b, final, optimize, true);
             configureYaml(b, final, true);
-            configureBashPlatform(b, final);
+            configureChildProcesses(b, final, bundled_tools);
             configureHostLaunch(b, final);
             linkOpenSsl(b, final.root_module, host.transport);
             linkNghttp2(b, final.root_module, host.transport);
@@ -344,7 +358,7 @@ fn addRuiWithIdentity(
     const executable = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli.zig"),
+            .root_source_file = productRoot(b, false),
             .target = target,
             .optimize = optimize,
         }),
@@ -358,7 +372,7 @@ pub fn addReachRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []cons
         .name = name,
         .use_llvm = true,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli.zig"),
+            .root_source_file = productRoot(b, false),
             .target = target,
             .optimize = .ReleaseSafe,
             .fuzz = true,
@@ -384,7 +398,7 @@ fn configureRui(
     configureSqlite(b, executable, sqlite_optimize, link_native);
     configureYaml(b, executable, link_native);
     if (link_native) {
-        configureBashPlatform(b, executable);
+        configureChildProcesses(b, executable, bundled_tools);
         configureHostLaunch(b, executable);
     }
     configureTerminalEditor(b, executable);
@@ -517,6 +531,7 @@ pub fn addClientReader(b: *std.Build, target: std.Build.ResolvedTarget) *std.Bui
 }
 
 pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
+    module.addOptions("build_options", packOptions(b));
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
     module.addImport("http1", addHttp1(b));
@@ -771,8 +786,12 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: st
 
 const native_c_flags: []const []const u8 = &.{ "-std=c11", "-fno-sanitize-coverage=inline-8bit-counters,pc-table,trace-cmp" };
 
-fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
+fn configureChildProcesses(b: *std.Build, compile: *std.Build.Step.Compile, bash_platform: bool) void {
     compile.root_module.addCSourceFile(.{
+        .file = b.path("src/process_platform.c"),
+        .flags = native_c_flags,
+    });
+    if (bash_platform) compile.root_module.addCSourceFile(.{
         .file = b.path("src/bash_platform.c"),
         .flags = native_c_flags,
     });

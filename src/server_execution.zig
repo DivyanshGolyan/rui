@@ -1,3 +1,4 @@
+const bundled = @import("build_options").bundled_tools;
 const DispatchWake = @import("DispatchWake.zig");
 const provider_facts = @import("provider_diagnostics.zig");
 const diagnostics = @import("diagnostic.zig");
@@ -8,12 +9,12 @@ const heap_unfilled = @import("heap_unfilled.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
-const WatchConfig = @import("server_github_pr_watch.zig").Config;
+const WatchConfig = if (bundled) @import("product").bundled.watch.Config else struct {};
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
 const tool_record = @import("tool_record.zig");
 const action_attempt = @import("action_attempt.zig");
-const bash = @import("bash.zig");
+const bash = @import("product").bundled.bash;
 const bash_lanes = @import("bash_lanes.zig");
 const change_ring = @import("change_ring.zig");
 const codecs = @import("codecs.zig");
@@ -66,20 +67,19 @@ const environment = @import("environment.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const child_model_choice = @import("child_model_choice.zig");
 const child_environment = @import("child_environment.zig");
-const find_tools = @import("find_tools.zig");
 const http = @import("http");
-const read_transcript = @import("read_transcript.zig");
-const search_sessions = @import("search_sessions_tool.zig");
+const read_transcript = @import("product").bundled.read_transcript;
+const search_sessions = @import("product").bundled.search_sessions;
 const session_skills = @import("session_skills.zig");
 const session_id = @import("session_id.zig");
 const agents_md = @import("agents_md.zig");
-const bash_paths = @import("bash_paths.zig");
-const bash_group_scan = @import("bash_group_scan.zig");
+const bash_paths = @import("product").bundled.bash_paths;
+const bash_group_scan = @import("product").bundled.bash_group_scan;
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const auth = @import("server_auth_worker.zig");
 const AuthWorker = auth.AuthWorker;
 
-const Run = struct {
+pub const Run = struct {
     shared: Shared,
     settings: Settings,
     execution: *execution_owner.Execution,
@@ -92,12 +92,9 @@ const Run = struct {
     credentials: provider.Credentials = undefined,
     turn_states: turn_states_module.PerConnection = .{},
     history_memos: model_adapter.HistoryMemos = .{},
-    bash_ready: ?bash.ReadySet = null,
-    bash_groups: ?*bash_group_scan.Scanner = null,
-    bash_scan: Reserved(bash_paths.Places) = .empty,
-    bash_pad: bash.LaunchPad = .unopened,
+    shell: if (bundled) Shell.Runtime else struct {} = .{},
 
-    fn storeFailure(self: *Run, phase: []const u8, err: anyerror) void {
+    pub fn storeFailure(self: *Run, phase: []const u8, err: anyerror) void {
         self.shared.lifecycle.storeFailure(self.shared.store, phase, err);
     }
 
@@ -108,7 +105,7 @@ const Run = struct {
         self.storeFailure(phase, cause);
     }
 
-    fn homeOf(self: *Run, session: *const change_ring.Id) *LaneLink {
+    pub fn homeOf(self: *Run, session: *const change_ring.Id) *LaneLink {
         const lane = self.shared.store.bindTo(session);
         for (self.homes) |home| if (home.unit.lane == lane) return home;
         unreachable;
@@ -118,7 +115,7 @@ const Run = struct {
         return self.homes.len != 0 and self.homeOf(&binding.session()).unit.awaitingFailure(binding);
     }
 
-    fn release(self: *Run, slot: *ExecutionSlot) void {
+    pub fn release(self: *Run, slot: *ExecutionSlot) void {
         self.slots.retire(slot, self);
     }
 
@@ -126,11 +123,11 @@ const Run = struct {
         return self.slots.dispatchCapacity();
     }
 
-    fn canPrepareBash(self: *Run, binding: store_module.ActionAttemptBinding) bool {
+    pub fn canPrepareBash(self: *Run, binding: store_module.ActionAttemptBinding) bool {
         return self.homes.len == 0 or self.shared.store.bindTo(&binding.session).canPrepareBash(binding);
     }
 
-    fn mayPrepare(self: *const Run) bool {
+    pub fn mayPrepare(self: *const Run) bool {
         return if (self.homes.len != 0) self.shared.lifecycle.acceptsPreparation() else self.shared.lifecycle.launchAllowed();
     }
 
@@ -143,7 +140,7 @@ const Run = struct {
         offer: DispatchCapacity,
     };
 
-    fn settlementBashCapacity(self: *const Run, call_count: u64) BashOffer {
+    pub fn settlementBashCapacity(self: *const Run, call_count: u64) BashOffer {
         if (call_count != 1) return .bash_not_single;
         if (!self.shared.lifecycle.launchAllowed()) return .bash_launch_closed;
         if (self.shared.probes.storeFaults(.attempt_admission).attempt_before_commit) return .bash_fault;
@@ -168,14 +165,14 @@ comptime {
     if (per_call > 2048) @compileError(std.fmt.comptimePrint("per-call tables use {d} bytes, over the 2048-byte budget", .{per_call}));
 }
 
-fn coverNextCall(run: *Run) bool {
+pub fn coverNextCall(run: *Run) bool {
     const wanted = run.slots.grow() catch return false;
     run.history_memos.grow(wanted) catch return false;
     run.turn_states.grow(wanted) catch return false;
     return true;
 }
 
-fn toolResults(run: *const Run) tool_result.Results {
+pub fn toolResults(run: *const Run) tool_result.Results {
     return .{ .allocator = run.shared.allocator, .io = run.shared.io, .retention = run.shared.retention };
 }
 
@@ -212,12 +209,12 @@ pub const Settings = struct {
     limits: Limits = .{},
     providers: *const providers.Providers = &providers.none,
     presets: []const tools.core_tools.Preset = &.{},
-    bash_facts: environment.HostFacts = bash.default_facts,
+    bash_facts: if (bundled) environment.HostFacts else void = if (bundled) bash.default_facts else {},
     mcp_servers: server_mcp_settings.Connections = .{},
 };
 
 const pages = @import("os/pages.zig");
-const Reserved = @import("os").reserved.Reserved;
+const Shell = @import("product").bundled.shell.Bind(@This());
 const mapZeroed = pages.mapZeroed;
 const unmapZeroed = pages.unmapZeroed;
 const Limits = server_host.Limits;
@@ -226,7 +223,7 @@ const default_bash_path = server_host.default_bash_path;
 const test_pause = @import("testing/pause.zig");
 const sign_in = @import("testing/sign_in.zig");
 
-fn reachAction(run: *Run, point: test_pause.Point, binding: store_module.ActionAttemptBinding) void {
+pub fn reachAction(run: *Run, point: test_pause.Point, binding: store_module.ActionAttemptBinding) void {
     run.shared.probes.reach(point, .{
         .operation = binding.parent_operation_id,
         .action = binding.action_id,
@@ -253,7 +250,7 @@ fn modelHeld(run: *Run, point: test_pause.Point, binding: store_module.AttemptBi
     return pauseHolds(run, point, .{ .operation = binding.operation_id, .attempt = binding.attempt_ordinal });
 }
 
-fn actionHeld(run: *Run, point: test_pause.Point, binding: store_module.ActionAttemptBinding) bool {
+pub fn actionHeld(run: *Run, point: test_pause.Point, binding: store_module.ActionAttemptBinding) bool {
     return pauseHolds(run, point, .{
         .operation = binding.parent_operation_id,
         .action = binding.action_id,
@@ -305,20 +302,6 @@ fn keepLease(slot: *ExecutionSlot) bool {
     return false;
 }
 
-fn gatedBashLaunch(run: *Run, slot: *ExecutionSlot, step: ParkedStep) ParkedStep {
-    if (comptime test_pause.enabled) {
-        const preparing = &slot.bash_preparing;
-        if (step != .discard and preparing.gate != .handoff_passed) {
-            if (actionHeld(run, .action_before_handoff, preparing.attempt.binding)) {
-                preparing.gate = .holding_handoff;
-                return .wait;
-            }
-            preparing.gate = .handoff_passed;
-        }
-    }
-    return step;
-}
-
 fn holdResult(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, completion: provider.Completion) bool {
     const active = &slot.provider;
     const response = classifyArrival(run, workspace, active, completion);
@@ -326,12 +309,6 @@ fn holdResult(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, completion
     if (!modelHeld(run, .model_result_ready, active.owner.binding)) return false;
     active.gate = .holding_result;
     return true;
-}
-
-fn holdBashResult(run: *Run, active: anytype) bool {
-    const held = actionHeld(run, .action_result_ready, active.attempt.binding);
-    active.gate = if (held) .holding_result else .result_passed;
-    return held;
 }
 
 fn commitHeld(run: *Run) bool {
@@ -485,148 +462,6 @@ fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execu
     return failure.codeText(buffer);
 }
 
-const BashLane = struct {
-    preparation: bash.Preparation,
-    input: store_module.ActionExecutionInput,
-    prepared: bash.Prepared,
-};
-
-const MappedBashLane = struct {
-    lane: BashLane,
-    arguments_head: store_module.ArgumentsHead,
-};
-
-comptime {
-    const page = std.heap.page_size_min;
-    const launch = @sizeOf(store_module.ActionExecutionInput) + @sizeOf(bash.Prepared);
-    const budget = std.mem.alignForward(usize, launch, page) + std.mem.alignForward(usize, @sizeOf(bash.Preparation), page);
-    if (@sizeOf(MappedBashLane) > budget)
-        @compileError("a Bash arguments head must fit in the slack of the launch and preparation pages");
-}
-
-const BashLaneMemory = struct {
-    base: BashLane,
-    base_head: ?*store_module.ArgumentsHead,
-    mapped: [store_module.cohort_max - 1]?*MappedBashLane,
-
-    fn at(memory: *BashLaneMemory, lane: u8) *BashLane {
-        return if (lane == 0) &memory.base else &memory.mapped[lane - 1].?.lane;
-    }
-
-    fn indexOf(memory: *BashLaneMemory, input: *store_module.ActionExecutionInput) u8 {
-        if (input == &memory.base.input) return 0;
-        for (memory.mapped, 1..) |mapped, i| {
-            const held = mapped orelse continue;
-            if (input == &held.lane.input) return @intCast(i);
-        }
-        unreachable;
-    }
-
-    fn head(memory: *BashLaneMemory, lane: u8) ?*store_module.ArgumentsHead {
-        return if (lane == 0) memory.base_head else &memory.mapped[lane - 1].?.arguments_head;
-    }
-
-    fn reserve(memory: *BashLaneMemory, lane: u8) bool {
-        if (lane == 0) {
-            if (memory.base_head == null) memory.base_head = if (pages.Mapped(store_module.ArgumentsHead).map()) |fresh| fresh.value else |_| null;
-            return true;
-        }
-        if (memory.mapped[lane - 1] != null) return true;
-        const fresh = pages.Mapped(MappedBashLane).map() catch return false;
-        memory.mapped[lane - 1] = fresh.value;
-        return true;
-    }
-
-    fn release(memory: *BashLaneMemory, lanes: []const u8) void {
-        for (lanes) |lane| {
-            if (lane == 0) {
-                const held = memory.base_head orelse continue;
-                (pages.Mapped(store_module.ArgumentsHead){ .value = held }).unmap();
-                memory.base_head = null;
-                continue;
-            }
-            const held = memory.mapped[lane - 1] orelse continue;
-            (pages.Mapped(MappedBashLane){ .value = held }).unmap();
-            memory.mapped[lane - 1] = null;
-        }
-    }
-
-    fn releaseAll(memory: *BashLaneMemory) void {
-        var every: [store_module.cohort_max]u8 = undefined;
-        for (&every, 0..) |*lane, i| lane.* = @intCast(i);
-        memory.release(&every);
-    }
-};
-
-fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
-    const active = &slot.bash_preparing;
-    return switch (active.stage) {
-        .queued => .{},
-        .preparing => workspace.bash_lanes.at(active.lane).preparation.cancel(),
-        .parked => workspace.bash_lanes.at(active.lane).prepared.takeCleanup(),
-    };
-}
-
-const BashLanes = bash_lanes.Lanes(store_module.cohort_max);
-
-const BashLaneUses = struct {
-    uses: [store_module.cohort_max]bash_lanes.Use = undefined,
-    slots: [store_module.cohort_max]*ExecutionSlot = undefined,
-    len: usize = 0,
-
-    fn append(found: *BashLaneUses, use: bash_lanes.Use) void {
-        found.uses[found.len] = use;
-        found.len += 1;
-    }
-
-    fn of(run: *Run) BashLaneUses {
-        var found: BashLaneUses = .{};
-        var walk = run.slots.each(.bash_preparing);
-        while (walk.next()) |slot| {
-            found.slots[found.len] = slot;
-            found.append(.{ .lane = slot.bash_preparing.lane, .stage = slot.bash_preparing.stage });
-        }
-        return found;
-    }
-};
-
-fn freeBashLanes(run: *Run, memory: *BashLaneMemory, into: *[store_module.cohort_max]u8) []u8 {
-    var found = BashLaneUses.of(run);
-    for (run.homes) |home| {
-        if (!home.unit.idle()) for (home.unit.retained.unresolved()) |*member| {
-            if (member.* != .model) continue;
-            const offer = member.model.input.bash orelse continue;
-            found.append(.{ .lane = memory.indexOf(offer.out), .stage = .parked });
-        };
-        const buffer = (home.bash orelse continue).buffer;
-        found.append(.{ .lane = buffer, .stage = .parked });
-    }
-    return BashLanes.free(found.uses[0..found.len], into);
-}
-
-fn reservedBashLanes(run: *Run, workspace: *Workspace, wanted: usize, into: *[store_module.cohort_max]u8) []u8 {
-    return reserveLanes(&workspace.bash_lanes, freeBashLanes(run, &workspace.bash_lanes, into), wanted);
-}
-
-fn reserveLanes(memory: anytype, free: []u8, wanted: usize) []u8 {
-    var usable: usize = 0;
-    for (free) |lane| {
-        if (usable == wanted) break;
-        if (!memory.reserve(lane)) continue;
-        free[usable] = lane;
-        usable += 1;
-    }
-    return free[0..usable];
-}
-
-const bash_labels: action_attempt.Labels = .{
-    .admission = "Bash Attempt admission",
-    .custody = "Bash custody attachment",
-    .stop = "Bash stop reconciliation",
-    .result = "Bash result settlement",
-    .failure = "Bash failure settlement",
-};
-
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
 pub const testing_parts = if (@import("builtin").is_test) struct {
@@ -652,7 +487,7 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
             .limits = host.limits,
             .providers = host.providers,
             .presets = host.presets,
-            .bash_facts = host.bash_facts,
+            .bash_facts = if (bundled) host.bash_facts else {},
             .mcp_servers = host.mcp_servers,
         };
     }
@@ -687,7 +522,7 @@ fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution
     return .{
         .parts = .{ .store = shared.store, .lifecycle = shared.lifecycle, .probes = shared.probes, .custody = custody, .background_after_ms = 30_000 },
         .token = token,
-        .labels = bash_labels,
+        .labels = Shell.bash_labels,
         .binding = binding,
         .background_after_ms = 30_000,
     };
@@ -757,11 +592,11 @@ fn laneScratch(workspace: *Workspace, lane: u8) ?*LaneScratch {
     return entry.*.?.value;
 }
 
-const Workspace = struct {
+pub const Workspace = struct {
     lane0: LaneScratch,
-    bash_window: [bash.copy_window_bytes]u8,
+    bash_window: if (bundled) [bash.copy_window_bytes]u8 else void,
     auth_worker: AuthWorker,
-    bash_lanes: BashLaneMemory,
+    bash_lanes: if (bundled) Shell.BashLaneMemory else void,
     interpret: output_decode.Interpret,
     interpretation: output_decode.Interpretation,
     provider_failure: output_decode.ProviderFailure,
@@ -812,7 +647,7 @@ fn WorkspaceBefore() type {
 }
 
 comptime {
-    if (@sizeOf(Workspace) >= @sizeOf(WorkspaceBefore()))
+    if (bundled and @sizeOf(Workspace) >= @sizeOf(WorkspaceBefore()))
         @compileError("Bash result migration must reduce workspace allocation");
 }
 
@@ -831,8 +666,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer shared.lifecycle.finishHomeStartup();
     const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
     var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .slots = .{ .pool = parts.custody }, .lane_count = @intCast(shared.store.lanes().len) };
-    run.bash_pad = .init();
-    defer run.bash_pad.deinit();
     const mapped_workspace = pages.Mapped(Workspace).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
@@ -840,7 +673,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer mapped_workspace.unmap();
     const workspace = mapped_workspace.value;
     defer workspace.closeLanes(run.shared.io);
-    defer workspace.bash_lanes.releaseAll();
     withAuthWorkers(&run, workspace);
 }
 
@@ -868,14 +700,11 @@ fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
 fn reserveCallTables(run: *Run) !void {
     errdefer releaseCallTables(run);
     const calls = try run.slots.reserve();
-    run.bash_scan = try .reserve(1);
-    try run.bash_scan.grow(1);
     run.history_memos = try .reserve(calls, run.shared.lease.paths.scratch.slice());
 }
 
 fn releaseCallTables(run: *Run) void {
     run.history_memos.deinit(run.shared.io);
-    run.bash_scan.release();
     run.slots.deinit();
 }
 
@@ -886,11 +715,6 @@ fn withCallRegions(run: *Run, workspace: *Workspace) void {
         return;
     };
     defer releaseCallTables(run);
-    run.bash_ready = bash.ReadySet.open() catch null;
-    defer if (run.bash_ready) |set| {
-        set.close();
-        run.bash_ready = null;
-    };
     run.turn_states.init(served_names, run.shared.usage, run.slots.capacity()) catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
@@ -1012,12 +836,11 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
-    const group_scan = startBashGroupScan(run, child_wake.dispatch);
-    defer if (group_scan) |thread| {
-        run.bash_groups.?.stop(thread);
-        run.shared.allocator.destroy(run.bash_groups.?);
-        run.bash_groups = null;
+    if (bundled) run.shell.open(run.shared.allocator, run.shared.io, child_wake.dispatch) catch |err| {
+        run.shared.lifecycle.fenceDispatch("shell resources", err);
+        return;
     };
+    defer if (bundled) run.shell.close(run.shared.allocator, &workspace.bash_lanes);
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     defer shutdownExecution(run, workspace);
 
@@ -1036,7 +859,7 @@ test {
 const SettlementLoan = union(enum) {
     stopping: *ExecutionSlot,
     model: ?SettleEntry,
-    action: BashCompletion,
+    action: if (bundled) Shell.BashCompletion else void,
 
     fn finish(loan: *SettlementLoan, native: *NativeTurn, delivery: store_module.LaneUnit.Group.Delivery, draining: bool) !void {
         const run = native.run;
@@ -1056,6 +879,7 @@ const SettlementLoan = union(enum) {
                 _ = outcome catch |err| if (execution.SettlementFailure.of(err) == .fence and run.homeOf(&binding.session).unit.failures.first == null) return err;
             },
             .action => |*a| {
+                if (!bundled) return error.CorruptStore;
                 if (loan.* == .stopping) {
                     _ = try a.result;
                     const slot = loan.stopping;
@@ -1076,17 +900,22 @@ const SettlementLoan = union(enum) {
     }
 };
 
+pub const ShellReservation = struct { token: execution.CustodyToken, buffer: u8 };
+
 const LaneLink = struct {
     mcp: server_mcp.Home = .{},
-    local: @import("server_hosted_actions.zig").Local = .{},
+    local: if (bundled) @import("product").bundled.hosted.Local else struct {} = .{},
     unit: store_module.LaneUnit,
     ready: std.DoublyLinkedList = .{},
-    bash: ?struct { token: execution.CustodyToken, buffer: u8 } = null,
+    bash: ?ShellReservation = null,
 
     fn revoke(link: *LaneLink, parts: action_attempt.Parts, results: tool_result.Results, binding: execution.CustodyBinding, stopped: bool) !action_attempt.Revoked {
         if (binding != .action) return .absent;
-        const local = try link.local.revoke(parts, results, binding.action, stopped);
-        return if (local != .absent) local else link.mcp.revoke(&link.unit, parts, results, binding.action, stopped);
+        if (bundled) {
+            const local = try link.local.revoke(parts, results, binding.action, stopped);
+            if (local != .absent) return local;
+        }
+        return link.mcp.revoke(&link.unit, parts, results, binding.action, stopped);
     }
 };
 
@@ -1135,318 +964,13 @@ const ActionTimers = struct {
     }
 };
 
-const stop_tool = @import("stop_action_tool.zig");
-const action_page = @import("action_read.zig");
 const Parked = @import("ready_set.zig").Parked;
-const AgentSend = struct {
-    parsed: store_module.Store.AgentMessage,
-    lookup: store_module.LaneRead = undefined,
-    send: ?store_module.MailHop = null,
-};
-const AgentSpawn = struct {
-    args: tools.core_tools.StartAgent = undefined,
-    choice: store_module.LaneRead = undefined,
-    candidates: [connection.max_served]model_observation.Availability = undefined,
-    route: ?store_module.Store.ModelConnectionChoice = null,
-    inheritance: ?child_environment.Inheritance = null,
-    prepared: session_skills.PreparedMessage = .{},
-    birth: ?store_module.Birth = null,
-    key: [128]u8 = undefined,
-    result: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined,
-
-    fn savedProvider(spawn: *const AgentSpawn) ?connection.Name {
-        return if (spawn.choice.query.choice.answer) |found| found.provider else null;
-    }
-};
-
-const CoreCall = struct {
-    parked: Parked = undefined,
-    target: *action_page.Request = undefined,
-    result: *action_page.Read = undefined,
-    memory: std.heap.ArenaAllocator,
-    input: store_module.CoreActionInput,
-    bytes: []u8 = &.{},
-    reader: ?store_module.ContentReader = null,
-    skill: protocol.SkillRequest = .{},
-    snapshot: ModelLists.Snapshot = undefined,
-    transcript: ?*read_transcript.Reading = null,
-    remote: ?*store_module.LaneUnit.TranscriptLoan = null,
-    message: ?*AgentSend = null,
-    spawn: ?*AgentSpawn = null,
-    parked_on: ?*const store_module.LaneLoan = null,
-
-    fn deinit(call: *CoreCall) void {
-        if (call.reader) |*reader| reader.close();
-        const allocator = call.memory.child_allocator;
-        if (call.spawn) |spawn| if (spawn.inheritance) |*inheritance| inheritance.deinit(allocator);
-        call.memory.deinit();
-        allocator.destroy(call);
-    }
-
-    fn argumentLength(call: *const CoreCall) !?usize {
-        const len = call.input.arguments.reference.length;
-        const max: usize = switch (call.input.tool) {
-            .curr_time => 256,
-            .stop_action => tools.core_tools.stop_action_max_argument_bytes,
-            .search_sessions => search_sessions.max_argument_bytes,
-            .read_transcript => tools.core_tools.read_transcript_max_argument_bytes,
-            .list_models => 4096,
-            .skill => tools.core_tools.skill_max_argument_bytes,
-            .find_tools => tools.core_tools.find_tools_max_argument_bytes,
-            .list_mcp_servers, .configure_mcp_server => @import("host_settings.zig").max_document_bytes,
-            .start_agent => tools.core_tools.start_agent_max_argument_bytes,
-            .message_agent => return std.math.cast(usize, len) orelse error.CorruptStore,
-        };
-        return if (len <= max) @intCast(len) else null;
-    }
-
-    fn selected(result: anyerror!?store_module.CoreWork, draining: bool) !?store_module.CoreWork {
-        const work = try result;
-        return if (draining) null else work;
-    }
-
-    fn settled(result: anyerror!void) !void {
-        result catch |err| if (err != error.StaleActionAttemptBinding) return err;
-    }
-
-    fn read(call: *CoreCall, native: *NativeTurn, home: *Home) !void {
-        if (try call.argumentLength()) |len| call.bytes = try call.memory.allocator().alloc(u8, len);
-        return call.advanceArguments(native, home, 0, {});
-    }
-
-    fn advanceArguments(call: *CoreCall, native: *NativeTurn, home: *Home, offset: usize, received: anyerror!void) !void {
-        const unit = &home.link.unit;
-        if (!try unit.readable(call.input.binding.session, "core call arguments", received)) return home.clearCore();
-        if (offset == call.bytes.len) return home.executeCore(native);
-        if (offset == 0) {
-            call.reader = @as(store_module.ContentReader, undefined);
-            call.reader.?.openReply(native.run.shared.store.locate(unit.lane, call.input.arguments), false);
-        }
-        try call.window(unit, offset);
-    }
-
-    fn window(call: *CoreCall, unit: *store_module.LaneUnit, start: usize) !void {
-        const end = @min(call.bytes.len, start + store_module.ContentReader.content_window_bytes);
-        _ = try unit.submit(.{ .arguments = .{ .reader = &call.reader.?, .start = start, .into = call.bytes[start..end] } });
-    }
-
-    fn execute(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit) !void {
-        const arena = call.memory.allocator();
-        const bytes = call.bytes;
-        const too_long = call.input.arguments.reference.length > bytes.len;
-        const binding = call.input.binding;
-        switch (call.input.tool) {
-            .stop_action => {
-                const parsed: stop_tool.Parsed = if (too_long) .{ .rejected = "arguments exceed 4096 bytes" } else try stop_tool.parse(arena, bytes);
-                if (parsed == .rejected) return call.resolve(run, unit, false, try stop_tool.refusal(arena, parsed.rejected));
-                call.target = try arena.create(action_page.Request);
-                call.target.* = .{ .session = call.input.session, .action_id = parsed.action };
-                _ = try unit.submit(.{ .stop = .{ .binding = binding, .target = parsed.action, .faults = run.shared.probes.storeFaults(.action_result) } });
-            },
-            .search_sessions => switch (try search_sessions.parse(arena, if (too_long) null else bytes)) {
-                .rejected => |message| return call.resolve(run, unit, false, message),
-                .request => |request| {
-                    const page = try arena.create(@import("session_search.zig").Page);
-                    const found = try search_sessions.answer(arena, page, unit.searchCorpus(&request, page));
-                    return call.resolve(run, unit, found.succeeded, found.text);
-                },
-            },
-            .read_transcript => {
-                const outline = try arena.create(read_transcript.Reading);
-                outline.* = .{};
-                call.transcript = outline;
-                const check: tools.core_tools.ReadTranscriptCheck = if (too_long) .{ .rejected = "the arguments take more than 4096 bytes" } else try tools.core_tools.checkReadTranscript(arena, bytes, &outline.arguments);
-                if (check == .rejected) return call.resolve(run, unit, false, try read_transcript.refusal(arena, check.rejected));
-                const question = try outline.start(arena, call.input.session.slice());
-                try call.submitTranscript(run, unit, .{ .transcript = question });
-            },
-            .curr_time => {
-                if (!try CurrentTime.valid(arena, bytes)) return call.resolve(run, unit, false, CurrentTime.refusal);
-                const buf = try arena.create([64]u8);
-                try call.resolve(run, unit, true, @import("codecs/responses_clock.zig").answer(std.Io.Clock.real.now(run.shared.io).toSeconds(), buf));
-            },
-            .list_models => {
-                const request = try ListModels.parse(arena, bytes) orelse return call.resolve(run, unit, false, ListModels.refusal);
-                call.snapshot = try ListModels.snapshotFor(run, arena, &call.input, request);
-                _ = try unit.submit(.{ .catalog = .{ .arena = arena, .need = try call.snapshot.selection(arena) } });
-            },
-            .skill => {
-                const check: tools.core_tools.StartAgentCheck = if (too_long) .{ .rejected = "the arguments take more than 4096 bytes" } else try tools.core_tools.checkSkill(arena, bytes, &call.skill);
-                if (check == .rejected) return call.settleSkill(run, unit, .{ .failed = .{ .code = .skills_unavailable, .bytes = check.rejected } });
-                _ = try unit.submit(.{ .skill_context = .{ .arena = arena, .session = call.input.session.slice(), .reload = call.skill.operation == .reload } });
-            },
-            .find_tools => {
-                const query = try arena.create(find_tools.Call);
-                query.* = if (too_long) .{ .refusal = tools.core_tools.find_tools_too_long } else try find_tools.parse(arena, bytes);
-                if (query.reloads()) query.words.report = try findToolsReload(run, arena);
-                _ = try unit.submit(.{ .core_write = .{ .faults = run.shared.probes.storeFaults(.action_result), .input = .{ .find_tools = .{ .binding = binding, .arena = arena, .words = &query.words, .refusal = query.refusal } } } });
-            },
-            .message_agent => {
-                const message = try arena.create(AgentSend);
-                message.* = .{ .parsed = try .parse(arena, bytes) };
-                call.message = message;
-                const target = message.parsed.id.slice();
-                if (!session_id.valid(target)) return call.postMessage(run, null);
-                message.lookup = .{ .query = .{ .birth = .{ .target = target } } };
-                try call.lend(run, run.shared.store.bindToRef(target), &message.lookup.loan, target);
-            },
-            .start_agent => {
-                const spawn = try arena.create(AgentSpawn);
-                spawn.* = .{};
-                call.spawn = spawn;
-                const check: tools.core_tools.StartAgentCheck = if (too_long)
-                    .{ .rejected = std.fmt.comptimePrint("the arguments take more than {d} bytes", .{tools.core_tools.start_agent_max_argument_bytes}) }
-                else
-                    try tools.core_tools.checkStartAgentWithPresets(arena, bytes, run.settings.presets, &spawn.args);
-                if (check == .rejected) return call.refuseStart(run, unit, check.rejected);
-                const args = &spawn.args;
-                try args.inheritCallingRoute(call.input.calling_model.slice(), call.input.calling_connection);
-                const configured = args.namedProvider();
-                if (!args.explicit_model) return call.chooseModel(run, unit, .{ .inherited_or_preset = configured orelse call.input.calling_connection });
-                if (configured) |name| return call.chooseModel(run, unit, .{ .explicit = name });
-                spawn.choice = .{ .query = .{ .choice = .{ .session = call.input.session.slice(), .model = args.requestedModel() } } };
-                try call.lend(run, unit.lane, &spawn.choice.loan, call.input.session.slice());
-            },
-            .list_mcp_servers, .configure_mcp_server => unreachable,
-        }
-    }
-
-    fn lend(call: *CoreCall, run: *Run, target: *store_module.Store.WaitingLane, loan: *store_module.LaneLoan, session: []const u8) !void {
-        call.parked_on = try target.lend(loan, session, store_module.LaneUnit.dispatchWake(run.shared.lifecycle.dispatchSender()));
-    }
-
-    fn resumeParked(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit) !enum { pending, finished } {
-        call.parked_on = null;
-        switch (call.input.tool) {
-            .read_transcript => try call.resumeTranscript(run, unit, call.remote.?.result()),
-            .message_agent => {
-                const message = call.message.?;
-                if (message.send) |*hop| {
-                    try settled(hop.loan.result);
-                    return .finished;
-                }
-                try message.lookup.loan.result;
-                try call.postMessage(run, if (message.lookup.query.birth.answer) |found| found.birth_id else null);
-            },
-            .start_agent => {
-                const spawn = call.spawn.?;
-                if (spawn.birth) |*birth| {
-                    try settled(birth.loan.result);
-                    return .finished;
-                }
-                try spawn.choice.loan.result;
-                if (run.shared.model_lists.request(.use).wake) run.shared.lifecycle.wakeDispatch();
-                const arena = call.memory.allocator();
-                call.snapshot = try run.shared.model_lists.capture(arena, .{ .discovery = .{ .model = spawn.args.requestedModel() } });
-                _ = try unit.submit(.{ .catalog = .{ .arena = arena, .need = try call.snapshot.selection(arena) } });
-            },
-            .find_tools, .list_models, .search_sessions, .skill, .stop_action, .curr_time, .list_mcp_servers, .configure_mcp_server => unreachable,
-        }
-        return .pending;
-    }
-
-    fn postMessage(call: *CoreCall, run: *Run, birth: ?u64) !void {
-        const message = call.message.?;
-        message.send = .sending(.{ .binding = call.input.binding, .target = message.parsed.id.slice(), .birth = birth, .message = message.parsed.text }, run.shared.probes.storeFaults(.action_result));
-        call.parked_on = try message.send.?.dispatch(run.shared.store, store_module.LaneUnit.dispatchWake(run.shared.lifecycle.dispatchSender()));
-    }
-
-    fn chooseModel(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, request: child_model_choice.Request) !void {
-        const spawn = call.spawn.?;
-        const model = spawn.args.requestedModel();
-        const transition = child_model_choice.transition(request, model, run.shared.usage);
-        const accepted = switch (transition) {
-            .start => |accepted| accepted,
-            .fail => |*failure| {
-                if (failure.refresh) |*refresh| {
-                    for (refresh.connections()) |name| _ = run.shared.model_lists.request(.{ .live = name });
-                    run.shared.lifecycle.wakeDispatch();
-                }
-                return call.refuseStart(run, unit, failure.kind.reason());
-            },
-        };
-        if (accepted.remember) |name| {
-            spawn.route = .{ .model = model, .connection = try spawn.args.useProvider(name) };
-        }
-        _ = try unit.submit(.{ .skill_context = .{ .arena = call.memory.allocator(), .session = call.input.session.slice(), .reload = false } });
-    }
-
-    fn refuseStart(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, reason: []const u8) !void {
-        const text = try std.fmt.allocPrint(call.memory.allocator(), "Rui could not start the agent: {s}. Nothing was started.", .{reason});
-        try call.resolve(run, unit, false, text);
-    }
-
-    fn birthAgent(call: *CoreCall, run: *Run, workspace: []const u8) !void {
-        const arena = call.memory.allocator();
-        const spawn = call.spawn.?;
-        const store = run.shared.store;
-        const session = call.input.session.slice();
-        spawn.inheritance = try child_environment.Inheritance.init(run.shared.environments, session, run.shared.allocator, arena);
-        const committed = spawn.inheritance.?.messageCallback();
-        spawn.prepared = try session_skills.prepareCreation(arena, run.shared.allocator, run.shared.io, workspace, run.settings.bash_facts.home, .{ .bytes = spawn.args.task });
-        var input: store_module.BirthInput = .{
-            .io = store.io,
-            .served = undefined,
-            .tools = undefined,
-            .binding = call.input.binding,
-            .caller = session,
-            .task = undefined,
-            .attached = undefined,
-            .configuration = undefined,
-            .committed = committed,
-            .initial_skills = spawn.prepared.initial,
-            .captured = if (spawn.prepared.captured) |*value| value else null,
-            .choice = spawn.route,
-            .result_buffer = &spawn.result,
-        };
-        spawn.args.describe(&input);
-        spawn.birth = store_module.agentBirth(store, input, &spawn.key, run.shared.probes.storeFaults(.action_result));
-        call.parked_on = try spawn.birth.?.dispatch(store, store_module.LaneUnit.dispatchWake(run.shared.lifecycle.dispatchSender()));
-    }
-
-    fn submitTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, request: store_module.LaneUnit.Request) !void {
-        const target = run.shared.store.bindToRef(call.transcript.?.request.session.slice());
-        if (target == unit.lane) {
-            _ = try unit.submit(request);
-            return;
-        }
-        const job = call.remote orelse try call.memory.allocator().create(store_module.LaneUnit.TranscriptLoan);
-        call.parked_on = try job.post(target, call.transcript.?.request.session.slice(), run.shared.lifecycle.dispatchSender(), request);
-        call.remote = job;
-    }
-
-    fn resumeTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, completed: anyerror!store_module.LaneUnit.Result) !void {
-        call.advanceTranscript(run, unit, completed) catch |err| {
-            call.remote = null;
-            const answer = try call.transcript.?.failure(call.memory.allocator(), err);
-            try call.resolve(run, unit, answer.succeeded, answer.text);
-        };
-    }
-
-    fn advanceTranscript(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, completed: anyerror!store_module.LaneUnit.Result) !void {
-        const arena = call.memory.allocator();
-        const transcript = call.transcript.?;
-        if (try transcript.acceptRound(arena, try completed)) |request| return call.submitTranscript(run, unit, request);
-        if (transcript.nextWindow()) |win| {
-            const target = run.shared.store.bindToRef(transcript.request.session.slice());
-            try call.submitTranscript(run, unit, win.request(run.shared.store, target, &call.reader));
-            return;
-        }
-        call.remote = null;
-        return call.resolve(run, unit, true, try transcript.finish(arena));
-    }
-
-    fn resolve(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, succeeded: bool, text: []const u8) !void {
-        _ = try unit.submit(.{ .core_write = .{ .faults = run.shared.probes.storeFaults(.action_result), .input = .{ .resolve_core = .{ .binding = call.input.binding, .code = if (succeeded) .succeeded else .failed, .result = text } } } });
-    }
-
-    fn settleSkill(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, value: store_module.CapturedSkill) !void {
-        const arena = call.memory.allocator();
-        const captured = try arena.create(store_module.CapturedSkill);
-        captured.* = value;
-        _ = try unit.submit(.{ .core_write = .{ .faults = run.shared.probes.storeFaults(.action_result), .input = .{ .settle_skill = .{ .binding = call.input.binding, .allocator = arena, .captured = captured } } } });
-    }
-};
+const stop_tool = @import("product").bundled.stop_tool;
+const action_page = @import("action_read.zig");
+const Calls = @import("product").bundled.calls.Bind(Run, NativeTurn, Home);
+const CoreCall = if (bundled) Calls.CoreCall else opaque {};
+const ListModels = Calls.ListModels;
+const findToolsReload = Calls.findToolsReload;
 
 const Home = struct {
     relist: ?*server_mcp_relist.Relist = null,
@@ -1476,14 +1000,14 @@ const Home = struct {
     }
 
     pub fn start(home: *Home, native: *NativeTurn, now: ?u64) !bool {
-        if (home.takeParked()) |call| {
+        if (bundled) if (home.takeParked()) |call| {
             home.core_call = call;
             switch (try call.resumeParked(native.run, &home.link.unit)) {
                 .pending => home.park(),
                 .finished => home.clearCore(),
             }
             return true;
-        }
+        };
         if (try home.link.unit.startFailure(home.othersReady())) return true;
         if (home.link.unit.reconcile()) return true;
         if (!native.run.shared.lifecycle.acceptsPreparation()) {
@@ -1527,7 +1051,7 @@ const Home = struct {
             .mcp => return home.link.mcp.start(unit, native.attempts, toolResults(native.run)),
             .relist => return if (home.relist) |owner| owner.saveCatalog(unit) else false,
             .core => return !unit.discovering() and unit.lane.current() and try home.pickCore(native),
-            .local => return home.link.local.start(unit, native.attempts, toolResults(native.run), native.now()),
+            .local => return bundled and try home.link.local.start(unit, native.attempts, toolResults(native.run), native.now()),
             .recovery => return unit.submit(.{ .recover = .{ .actions = native.activeActions(), .models = native.activeOperations(), .hold_models = native.run.shared.probes.releaseRetryRecovery() } }),
             .survey => return unit.survey(native.turnsPaused(), native.dispatchCapacity()),
             .message_read => return unit.submit(.{ .prepare = &home.messages }),
@@ -1547,7 +1071,7 @@ const Home = struct {
     pub fn startAdmission(home: *Home, native: *NativeTurn, class: execution_turn.Kind, observed: ?u64) !bool {
         const unit = &home.link.unit;
         if (unit.discovering() or !unit.lane.current()) return false;
-        if (class == .bash) return home.pickBash(native);
+        if (class == .bash) return bundled and try home.pickBash(native);
         if (comptime test_pause.enabled) {
             if (commitHeld(native.run)) return false;
         }
@@ -1620,6 +1144,7 @@ const Home = struct {
         const unit = &home.link.unit;
         switch (work) {
             .action => |input| {
+                if (!bundled) return error.CorruptStore;
                 std.debug.assert(unit.lane.homes(&input.binding.session));
                 std.debug.assert(home.core_call == null);
                 home.core_call = try run.shared.allocator.create(CoreCall);
@@ -1636,28 +1161,23 @@ const Home = struct {
                 return home.link.mcp.admit(native.attempts, toolResults(run), run.settings.mcp_servers, call);
             },
             inline .read_image, .github_pr_watch, .timer => |call, kind| {
+                if (!bundled) return error.CorruptStore;
                 return home.link.local.admit(kind, native.attempts, toolResults(run), call, &home.link.unit, &native.watch_config);
             },
         }
     }
 
-    fn executeCore(home: *Home, native: *NativeTurn) !void {
-        const call = home.core_call.?;
-        const run = native.run;
-        switch (call.input.tool) {
-            .list_mcp_servers, .configure_mcp_server => {
-                defer home.clearCore();
-                return home.link.local.manage(native.attempts, toolResults(run), &home.link.unit, run.settings.mcp_management, &call.input, call.bytes);
-            },
-            else => {
-                try call.execute(run, &home.link.unit);
-                home.park();
-            },
-        }
+    fn pickedWork(result: anyerror!?store_module.CoreWork, draining: bool) !?store_module.CoreWork {
+        const work = try result;
+        return if (draining) null else work;
     }
 
-    fn clearCore(home: *Home) void {
-        if (home.core_call) |call| call.deinit();
+    pub fn settled(result: anyerror!void) !void {
+        result catch |err| if (err != error.StaleActionAttemptBinding) return err;
+    }
+
+    pub fn clearCore(home: *Home) void {
+        if (bundled) if (home.core_call) |call| call.deinit();
         home.core_call = null;
     }
 
@@ -1667,7 +1187,7 @@ const Home = struct {
         const capacity = native.dispatchCapacity().workInput();
         if (!lane.current() or !capacity.bash_open or !lane.ready.answers(lane.admissionGate(), native.turnsPaused(), capacity).kept().bash) return false;
         var free: [store_module.cohort_max]u8 = undefined;
-        const buffers = reservedBashLanes(run, native.workspace, 1, &free);
+        const buffers = Shell.reservedBashLanes(run, native.workspace, 1, &free);
         if (buffers.len == 0 or !coverNextCall(run)) return false;
         const token = run.slots.take() orelse return false;
         const buffer = buffers[0];
@@ -1744,14 +1264,9 @@ const Home = struct {
         const unit = &home.link.unit;
         const loan = home.nextLoan();
         _ = home.link.ready.popFirst();
-        if (slot.* == .bash) {
+        if (bundled and slot.* == .bash) {
             loan.* = .{ .action = undefined };
-            const output = try loan.action.prepare(run, slot) orelse return true;
-            if (!loan.action.claim(run)) return error.DuplicateTerminalDelivery;
-            unit.settleAction(output, home.othersReady()) catch |err| {
-                loan.action.finish(run, err);
-                return err;
-            };
+            try loan.action.submit(run, slot, unit, home.othersReady());
             return true;
         }
         const completion = slot.provider.completion.?;
@@ -1776,11 +1291,6 @@ const Home = struct {
         }
         try home.link.unit.settleModel(output, home.othersReady());
         return true;
-    }
-
-    fn stopResult(result: @FieldType(store_module.LaneUnit.Result, "stopped")) !stop_tool.Next {
-        const outcome = result catch |err| return if (err == error.StaleActionAttemptBinding) .done else err;
-        return stop_tool.afterStop(outcome);
     }
 
     fn abandonRound(home: *Home, slot: *const ExecutionSlot) void {
@@ -1879,7 +1389,7 @@ const Home = struct {
         if (failure) |err| return err;
     }
 
-    fn park(home: *Home) void {
+    pub fn park(home: *Home) void {
         const call = home.core_call orelse return;
         if (call.parked_on == null) return;
         const lane = home.link.unit.lane;
@@ -1901,7 +1411,7 @@ const Home = struct {
     fn drainPending(homes: []Home, sweep: *const independent.Sweep) bool {
         if (sweep.busy()) return true;
         for (homes) |*home| {
-            while (home.takeParked()) |call| call.deinit();
+            if (bundled) while (home.takeParked()) |call| call.deinit();
             if (home.link.unit.lane.ready.parked != null) return true;
         }
         return false;
@@ -1913,7 +1423,7 @@ const Home = struct {
     }
 
     fn hostedResult(home: *const Home) bool {
-        return home.link.local.pending != null or home.link.mcp.delivering();
+        return (bundled and home.link.local.pending != null) or home.link.mcp.delivering();
     }
 
     fn grouped(home: *const Home) bool {
@@ -1938,9 +1448,9 @@ const Home = struct {
             return survival(unit.lost());
         }
         const completed = unit.completion();
-        switch (answerOwner(.{ .draining = draining, .core_call = home.core_call != null, .local_pending = home.link.local.pending != null })) {
+        switch (answerOwner(.{ .draining = draining, .core_call = home.core_call != null, .local_pending = bundled and home.link.local.pending != null })) {
             .dropped_core => return home.clearCore(),
-            .local => return home.link.local.finish(unit, &completed, native.attempts, toolResults(run), &native.watch_config, draining),
+            .local => return if (bundled) home.link.local.finish(unit, &completed, native.attempts, toolResults(run), &native.watch_config, draining) else error.CorruptStore,
             .home => {},
         }
         switch (completed) {
@@ -1969,6 +1479,7 @@ const Home = struct {
                 switch (revocation(slot, stopped)) {
                     .already_stopping => return,
                     .stop => {
+                        if (!bundled) return error.CorruptStore;
                         slot.bash.stop_accepted = true;
                         _ = run.slots.changeBash(slot, bash.Execution.requestStop, .{native.now()});
                         return;
@@ -1997,66 +1508,16 @@ const Home = struct {
             .claim => |answer| return finishClaim(run, answer),
             .survey, .preparation => |answer| return answer,
             .core_pick => |result| {
-                if (try CoreCall.selected(result, draining)) |work| try home.picked(native, work);
+                if (try pickedWork(result, draining)) |work| try home.picked(native, work);
                 return;
             },
             .core_done => |result| {
                 defer home.clearCore();
-                return CoreCall.settled(result);
+                return settled(result);
             },
-            .stopped => |result| {
-                const call = home.core_call.?;
-                const arena = call.memory.allocator();
-                switch (try stopResult(result)) {
-                    .done => home.clearCore(),
-                    .refused => |reason| return call.resolve(run, unit, false, try stop_tool.refusal(arena, reason)),
-                    .read => {
-                        call.result = try arena.create(action_page.Read);
-                        _ = try unit.submit(.{ .action_read = .{ .arena = arena, .request = call.target, .out = call.result } });
-                    },
-                }
-                return;
-            },
-            .action_read => |result| {
-                try result;
-                const call = home.core_call.?;
-                return call.resolve(run, unit, true, try stop_tool.render(call.memory.allocator(), call.result));
-            },
-            .transcript, .parts => {
-                try home.core_call.?.resumeTranscript(run, unit, completed);
-                return home.park();
-            },
-            .skill_context => |result| {
-                const call = home.core_call.?;
-                const context = try result;
-                if (call.input.tool == .start_agent) {
-                    try call.birthAgent(run, context.workspace);
-                    return home.park();
-                }
-                const capture = try session_skills.captureFrom(call.memory.allocator(), run.shared.allocator, run.shared.io, context.workspace, context.catalog, &call.skill, run.settings.bash_facts.home, .{ .latest = context.latest });
-                return call.settleSkill(run, unit, capture);
-            },
-            .catalog => |result| {
-                const call = home.core_call.?;
-                if (call.input.tool == .start_agent) {
-                    const spawn = call.spawn.?;
-                    return call.chooseModel(run, unit, .{ .lookup = .{ .saved = spawn.savedProvider(), .candidates = call.snapshot.observeModel(try result, run.shared.usage, &spawn.candidates) } });
-                }
-                const text = try ListModels.render(run, call.memory.allocator(), call.snapshot, try result);
-                return call.resolve(run, unit, true, text);
-            },
-            .arguments => |a| {
-                if (home.core_call) |call| {
-                    std.debug.assert(a.reader == &call.reader.?);
-                    if (call.transcript != null) {
-                        try call.resumeTranscript(run, unit, completed);
-                        return home.park();
-                    }
-                    return call.advanceArguments(native, home, @intCast(a.start + a.length), a.result);
-                }
-                try a.result;
-                bash.Preparation.acceptWindow(a.reader, a.start, a.length);
-                return;
+            .stopped, .action_read, .transcript, .parts, .skill_context, .catalog, .arguments => {
+                if (!bundled) return error.CorruptStore;
+                return Calls.finish(native, home, completed);
             },
             else => {},
         }
@@ -2083,14 +1544,8 @@ const Home = struct {
             .mcp_refuse => |answer| return answer,
             .action, .hosted_admit, .mcp_input, .mcp_hand, .hosted_check, .mcp_tasks => return home.link.mcp.finish(unit, native.attempts, toolResults(run), run.settings.mcp_servers, completed, draining),
             .bash => |bash_answer| {
-                const held = home.link.bash.?;
-                home.link.bash = null;
-                if (draining) {
-                    run.slots.giveBack(&.{held.token});
-                    _ = try bash_answer;
-                    return;
-                }
-                if (try action_attempt.attachSettled(native.attempts, held.token, bash_labels, bash_answer)) |attempt| queueBashAttempt(run, held.buffer, attempt);
+                if (!bundled) return error.CorruptStore;
+                try Shell.admitted(run, &home.link.bash, native.attempts, bash_answer, draining);
             },
         }
         return kept;
@@ -2139,7 +1594,7 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
         }
         home.link.mcp.shutdown(toolResults(run));
         home.clearCore();
-        home.link.local.shutdown(native.attempts, toolResults(run));
+        if (bundled) home.link.local.shutdown(native.attempts, toolResults(run));
         home.link.unit.detach();
         home.messages.deinit();
         home.continuations.deinit();
@@ -2344,8 +1799,10 @@ const NativeTurn = struct {
             sweep.note(advanceCredentialWork(run, reactor, worker, .{ .lanes = native.workspace }, &native.workspace.listings));
         };
         sweep.note(native.advanceDurableLaunches());
-        sweep.note(native.advanceBashPreparation());
-        sweep.note(advanceBash(run, native.workspace, native.now()));
+        if (bundled) {
+            sweep.note(native.advanceBashPreparation());
+            sweep.note(Shell.advanceBash(run, native.workspace, native.now()));
+        }
         const scanned = native.now();
         sweep.note(native.advanceRetainedCleanup(scanned, cleanup));
         if (lifecycle.memoryWorkDue() and (run.shared.store.kind() != .sqlite or primary.available())) {
@@ -2379,13 +1836,17 @@ const NativeTurn = struct {
         native.measurement.waited(started, native.now());
     }
 
+    pub fn results(native: *NativeTurn) tool_result.Results {
+        return toolResults(native.run);
+    }
+
     fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, attempts: action_attempt.Parts) NativeTurn {
         return .{
             .run = run,
             .workspace = workspace,
             .reactor = reactor,
             .measurement = measurement,
-            .watch_config = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin()),
+            .watch_config = if (bundled) .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin()) else .{},
             .attempts = attempts,
         };
     }
@@ -2415,7 +1876,7 @@ const NativeTurn = struct {
     }
 
     pub noinline fn advanceBashPreparation(self: *NativeTurn) bool {
-        return callAdvanceBashPreparation(self.run, self.workspace);
+        return Shell.advanceBashPreparation(self.run, self.workspace);
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -2439,7 +1900,7 @@ const NativeTurn = struct {
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
-        for (self.run.homes) |link| if (link.local.any() or link.mcp.busy()) return true;
+        for (self.run.homes) |link| if ((bundled and link.local.any()) or link.mcp.busy()) return true;
         return self.run.slots.status().occupied != 0;
     }
 
@@ -2742,7 +2203,6 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
     work.response = null;
 }
 
-const callAdvanceBashPreparation = advanceBashPreparation;
 const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
@@ -2936,6 +2396,7 @@ test "model settlement offers Bash only for one call with credit, a free Bash la
     defer custody.releaseUnused(provider_token) catch unreachable;
     try std.testing.expect(run.settlementBashCapacity(0) == .bash_not_single);
     try std.testing.expect(run.settlementBashCapacity(2) == .bash_not_single);
+    if (!bundled) return std.testing.expect(run.settlementBashCapacity(1) == .bash_preparation_busy);
     try std.testing.expect(run.settlementBashCapacity(1).offer.free_credit == .one);
     const token = custody.reserve().?;
     try std.testing.expect(run.settlementBashCapacity(1) == .bash_no_credit);
@@ -3001,181 +2462,9 @@ fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     const active: *const NativeTurn = @ptrCast(@alignCast(context));
     for (active.run.homes) |link| {
-        if (link.local.contains(action_id) or link.mcp.contains(action_id)) return true;
+        if ((bundled and link.local.contains(action_id)) or link.mcp.contains(action_id)) return true;
     }
     return active.run.slots.find(.{ .action = action_id }) != null;
-}
-
-fn bashScratch(run: *Run) bash.Scratch {
-    return .{
-        .io = run.shared.io,
-        .path = run.shared.lease.paths.scratch.slice(),
-        .budget = run.shared.retention.sharedBudget().narrowed(run.settings.limits.bash_scratch_limit_bytes),
-    };
-}
-
-fn advanceBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp) bool {
-    var made_progress = takeBashGroupAnswers(run);
-    var checks: BashGroupChecks = .{};
-    var walk = run.slots.each(.bash);
-    while (walk.next()) |slot| made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
-    made_progress = serviceDueBash(run, workspace, now, &checks) or made_progress;
-    var buffer: [256]u32 = undefined;
-    const ready: ?[]u32 = if (run.bash_ready) |set| set.take(&buffer) else &.{};
-    if (ready) |tokens| {
-        std.mem.sortUnstable(u32, tokens, {}, std.sort.asc(u32));
-        var last: ?u32 = null;
-        for (tokens) |token| {
-            if (last == token) continue;
-            last = token;
-            const slot = run.slots.find(.{ .quiet = token }) orelse continue;
-            if (slot.bash.execution.due(now)) continue;
-            made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
-        }
-    } else {
-        var quiet_walk = run.slots.each(.bash_quiet);
-        while (quiet_walk.next()) |slot| {
-            if (slot.bash.execution.due(now)) continue;
-            made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
-        }
-    }
-    return checks.submit(run, workspace) or made_progress;
-}
-
-fn serviceDueBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp, checks: *BashGroupChecks) bool {
-    var walk = run.slots.dueBash(now) orelse return false;
-    var made_progress = false;
-    while (walk.next()) |slot| made_progress = serviceBashGathering(run, slot, workspace, checks) or made_progress;
-    return made_progress;
-}
-
-fn startBashGroupScan(run: *Run, wake: DispatchWake.Sender) ?std.Thread {
-    const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
-    scanner.* = .{ .io = run.shared.io, .wake = wake };
-    const thread = signal_stack.spawn(.{}, bash_group_scan.Scanner.run, .{scanner}) catch {
-        run.shared.allocator.destroy(scanner);
-        return null;
-    };
-    run.bash_groups = scanner;
-    return thread;
-}
-
-fn takeBashGroupAnswers(run: *Run) bool {
-    const scanner = run.bash_groups orelse return false;
-    var into: [bash_group_scan.capacity]bash_group_scan.Answer = undefined;
-    var made_progress = false;
-    for (scanner.take(&into)) |answer| {
-        const slot = run.slots.at(answer.token);
-        if (slot.* != .bash) continue;
-        const awaited = slot.bash.execution.awaitedGroupCheck() orelse continue;
-        if (!std.meta.eql(awaited, answer.check)) continue;
-        made_progress = run.slots.changeBash(slot, bash.Execution.answerGroupCheck, .{ answer.alone, std.Io.Clock.Timestamp.now(run.shared.io, .awake) }) or made_progress;
-    }
-    return made_progress;
-}
-
-fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, checks: *BashGroupChecks) bool {
-    const made_progress = serviceBash(run, slot, workspace);
-    if (slot.* != .bash) return made_progress;
-    const check = slot.bash.execution.owedGroupCheck() orelse return made_progress;
-    checks.add(@intCast(run.slots.indexOf(slot)), check);
-    return (checks.len == checks.checks.len and checks.submit(run, workspace)) or made_progress;
-}
-
-const BashGroupChecks = struct {
-    checks: [bash.group_check_batch]bash.GroupCheck = undefined,
-    tokens: [bash.group_check_batch]u32 = undefined,
-    len: usize = 0,
-
-    fn add(self: *BashGroupChecks, token: u32, check: bash.GroupCheck) void {
-        self.checks[self.len] = check;
-        self.tokens[self.len] = token;
-        self.len += 1;
-    }
-
-    fn submit(self: *BashGroupChecks, run: *Run, workspace: *Workspace) bool {
-        defer self.len = 0;
-        if (self.len == 0) return false;
-        const checks = self.checks[0..self.len];
-        const tokens = self.tokens[0..self.len];
-        const accepted = if (run.bash_groups) |scanner| scanner.ask(tokens, checks) else 0;
-        for (tokens[0..accepted]) |token| run.slots.changeBash(run.slots.at(token), bash.Execution.askedGroupCheck, .{});
-        if (accepted == self.len) return false;
-
-        var alone: [bash.group_check_batch]bool = undefined;
-        const remaining = alone[0 .. self.len - accepted];
-        bash.groupsAlone(checks[accepted..], remaining);
-        const answered = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-        var made_progress = false;
-        for (tokens[accepted..], remaining) |token, is_alone| {
-            const slot = run.slots.at(token);
-            made_progress = run.slots.changeBash(slot, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
-            if (is_alone) made_progress = serviceBash(run, slot, workspace) or made_progress;
-        }
-        return made_progress;
-    }
-};
-
-fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
-    var made_progress = false;
-    switch (slot.*) {
-        .bash => |*active| {
-            if (active.completed != null) return false;
-            if (comptime test_pause.enabled) {
-                if (active.gate == .holding_exit) {
-                    if (actionHeld(run, .action_bash_exit_observed, active.attempt.binding)) return false;
-                    active.gate = .unpassed;
-                }
-            }
-            const service = run.slots.changeBash(slot, bash.Execution.service, .{ bashScratch(run), @as([]u8, &workspace.bash_window) });
-            made_progress = made_progress or service.made_progress;
-            if (service.cleanup) |cutoff| {
-                @import("stderr.zig").diagnostic("rui: Bash cleanup unconfirmed action={d} original_pid={d} original_pgid={d} reason={t} phase={t} signal_failed={}\n", .{
-                    active.attempt.binding.action_id, cutoff.spawn_pgid, cutoff.spawn_pgid, cutoff.reason, cutoff.phase, cutoff.signal_failed,
-                });
-            }
-            if (service.timeout_action) |action| {
-                run.shared.probes.traceActionDeadline("bash_deadline_serviced", action.deadline_ns, action.signal_failed, active.attempt.binding);
-            }
-            run.shared.probes.traceBashExit(service.leader_observed, active.attempt.binding);
-            if (comptime test_pause.enabled) {
-                if (service.leader_observed == .open_pipes and actionHeld(run, .action_bash_exit_observed, active.attempt.binding)) {
-                    active.gate = .holding_exit;
-                    return true;
-                }
-            }
-            if (service.fault) |err| {
-                made_progress = failBash(run, slot, "Bash process service", err) or made_progress;
-            }
-            if (active.delivery == .open and service.retired) {
-                if (run.homes.len != 0) {
-                    if (comptime test_pause.enabled) {
-                        if (holdBashResult(run, active)) return made_progress;
-                    }
-                    const binding = active.attempt.binding;
-                    const home = run.homeOf(&binding.session);
-                    active.completed = .{ .slot = active.attempt.token.index };
-                    home.ready.append(&active.completed.?.node);
-                } else completeBash(run, slot);
-                made_progress = true;
-            }
-            if (active.delivery == .closed and service.retired) {
-                if (comptime test_pause.enabled) {
-                    if (active.gate == .holding_result) {
-                        if (actionHeld(run, .action_result_committed, active.attempt.binding)) return made_progress;
-                        active.gate = .result_passed;
-                    }
-                }
-                const closed = &active.delivery.closed;
-                const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-                if (now.raw.nanoseconds >= closed.reclaim_at.raw.nanoseconds) {
-                    made_progress = reclaimBash(run, slot, now) or made_progress;
-                }
-            }
-        },
-        else => {},
-    }
-    return made_progress;
 }
 
 fn messageDecline(action_id: u64, session: []const u8) protocol.PermissionDecisionCommand {
@@ -3186,268 +2475,16 @@ fn messageDecline(action_id: u64, session: []const u8) protocol.PermissionDecisi
     return command;
 }
 
-fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
-    const asked = try run.execution.askMcpLists(arena, null);
-    defer arena.free(asked);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try find_tools.writeReload(&out.writer, asked);
-    return out.written();
-}
-
-const CurrentTime = struct {
-    const refusal = "Expected an empty object.";
-
-    fn valid(arena: std.mem.Allocator, bytes: []const u8) !bool {
-        _ = std.json.parseFromSliceLeaky(struct {}, arena, bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return false,
-        };
-        return true;
-    }
-};
-
-const ListModels = struct {
-    const refusal = "Use an optional connection name or model ID, and an optional boolean refresh.";
-
-    fn snapshotFor(run_state: *Run, arena: std.mem.Allocator, input: *const store_module.CoreActionInput, request: Request) !ModelLists.Snapshot {
-        const query: ModelLists.Query = if (request.model) |id| .{ .model = id } else .{ .connection = request.connection orelse input.calling_connection };
-        const lists = run_state.shared.model_lists;
-        const receipt = lists.request(if (request.refresh) .{ .manual = switch (query) {
-            .connection => |name| name,
-            .model => null,
-        } } else .use);
-        if (receipt.wake) run_state.shared.lifecycle.wakeDispatch();
-        return lists.capture(arena, .{ .discovery = query });
-    }
-
-    fn render(run_state: *Run, arena: std.mem.Allocator, snapshot: ModelLists.Snapshot, facts: []const @import("model_catalog.zig").Entry) ![]const u8 {
-        var out: std.Io.Writer.Allocating = .init(arena);
-        try out.writer.writeAll("{");
-        _ = try snapshot.write(&out.writer, facts, run_state.shared.usage);
-        try out.writer.writeAll(",\"presets\":[");
-        for (run_state.settings.presets, 0..) |preset, index| {
-            if (index != 0) try out.writer.writeByte(',');
-            try std.json.Stringify.encodeJsonString(preset.name, .{}, &out.writer);
-        }
-        try out.writer.writeAll("]}");
-        return out.written();
-    }
-
-    const Request = struct {
-        connection: ?connection.Name = null,
-        model: ?[]const u8 = null,
-        refresh: bool = false,
-    };
-
-    fn read(store: *store_module.Store, arena: std.mem.Allocator, input: *const store_module.CoreActionInput) !?Request {
-        if (input.arguments.reference.length > 4096) return null;
-        const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
-        try store.readCoreArguments(input, bytes);
-        return parse(arena, bytes);
-    }
-
-    fn parse(arena: std.mem.Allocator, bytes: []const u8) !?Request {
-        const Parsed = struct { connection: ?[]const u8 = null, model: ?[]const u8 = null, refresh: bool = false };
-        const parsed = std.json.parseFromSliceLeaky(Parsed, arena, bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        };
-        if (parsed.connection != null and parsed.model != null) return null;
-        if (parsed.model) |id| if (!@import("model_capability.zig").validModelSyntax(id)) return null;
-        return .{
-            .connection = if (parsed.connection) |name| connection.Name.parse(name) orelse return null else null,
-            .model = parsed.model,
-            .refresh = parsed.refresh,
-        };
-    }
-};
-
-fn queueBashAttempt(run: *Run, lane: u8, attempt: action_attempt.Attempt) void {
-    const slot = run.slots.at(attempt.token.index);
-    std.debug.assert(slot.* == .free);
-    run.slots.moveSlot(run.shared.lifecycle, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane });
-}
-
-fn startOldestBash(run: *Run, workspace: *Workspace) bool {
-    const found = BashLaneUses.of(run);
-    if (run.homes.len == 0) for (found.uses[0..found.len]) |use| {
-        if (use.stage == .preparing) return false;
-    };
-    var eligible = found.uses;
-    for (eligible[0..found.len], found.slots[0..found.len]) |*use, slot| {
-        use.available = run.canPrepareBash(slot.bash_preparing.attempt.binding);
-        if (comptime test_pause.enabled) {
-            if (actionHeld(run, .action_attempt_committed, slot.bash_preparing.attempt.binding)) use.available = false;
-        }
-    }
-    const next = BashLanes.nextToPrepare(eligible[0..found.len]) orelse return false;
-    prepareBashAttempt(run, workspace, found.slots[next]);
-    return true;
-}
-
-fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) void {
-    const active = &slot.bash_preparing;
-    active.stage = .preparing;
-    const buffer = workspace.bash_lanes.at(active.lane);
-    const input = &buffer.input;
-    const head = workspace.bash_lanes.head(active.lane);
-    const action_binding = active.attempt.binding;
-    run.shared.probes.traceAction("bash_prepare_start", action_binding);
-    const arguments = run.shared.store.locate(run.shared.store.bindToRef(input.session.slice()), input.runner.bash.arguments);
-    const known = if (head) |kept| kept.of(input.runner.bash.arguments) else &.{};
-    const seed = if (run.homes.len == 0) known else bash.Preparation.completeHead(known, input.arguments.length);
-    if (buffer.preparation.start(
-        bashScratch(run),
-        run.shared.allocator,
-        arguments,
-        seed,
-        input,
-        run.shared.lease.paths.selector(),
-        run.settings.bash_path,
-        action_binding.action_id,
-        run.shared.probes.bashFaults(),
-    )) |failure| {
-        var owned = failure;
-        finishBashPreparationFailure(run, slot, &owned);
-    }
-}
-
-fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
-    var progressed = false;
-    var walk = run.slots.each(.bash_preparing);
-    while (walk.next()) |slot| progressed = advanceBashLane(run, workspace, slot) or progressed;
-    if (run.shared.lifecycle.launchAllowed()) progressed = startOldestBash(run, workspace) or progressed;
-    var free: [store_module.cohort_max]u8 = undefined;
-    workspace.bash_lanes.release(freeBashLanes(run, &workspace.bash_lanes, &free));
-    return progressed;
-}
-
-fn advanceBashLane(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) bool {
-    const active = &slot.bash_preparing;
-    if (!run.canPrepareBash(active.attempt.binding)) return false;
-    const buffer = workspace.bash_lanes.at(active.lane);
-    const prepared = &buffer.prepared;
-    if (!run.mayPrepare()) {
-        discardBashResources(run, slot, takeBashPreparing(slot, workspace));
-        return true;
-    }
-    switch (active.stage) {
-        .queued => return false,
-        .parked => {
-            const ticket = active.awaiting_sync orelse unreachable;
-            switch (bashLaunchStep(run, slot, ticket)) {
-                .wait => return false,
-                .launch => startDurableBash(run, slot, prepared, ticket),
-                .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
-            }
-        },
-        .preparing => {
-            if (run.homes.len != 0) if (buffer.preparation.windowRequest()) |request| {
-                const home = run.homeOf(&active.attempt.binding.session);
-                _ = home.unit.submit(request) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("Bash argument window", err);
-                    return true;
-                };
-                return true;
-            };
-            var progress = buffer.preparation.advance(prepared, &workspace.bash_window);
-            switch (progress) {
-                .pending => {},
-                .failed => |*failure| finishBashPreparationFailure(run, slot, failure),
-                .prepared => launchPreparedBash(run, slot, prepared),
-            }
-        },
-    }
-    return true;
-}
-
-fn finishBashPreparationFailure(run: *Run, slot: *ExecutionSlot, failure: *bash.PreparationFailure) void {
-    const canonical_failure = failure.cause == error.InvalidCanonicalBashDescriptor or
-        failure.cause == error.ShortCanonicalRead;
-    if (failure.cause == error.BashCommandTooLong) {
-        settleActionFailure(run, slot, .prepare, std.fmt.comptimePrint(
-            "Bash was not started: the decoded command exceeds {d} bytes. Split long content across several smaller commands.",
-            .{tools.bash_max_command_bytes},
-        ));
-    } else if (failure.cause == error.BashStdinTooLong) {
-        settleActionFailure(run, slot, .prepare, std.fmt.comptimePrint(
-            "Bash was not started: decoded stdin exceeds {d} bytes. Split the input across smaller calls or read an existing file.",
-            .{tools.bash_max_stdin_bytes},
-        ));
-    } else if (!canonical_failure) {
-        settleActionFailure(run, slot, .storage_failed, "Bash preparation failed.");
-    }
-    if (failure.cleanup.reclaim(bashScratch(run))) |failed| {
-        retainBashPreparedCleanup(run, slot, failure.cleanup, failed);
-        return;
-    }
-    if (canonical_failure or run.shared.store.isFenced()) {
-        run.shared.lifecycle.fenceDispatch("Bash canonical preparation", failure.cause);
-    }
-    run.release(slot);
-}
-
-fn discardBashResources(
-    run: *Run,
-    slot: *ExecutionSlot,
-    resources: bash.PreparedCleanup,
-) void {
-    var cleanup = resources;
-    if (cleanup.reclaim(bashScratch(run))) |failed| {
-        retainBashPreparedCleanup(run, slot, cleanup, failed);
-        return;
-    }
-    run.release(slot);
-}
-
-fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
-    const action_binding = slot.bash_preparing.attempt.binding;
-    run.shared.probes.traceAction("bash_prepared", action_binding);
-    run.shared.probes.holdAt(.{ .action_launch = action_binding });
-    if (!run.mayPrepare()) {
-        discardBashResources(run, slot, prepared.takeCleanup());
-        return;
-    }
-    prepared.copyEnvironment(run.shared.environments) catch {
-        settleActionFailure(run, slot, .prepare, "Bash was not started: the Host could not copy the Session's environment.");
-        discardBashResources(run, slot, prepared.takeCleanup());
-        return;
-    };
-    const ticket = launchTicket(run, &action_binding.session, "Bash dispatch handoff", run.shared.probes.hooks.observation_plan == .mixed_timing) orelse {
-        discardBashResources(run, slot, prepared.takeCleanup());
-        return;
-    };
-    switch (bashLaunchStep(run, slot, ticket)) {
-        .wait => {
-            slot.bash_preparing.awaiting_sync = ticket;
-            slot.bash_preparing.stage = .parked;
-            run.shared.probes.traceAction("bash_parked", action_binding);
-        },
-        .launch => startDurableBash(run, slot, prepared, ticket),
-        .discard => discardBashResources(run, slot, prepared.takeCleanup()),
-    }
-}
-
-fn launchTicket(run: *Run, session: *const change_ring.Id, phase: []const u8, timed: bool) ?store_module.Ticket {
+pub fn launchTicket(run: *Run, session: *const change_ring.Id, phase: []const u8, timed: bool) ?store_module.Ticket {
     return run.shared.store.durableTicketFor(session, timed) catch |err| {
         run.storeFailure(phase, err);
         return null;
     };
 }
 
-const ParkedStep = enum { launch, wait, discard };
+pub const ParkedStep = enum { launch, wait, discard };
 
-fn bashLaunchStep(run: *Run, slot: *ExecutionSlot, ticket: store_module.Ticket) ParkedStep {
-    var ready: ?store_module.TicketTiming = null;
-    const probes = run.shared.probes;
-    const step = gatedBashLaunch(run, slot, parkedLaunch(run, ticket, "Bash dispatch handoff", if (probes.hooks.observation_plan == .mixed_timing) &ready else null));
-    if (ready) |at| {
-        if (slot.bash_preparing.awaiting_sync != null) probes.traceTicketReady(slot.bash_preparing.attempt.binding, at);
-    }
-    return step;
-}
-
-fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8, ready: ?*?store_module.TicketTiming) ParkedStep {
+pub fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8, ready: ?*?store_module.TicketTiming) ParkedStep {
     if (run.homes.len != 0 and run.shared.store.redoPending()) return .wait;
     const allowed = run.shared.lifecycle.launchAllowed();
     const state = run.shared.store.ticketStateWithTiming(ticket, ready);
@@ -3476,257 +2513,6 @@ test "a parked launch starts only while launching is allowed and its ticket is d
         .{ false, .redone, .discard },
     };
     inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
-}
-
-fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
-    const action_binding = slot.bash_preparing.attempt.binding;
-    run.shared.probes.traceAction("bash_durable", action_binding);
-    var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
-    defer arena.deinit();
-    var plan = prepared.planSpawn(arena.allocator(), run.settings.bash_facts, run.shared.lease.paths.runtimeHint(), &run.bash_scan.usable()[0]) catch {
-        settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
-        discardBashResources(run, slot, prepared.takeCleanup());
-        return;
-    };
-    defer plan.deinit();
-    const created = run.shared.allocator.create(bash.Execution) catch {
-        settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
-        discardBashResources(run, slot, prepared.takeCleanup());
-        return;
-    };
-    var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
-        .plan = &plan,
-        .created = created,
-        .pad = &run.bash_pad,
-        .refused = &refused,
-    }, startBash)) {
-        .started => {},
-        .authority => |err| {
-            run.shared.allocator.destroy(created);
-            run.shared.lifecycle.fenceDispatch("Bash launch authority", err);
-            discardBashResources(run, slot, prepared.takeCleanup());
-            return;
-        },
-        .handoff => |err| {
-            run.shared.allocator.destroy(created);
-            if (run.shared.lifecycle.retryLaunch(err)) {
-                slot.bash_preparing.awaiting_sync = ticket;
-                slot.bash_preparing.stage = .parked;
-                return;
-            }
-            switch (err) {
-                error.BashSpawnFailed => settleActionFailure(run, slot, .spawn, "Bash process creation failed."),
-                error.BashArgumentsTooLarge => settleArgumentsTooLarge(run, slot, refused),
-                else => switch (result_fault.storeFailure(run.shared.store.isFenced(), err)) {
-                    .fence, .unproven => run.storeFailure("Bash dispatch handoff", err),
-                    .unsettled => {},
-                    .stopped => settleActionFailure(run, slot, .cancelled, "Bash was stopped before launch."),
-                },
-            }
-            discardBashResources(run, slot, prepared.takeCleanup());
-            return;
-        },
-    }
-    run.slots.startBash(run.shared.lifecycle, slot, created, run.bash_ready);
-    run.shared.probes.traceAction("bash_handoff_committed", action_binding);
-    const deadline_ns = slot.bash.execution.deadlineNs();
-    run.shared.probes.traceActionDeadline("bash_deadline_established", deadline_ns, false, action_binding);
-}
-
-fn startBash(context: anytype) !void {
-    context.created.* = try context.plan.spawn(context.refused, context.pad);
-}
-
-const BashCompletion = struct {
-    slot: *ExecutionSlot,
-    result: *tool_result.Result,
-    instructions: agents_md.Unshown,
-
-    noinline fn prepare(self: *BashCompletion, run: *Run, slot: *ExecutionSlot) !?store_module.Store.ActionSettleItem {
-        const active = &slot.bash;
-        const binding = active.attempt.binding;
-        run.shared.probes.traceAction("bash_retired", binding);
-        const result = toolResults(run).create(binding.action_id, tool_record.Runner.bash.resultProfile(true)) catch |err| {
-            _ = failBash(run, slot, "Bash result allocation", err);
-            return err;
-        };
-        const code = active.execution.writeResult(bashScratch(run), run.shared.retention, result) catch |err| {
-            defer result.destroy();
-            _ = failBash(run, slot, "Bash outcome materialization", err);
-            return null;
-        };
-        const value = switch (result.finish()) {
-            .value => |value| value,
-            .failed => |failure| {
-                defer result.destroy();
-                _ = active.attempt.fence("Bash result finalization", failure.failure);
-                closeBashDelivery(run, slot);
-                return null;
-            },
-        };
-        self.* = .{ .slot = slot, .result = result, .instructions = .init(run.shared.allocator) };
-        return .{
-            .binding = binding,
-            .code = code,
-            .faults = run.shared.probes.storeFaults(.action_result),
-            .reached = reachedAgentsMd(run, &self.instructions, &active.execution.named),
-            .result = .{ .value = value, .evidence = bashResultEvidence(code) },
-        };
-    }
-
-    fn claim(self: *BashCompletion, run: *Run) bool {
-        if (run.slots.claimTerminalDelivery(self.slot.bash.attempt.token)) return true;
-        self.finish(run, error.DuplicateTerminalDelivery);
-        return false;
-    }
-
-    fn finish(self: *BashCompletion, run: *Run, settled: anyerror!store_module.ActionSettlement) void {
-        defer self.instructions.deinit();
-        defer self.result.destroy();
-        self.result.settleRetention(if (settled) |answer| answer.kept else |_| false);
-        run.shared.probes.traceAction("bash_result_returned", self.slot.bash.attempt.binding);
-        closeBashDelivery(run, self.slot);
-    }
-};
-
-noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
-    var completion: BashCompletion = undefined;
-    var item = (completion.prepare(run, slot) catch return) orelse return;
-    if (item.reached != null) {
-        item.result.agents_md = completion.instructions.collect(run.shared.store, slot.bash.execution.session.slice()) catch &.{};
-    }
-    run.shared.probes.holdAt(.{ .action_result = item.binding });
-    if (comptime test_pause.enabled) reachAction(run, .action_result_ready, item.binding);
-    if (!completion.claim(run)) return;
-    const settled = run.shared.store.settleActionAttemptResult(item.binding, item.code, item.result, item.faults);
-    completion.finish(run, settled);
-    _ = settled catch |err| return run.storeFailure(bash_labels.result, err);
-    if (comptime test_pause.enabled) reachAction(run, .action_result_committed, item.binding);
-}
-
-fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const bash_paths.Named) ?*store_module.ReachedAgentsMd {
-    var out: [bash_paths.max_paths][]const u8 = undefined;
-    const places = named.list(&out);
-    if (places.len == 0 or !run.mayPrepare()) return null;
-    const io = run.shared.io;
-    return instructions.prepare(io, places, agents_md.bashLimits(io)) catch null;
-}
-
-fn failBash(run: *Run, slot: *ExecutionSlot, phase: []const u8, err: anyerror) bool {
-    _ = slot.bash.attempt.fence(phase, .{ .capture = err });
-    if (slot.bash.delivery != .open) return false;
-    closeBashDelivery(run, slot);
-    return true;
-}
-
-fn closeBashDelivery(run: *Run, slot: *ExecutionSlot) void {
-    var closed = slot.bash;
-    std.debug.assert(closed.delivery == .open);
-    closed.completed = null;
-    closed.delivery = .{ .closed = .{ .closing = closed.attempt.close(), .reclaim_at = .now(run.shared.io, .awake) } };
-    run.slots.moveSlot(run.shared.lifecycle, slot, .bash, closed);
-    run.shared.probes.traceAction("cleanup_started", closed.attempt.binding);
-}
-
-fn reclaimBash(run: *Run, slot: *ExecutionSlot, now: std.Io.Clock.Timestamp) bool {
-    const active = &slot.bash;
-    const closed = &active.delivery.closed;
-    const retry_at = now.addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake });
-    if (run.shared.probes.bashReclaimHeld(active.attempt.binding, closed.reclaim_failed)) {
-        closed.reclaim_at = retry_at;
-        return false;
-    }
-    if (active.execution.reclaimCaptures(bashScratch(run), run.shared.allocator)) |failed| {
-        const first_failure = !closed.reclaim_failed;
-        closed.reclaim_failed = true;
-        closed.reclaim_at = retry_at;
-        if (first_failure) retainBashFailure(run, "Bash resource reclamation", failed);
-        return first_failure;
-    }
-    const binding = active.attempt.binding;
-    const closing = closed.closing;
-    const bash_execution = active.execution;
-    run.slots.moveSlot(run.shared.lifecycle, slot, .free, {});
-    run.shared.allocator.destroy(bash_execution);
-    closing.finish();
-    run.shared.probes.traceAction("cleanup_completed", binding);
-    return true;
-}
-
-fn retainBashFailure(run: *Run, phase: []const u8, failure: bash.CleanupFailure) void {
-    var buffer: [144]u8 = undefined;
-    run.shared.lifecycle.retainFailure(phase, failure.err, failure.describe(&buffer));
-}
-
-fn retainBashPreparedCleanup(
-    run: *Run,
-    slot: *ExecutionSlot,
-    cleanup: bash.PreparedCleanup,
-    failure: bash.CleanupFailure,
-) void {
-    retainBashFailure(run, "Bash preparation cleanup", failure);
-    const closing = slot.bash_preparing.attempt.close();
-    run.slots.moveSlot(run.shared.lifecycle, slot, .bash_prepared_cleanup, .{
-        .binding = slot.bash_preparing.attempt.binding,
-        .closing = closing,
-        .cleanup = cleanup,
-    });
-}
-
-noinline fn settleArgumentsTooLarge(run: *Run, slot: *ExecutionSlot, sizes: bash.ArgumentSizes) void {
-    var message: [bash.arguments_message_bytes]u8 = undefined;
-    settleActionFailure(run, slot, .prepare, bash.argumentsTooLargeMessage(&message, sizes));
-}
-
-const BashBeforeLaunch = enum { prepare, spawn, storage_failed, cancelled };
-
-fn settleActionFailure(run: *Run, slot: *ExecutionSlot, failure: BashBeforeLaunch, result: []const u8) void {
-    const code: store_module.ActionResolutionCode = switch (failure) {
-        .prepare, .spawn => .spawn_failed,
-        .storage_failed => .storage_failed,
-        .cancelled => .cancelled,
-    };
-    if (run.homes.len != 0) {
-        const attempt = &slot.bash_preparing.attempt;
-        if (!run.slots.claimTerminalDelivery(attempt.token)) return;
-        const unit = &run.homeOf(&attempt.binding.session).unit;
-        unit.queueFailure(run.shared.allocator, .{ .action = .{
-            .binding = attempt.binding,
-            .code = code,
-            .result = .{ .value = .{ .text = result }, .evidence = bashBeforeLaunch(failure) },
-            .faults = run.shared.probes.storeFaults(.action_result),
-        } }) catch |err| run.storeFailure("Bash failure delivery", err);
-        return;
-    }
-    _ = slot.bash_preparing.attempt.settleText(.{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) });
-}
-
-fn bashBeforeLaunch(failure: BashBeforeLaunch) @import("diagnostic.zig").Evidence {
-    return .{ .primary = .{ .effect = .excluded, .cause = switch (failure) {
-        .prepare, .storage_failed => .{ .tool = .prepare },
-        .spawn => .{ .tool = .spawn },
-        .cancelled => .interrupted,
-    } }, .capture = .inapplicable };
-}
-
-fn bashResultEvidence(code: store_module.ActionResolutionCode) ?@import("diagnostic.zig").Evidence {
-    return switch (code) {
-        .storage_failed => .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .possible }, .capture = .failed },
-        .failed => .{ .primary = .{ .effect = .answered } },
-        else => null,
-    };
-}
-
-test "Action diagnostics distinguish Bash preparation from lost output after launch" {
-    try std.testing.expectEqual(.spawn, bashBeforeLaunch(.spawn).primary.cause.tool);
-    const before = bashBeforeLaunch(.storage_failed);
-    try std.testing.expectEqual(.excluded, before.primary.effect);
-    try std.testing.expectEqual(.prepare, before.primary.cause.tool);
-    const after = bashResultEvidence(.storage_failed).?;
-    try std.testing.expectEqual(.possible, after.primary.effect);
-    try std.testing.expectEqual(.capture, after.primary.cause.tool);
-    try std.testing.expectEqual(.failed, after.capture);
 }
 
 const AdmissionLanes = struct {
@@ -4710,7 +3496,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, slot: *Executi
     return null;
 }
 
-const SettleEntry = struct {
+pub const SettleEntry = struct {
     slot: usize,
     output: store_module.ValidatedOutput,
     http_status: u16,
@@ -4748,42 +3534,7 @@ fn settleItemOf(run: *Run, workspace: *Workspace, entry: *SettleEntry) store_mod
         .binding = entry.owner.binding,
         .output = &entry.output,
         .faults = run.shared.probes.storeFaults(.{ .model_output = entry.trace.storeTrace() }),
-        .bash = bashReservationOf(run, workspace, entry),
-    };
-}
-
-fn bashReservationOf(run: *Run, workspace: *Workspace, entry: *SettleEntry) @FieldType(store_module.Store.SettleItem, "bash") {
-    const probes = run.shared.probes;
-    const binding = entry.owner.binding;
-    const decision = run.settlementBashCapacity(entry.output.call_count);
-    const capacity = switch (decision) {
-        .offer => |value| value,
-        else => {
-            probes.traceOperation(@tagName(decision), binding);
-            return null;
-        },
-    };
-    var free: [store_module.cohort_max]u8 = undefined;
-    const lanes = reservedBashLanes(run, workspace, 1, &free);
-    if (lanes.len == 0) {
-        probes.traceOperation("bash_lane_unavailable", binding);
-        return null;
-    }
-    if (!coverNextCall(run)) {
-        probes.traceOperation("bash_cover_failed", binding);
-        return null;
-    }
-    const lane = lanes[0];
-    entry.bash = run.slots.take() orelse {
-        probes.traceOperation("bash_offer_declined", binding);
-        return null;
-    };
-    entry.bash_lane = lane;
-    return .{
-        .capacity = capacity,
-        .timeout_ms = run.settings.bash_timeout_ms,
-        .out = &workspace.bash_lanes.at(lane).input,
-        .head = workspace.bash_lanes.head(lane),
+        .bash = if (bundled) Shell.bashReservationOf(run, workspace, entry) else null,
     };
 }
 
@@ -4798,10 +3549,10 @@ fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: 
 fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAnswer) ModelOutcome {
     const attempt = bashSettled(run, entry, result) catch |err| return settlementFailed(run, entry, err);
     run.shared.probes.traceOperation("model_settlement_committed", entry.owner.binding);
-    if (attempt) |queued| {
-        queueBashAttempt(run, entry.bash_lane, queued);
-        _ = startOldestBash(run, workspace);
-    }
+    if (bundled) if (attempt) |queued| {
+        Shell.queueBashAttempt(run, entry.bash_lane, queued);
+        _ = Shell.startOldestBash(run, workspace);
+    };
     return .served;
 }
 
@@ -4810,7 +3561,8 @@ fn bashSettled(run: *Run, entry: *SettleEntry, result: store_module.BashAnswer) 
         _ = try result;
         return null;
     };
-    const attempt = try action_attempt.attachSettled(run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms), token, bash_labels, result);
+    if (!bundled) unreachable;
+    const attempt = try action_attempt.attachSettled(run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms), token, Shell.bash_labels, result);
     run.shared.probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", entry.owner.binding);
     return attempt;
 }
@@ -4913,8 +3665,9 @@ fn advanceRetainedCleanup(
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
             .bash_prepared_cleanup => |*retained| {
+                if (!bundled) unreachable;
                 if (run.awaitingFailure(.of(retained.binding))) continue;
-                retained.cleanup.cleanup(bashScratch(run)) catch continue;
+                retained.cleanup.cleanup(Shell.bashScratch(run)) catch continue;
                 const closing = retained.closing;
                 run.slots.moveSlot(run.shared.lifecycle, slot, .free, {});
                 closing.finish();
@@ -4960,7 +3713,7 @@ fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Rele
             scratchOf(run, workspace, slot.model_authenticating.owner.binding).model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
             run.release(slot);
         },
-        .discard_bash => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+        .discard_bash => if (bundled) Shell.discardBashResources(run, slot, Shell.takeBashPreparing(slot, workspace)),
     }
     return false;
 }
@@ -4971,7 +3724,7 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
     var retained_cleanup_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     while (run.slots.status().occupied != 0) {
         run.shared.lifecycle.resetDispatchWake();
-        var made_progress = advanceBash(run, workspace, .now(run.shared.io, .awake));
+        var made_progress = bundled and Shell.advanceBash(run, workspace, .now(run.shared.io, .awake));
         const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         made_progress = advanceRetainedCleanup(run, now, &retained_cleanup_at) or made_progress;
         if (!made_progress) awaitDispatchWake(run, 100);
@@ -6370,7 +5123,7 @@ test "cleanup publication follows complete execution retirement" {
     const slot = run.slots.at(0);
     boundary.slot = slot;
     boundary.custody = &execution_state.custody;
-    for (0..2) |kind| {
+    for (0..if (bundled) 2 else 1) |kind| {
         const token = execution_state.custody.reserve().?;
         boundary.token = token;
         boundary.observed = false;
@@ -6399,6 +5152,7 @@ test "cleanup publication follows complete execution retirement" {
         try std.testing.expect(boundary.observed);
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
     }
+    if (!bundled) return;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6427,7 +5181,7 @@ test "cleanup publication follows complete execution retirement" {
     lease.paths = .{};
     try lease.paths.scratch.set(root);
     run.shared.lease = &lease;
-    var scratch = bashScratch(&run);
+    var scratch = Shell.bashScratch(&run);
     scratch.io = std.testing.io;
     var input: store_module.ActionExecutionInput = .{
         .binding = .{ .session = "abcdef".*, .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
@@ -6506,17 +5260,17 @@ test "cleanup publication follows complete execution retirement" {
     host.probes.hooks.bash_reclaim_gate_path = try std.fmt.bufPrint(&gate_path_buffer, "{s}/released-gate", .{root});
     slot.bash.execution.stdout_capture.cleanup_fault = .persistent;
     boundary.release_expected = true;
-    try std.testing.expect(reclaimBash(&run, slot, deadline));
+    try std.testing.expect(Shell.reclaimBash(&run, slot, deadline));
     try std.testing.expectEqual(@as(usize, 1), boundary.releases);
     try std.testing.expect(!boundary.observed);
     try std.testing.expectEqual(@as(u64, 1), used.load(.acquire));
     try Slots.checkSlotCustodyAgreement(entryOf(slot), &execution_state.custody, null);
-    try std.testing.expect(!reclaimBash(&run, slot, deadline));
+    try std.testing.expect(!Shell.reclaimBash(&run, slot, deadline));
     try std.testing.expectEqual(@as(usize, 1), boundary.releases);
     try std.testing.expectEqual(@as(u64, 1), used.load(.acquire));
     try execution_state.custody.checkDetached(token, .{ .action = binding });
     slot.bash.execution.stdout_capture.cleanup_fault = .none;
-    try std.testing.expect(reclaimBash(&run, slot, deadline));
+    try std.testing.expect(Shell.reclaimBash(&run, slot, deadline));
     try std.testing.expect(boundary.observed);
     try std.testing.expectEqual(@as(usize, 1), boundary.releases);
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
@@ -6557,25 +5311,26 @@ fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !
     const run = &fixture.run;
     const work = fixture.work.value;
     try fixture.lease.paths.store_identity.set(root);
-    run.bash_scan = .fixed((&test_places)[0..1]);
+    run.shell.scan = .fixed((&test_places)[0..1]);
     const admission = storage.admitNextBash(.fromFree(1, true), 10_000, .{}, &work.bash_lanes.at(0).input);
     const parts = fixture.execution.attempts(storage, run.shared.probes, 30_000);
-    const attempt = (try action_attempt.attachSettled(parts, run.slots.take().?, bash_labels, admission)).?;
-    queueBashAttempt(run, 0, attempt);
+    const attempt = (try action_attempt.attachSettled(parts, run.slots.take().?, Shell.bash_labels, admission)).?;
+    Shell.queueBashAttempt(run, 0, attempt);
     const slot = run.slots.at(attempt.token.index);
-    while (slot.* == .bash_preparing) try std.testing.expect(advanceBashPreparation(run, work));
+    while (slot.* == .bash_preparing) try std.testing.expect(Shell.advanceBashPreparation(run, work));
     try std.testing.expect(slot.* == .bash);
     return model;
 }
 
 test "Bash shutdown preserves a retired command and both spills on either side of settlement submission" {
+    if (!bundled) return error.SkipZigTest;
     const StopAt = enum {
         running,
         submitted,
         queued,
 
         fn queuedForDelivery(native: *NativeTurn) bool {
-            _ = advanceBash(native.run, native.workspace, native.now());
+            _ = Shell.advanceBash(native.run, native.workspace, native.now());
             return native.run.slots.at(0).bash.completed != null;
         }
 
@@ -6585,7 +5340,7 @@ test "Bash shutdown preserves a retired command and both spills on either side o
                 try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), native, queuedForDelivery);
                 const child = native.run.slots.at(0).bash.execution;
                 try child.checkRetired();
-                try std.testing.expectEqual(.succeeded, child.resultCode(bashScratch(native.run)));
+                try std.testing.expectEqual(.succeeded, child.resultCode(Shell.bashScratch(native.run)));
                 if (at == .submitted) try std.testing.expect(try homes[0].complete(native));
             }
             _ = native.run.shared.lifecycle.advance(.ending);
@@ -6667,11 +5422,12 @@ test "Bash shutdown preserves a retired command and both spills on either side o
 }
 
 test "Bash leaves continuation to normal admission and releases both spills unless the Store keeps the result" {
+    if (!bundled) return error.SkipZigTest;
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
         fn run(self: *@This()) void {
-            completeBash(self.state, self.slot);
+            Shell.completeBash(self.state, self.slot);
         }
     };
     const Outcome = enum { delivered, stopped, lost, fenced };
@@ -6691,7 +5447,7 @@ test "Bash leaves continuation to normal admission and releases both spills unle
         const binding = slot.bash.attempt.binding;
         const token = slot.bash.attempt.token;
         const bash_execution = slot.bash.execution;
-        const scratch = bashScratch(run);
+        const scratch = Shell.bashScratch(run);
         const service = .{ .execution = bash_execution, .scratch = scratch, .window = &fixture.work.value.bash_window };
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
         try bash_execution.checkRetired();
@@ -6756,7 +5512,7 @@ test "Bash leaves continuation to normal admission and releases both spills unle
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stdout_name.slice(), .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stderr_name.slice(), .{}));
-        try std.testing.expect(reclaimBash(run, slot, .now(std.testing.io, .awake)));
+        try std.testing.expect(Shell.reclaimBash(run, slot, .now(std.testing.io, .awake)));
         try std.testing.expect(slot.* == .free);
         try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
         try storage.close();
@@ -6908,6 +5664,26 @@ fn configureSkillTarget(storage: *store_module.Store, tmp: *std.testing.TmpDir) 
     return (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
 }
 
+test "Host mail guidance follows the installed pack even with a saved catalog" {
+    const testing = store_module.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try configureSkillTarget(&storage, &tmp);
+    const child = try testing.configureTestSession(&storage, "answer-child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "New instructions" });
+    try testing.answerTestTurn(&storage, &tmp, child.slice(), "return", &.{.{ .encoded = "reply /demo", .decoded = "reply /demo" }});
+    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+    const expected: u64 = @intFromBool(@import("build_options").bundled_tools);
+    for ([_][]const u8{ "skill", "agents_md" }) |kind| {
+        try std.testing.expectEqual(expected, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind=?2", .{ parent.slice(), kind }));
+    }
+}
+
 test "failed child mail captures the parent's new Workspace instructions once" {
     const testing = store_module.testing;
     const io = std.testing.io;
@@ -7050,7 +5826,7 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
             return error.OutOfMemory;
         }
     };
-    var broken = session_skills.mail_files;
+    var broken = session_skills.bundled_mail_files.?;
     broken.capture = Broken.capture;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7178,7 +5954,6 @@ test "one admission queues every ready chat without a request start, and a free 
     try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
     run.settings.providers = &served;
     run.scratch_budget = fixture.budget();
-    run.bash_scan = .fixed((&test_places)[0..1]);
     var memo_entries: [fixture.records.len]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
@@ -7216,6 +5991,7 @@ test "one admission queues every ready chat without a request start, and a free 
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
+    if (!bundled) return error.SkipZigTest;
     var records: [2]execution.CustodyRecord = @splat(.{});
     var lease = platform.StoreLease{
         .io = std.testing.io,
@@ -7252,7 +6028,7 @@ test "closed Bash delivery retains its payload with detached custody" {
     try Slots.checkSlotCustodyAgreement(run.slots.table.entries(), &execution_state.custody, null);
 
     try std.testing.expect(execution_state.custody.claimTerminalDelivery(token));
-    closeBashDelivery(&run, run.slots.at(0));
+    Shell.closeBashDelivery(&run, run.slots.at(0));
     try std.testing.expect(run.slots.at(0).bash.delivery == .closed);
     try execution_state.custody.checkDetached(token, .{ .action = binding });
     try Slots.checkSlotCustodyAgreement(run.slots.table.entries(), &execution_state.custody, null);
@@ -7288,8 +6064,9 @@ test "closed Bash delivery retains its payload with detached custody" {
 }
 
 test "Bash launches while a sibling waits for its first or later argument window in either order" {
+    if (!bundled) return error.SkipZigTest;
     const Window = struct {
-        fn deliver(buffer: *BashLane, request: store_module.LaneUnit.Request, window: *[bash.copy_window_bytes]u8) !bool {
+        fn deliver(buffer: *Shell.BashLane, request: store_module.LaneUnit.Request, window: *[bash.copy_window_bytes]u8) !bool {
             const read = request.arguments;
             const length = try read.reader.read(read.start, read.into);
             bash.Preparation.acceptWindow(read.reader, read.start, length);
@@ -7318,7 +6095,7 @@ test "Bash launches while a sibling waits for its first or later argument window
     const root = storage.selector.slice();
     var used: std.atomic.Value(u64) = .init(0);
     const scratch: bash.Scratch = .{ .io = std.testing.io, .path = root, .budget = .{ .used = &used, .limit = 32768 } };
-    const memory = try pages.Mapped(BashLaneMemory).map();
+    const memory = try pages.Mapped(Shell.BashLaneMemory).map();
     defer memory.unmap();
     const lanes = memory.value;
     defer lanes.releaseAll();
@@ -7329,7 +6106,7 @@ test "Bash launches while a sibling waits for its first or later argument window
         uses[1 - held].available = false;
         for ([_]u8{ held, 1 - held }) |lane| {
             uses[lane].available = true;
-            try std.testing.expectEqual(@as(?usize, lane), BashLanes.nextToPrepare(&uses));
+            try std.testing.expectEqual(@as(?usize, lane), Shell.BashLanes.nextToPrepare(&uses));
             try std.testing.expect(lanes.reserve(lane));
             const buffer = lanes.at(lane);
             const id: u64 = 11 + lane;
@@ -7373,7 +6150,7 @@ test "Bash launches while a sibling waits for its first or later argument window
 }
 
 test "Bash lane memory beyond the first lane, and the first lane's arguments head, is mapped when a lane is reserved and unmapped when it is released" {
-    const memory = try pages.Mapped(BashLaneMemory).map();
+    const memory = try pages.Mapped(Shell.BashLaneMemory).map();
     defer memory.unmap();
     const lanes = memory.value;
     defer lanes.releaseAll();
@@ -7411,7 +6188,7 @@ test "Bash admission maps lanes only for the ready demand, and a lane that canno
         refused: []const u8,
         reserved: [store_module.cohort_max]bool = @splat(false),
 
-        fn reserve(memory: *@This(), lane: u8) bool {
+        pub fn reserve(memory: *@This(), lane: u8) bool {
             if (lane != 0 and std.mem.indexOfScalar(u8, memory.refused, lane) != null) return false;
             memory.reserved[lane] = true;
             return true;
@@ -7431,7 +6208,7 @@ test "Bash admission maps lanes only for the ready demand, and a lane that canno
         var memory: Memory = .{ .refused = row.refused };
         var free: [store_module.cohort_max]u8 = undefined;
         @memcpy(free[0..row.free.len], row.free);
-        const lanes = reserveLanes(&memory, free[0..row.free.len], row.wanted);
+        const lanes = Shell.reserveLanes(&memory, free[0..row.free.len], row.wanted);
         try std.testing.expectEqualSlices(u8, row.lanes, lanes);
         var mapped: usize = 0;
         for (memory.reserved) |held| mapped += @intFromBool(held);
@@ -8175,6 +6952,7 @@ test "Host fences dispose a sealed request before native transfer construction" 
 }
 
 test "Host fences discard prepared Bash without settling and retain failed cleanup" {
+    if (!bundled) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
@@ -8220,7 +6998,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
                 gate.close(std.testing.io);
             }
             var prepared = bash.Prepared{
-                .scratch = bashScratch(&run),
+                .scratch = Shell.bashScratch(&run),
                 .allocator = std.testing.allocator,
                 .session = .{},
                 .store_selector = "",
@@ -8241,12 +7019,12 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             run.slots.table = Slots.testSlots(&slots_entries, &.{.{ .bash_preparing = .{
                 .attempt = testAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, binding),
             } }});
-            run.bash_scan = .fixed((&test_places)[0..1]);
+            run.shell.scan = .fixed((&test_places)[0..1]);
             var memo_entries: [1]model_adapter.HistoryMemos.Entry = undefined;
             run.history_memos = .of(&memo_entries, "");
             defer run.history_memos.deinit(std.testing.io);
             _ = host.lifecycle.advance(phase);
-            launchPreparedBash(&run, run.slots.at(0), &prepared);
+            Shell.launchPreparedBash(&run, run.slots.at(0), &prepared);
             try std.testing.expect(prepared.stdout_capture == null);
             try std.testing.expect(prepared.command == null);
             try std.testing.expectEqual(phase, host.lifecycle.phase.load(.acquire));
@@ -9387,10 +8165,6 @@ test "read_transcript diagnostic reads only the addressed failure in the caller'
     try read_transcript.testing.checkDiagnostic(testing_parts.runCoreAction);
 }
 
-test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
-    try @import("find_tools_tests.zig").checkNewlyLoadedTool(testing_parts.runCoreAction);
-}
-
 test "search_sessions delivers the Store capability as a successful Action" {
     try search_sessions.testing.checkDelivery(testing_parts.runCoreAction);
 }
@@ -9586,7 +8360,8 @@ test "launch arbitration leaves two deferred models linked while a third home la
 
 test "launch arbitration checks supersession before retrying parked Bash and proves failures before readmission" {
     const Case = enum { model, prepare, plan, spawn, superseded };
-    for (std.enums.values(Case)) |case| {
+    const cases: []const Case = if (bundled) std.enums.values(Case) else &.{.model};
+    for (cases) |case| {
         errdefer std.debug.print("failure case {t}\n", .{case});
         const mapped = try pages.Mapped(LaunchHost).map();
         defer mapped.unmap();
@@ -9598,7 +8373,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
         const unit = &host.homes[0].unit;
         const session = fixture.sessions[0].slice();
         const slot = run.slots.at(0);
-        if (case == .model) {
+        if (!bundled or case == .model) {
             _ = try host.model(0);
             finishModelPreparationFailure(run, slot, slot.model_preparing, error.InjectedFirstPreparationFailure, .{}, null);
         } else {
@@ -9611,15 +8386,15 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
             const binding = try run.slots.pool.attach(token, &saved.permit);
             var attempt = testAttempt(run.shared, run.slots.pool, token, binding);
             attempt.admission = saved.watch;
-            queueBashAttempt(run, 0, attempt);
+            Shell.queueBashAttempt(run, 0, attempt);
             if (case == .prepare) {
                 var failure: bash.PreparationFailure = .{ .cause = error.BashCommandTooLong, .cleanup = .{} };
-                finishBashPreparationFailure(run, slot, &failure);
+                Shell.finishBashPreparationFailure(run, slot, &failure);
             } else {
-                run.bash_scan = .fixed((&test_places)[0..1]);
+                run.shell.scan = .fixed((&test_places)[0..1]);
                 const prepared = &fixture.work.value.bash_lanes.at(0).prepared;
                 prepared.* = .{
-                    .scratch = bashScratch(run),
+                    .scratch = Shell.bashScratch(run),
                     .allocator = std.testing.allocator,
                     .session = fixture.sessions[0],
                     .store_selector = "",
@@ -9636,11 +8411,11 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                 if (case == .superseded) {
                     const message = &host.messages[0];
                     try message.enqueue(fixture, unit, session, "before-retry");
-                    startDurableBash(run, slot, prepared, ticket);
+                    Shell.startDurableBash(run, slot, prepared, ticket);
                     try std.testing.expect(slot.bash_preparing.stage == .parked);
                     try message.receive(unit);
                     prepared.faults.spawn = true;
-                    try std.testing.expect(!advanceBashPreparation(run, fixture.work.value));
+                    try std.testing.expect(!Shell.advanceBashPreparation(run, fixture.work.value));
                     try std.testing.expect(unit.failures.first == null);
                     var native = NativeTurn.init(run, fixture.work.value, null, undefined, attempt.parts);
                     const home = &host.owners[0];
@@ -9652,7 +8427,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     try std.testing.expectEqual(message.reply.accepted.admission_id, next.watch.?.cutoff);
                     continue;
                 }
-                startDurableBash(run, slot, prepared, ticket);
+                Shell.startDurableBash(run, slot, prepared, ticket);
             }
         }
         try std.testing.expect(slot.* == .saving_failure);
@@ -9777,6 +8552,10 @@ fn expectArrivedMessage(storage: *store_module.Store, running: ?store_module.Att
     try std.testing.expect(!try messageQueued(storage));
 }
 
+fn codexWithSearch(url: []const u8) provider.Formats {
+    return .one(.{ .url = url, .codec = .@"openai-responses/2", .web_search = true });
+}
+
 fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -9794,7 +8573,7 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     const peer = try http.testing.Peer.start(gpa, .{});
     defer peer.stop();
     var served: providers.Providers = .{};
-    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(peer.url()), .credential = .none });
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = codexWithSearch(peer.url()), .credential = .none });
     run.settings.providers = &served;
     run.scratch_budget = fixture.budget();
     run.credentials = .{ .allocator = gpa, .io = io };
@@ -9898,7 +8677,7 @@ test "prepared requests require the saved family before authentication or dispat
             defer peer.stop();
             const name = provider_route.nameOf(.codex);
             var served: providers.Providers = .{};
-            try served.table.set(name, .{ .formats = .testingResponses(peer.url()), .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
+            try served.table.set(name, .{ .formats = codexWithSearch(peer.url()), .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
             run.settings.providers = &served;
             run.settings.limits.request_preparation_byte_allowance = 64;
             run.settings.limits.request_preparation_item_allowance = 4;
@@ -9909,7 +8688,7 @@ test "prepared requests require the saved family before authentication or dispat
             var measurement: lifecycle_measurement.Measurement = .{};
             var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
             native.workspace.listings = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
-            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
+            const formats: provider.Formats = if (supported) codexWithSearch(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
             try host.initReactor(&reactor, formats);
             defer reactor.deinit();
             errdefer shutdownExecution(run, fixture.work.value);
@@ -10149,7 +8928,7 @@ const TestBashChild = struct {
             .background_after_ms = null,
             .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index },
         } });
-        run.slots.startBash(run.shared.lifecycle, slot, command, run.bash_ready);
+        run.slots.startBash(run.shared.lifecycle, slot, command, run.shell.ready);
     }
 
     fn detach(run: *Run, index: usize) void {
@@ -10164,6 +8943,7 @@ const TestBashChild = struct {
 };
 
 test "ready Bash exits that exceed scanner room settle their remaining checks synchronously" {
+    if (!bundled) return error.SkipZigTest;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -10176,8 +8956,8 @@ test "ready Bash exits that exceed scanner room settle their remaining checks sy
     defer run.homes = &.{};
     const ready = try bash.ReadySet.open();
     defer ready.close();
-    run.bash_ready = ready;
-    defer run.bash_ready = null;
+    run.shell.ready = ready;
+    defer run.shell.ready = null;
     const started: std.Io.Clock.Timestamp = .now(std.testing.io, .awake);
     var commands: [3]bash.Execution = undefined;
     var count: usize = 0;
@@ -10203,13 +8983,13 @@ test "ready Bash exits that exceed scanner room settle their remaining checks sy
     var event = try DispatchWake.init();
     defer event.deinit();
     var scanner: bash_group_scan.Scanner = .{ .io = std.testing.io, .wake = event.sender() };
-    run.bash_groups = &scanner;
-    defer run.bash_groups = null;
+    run.shell.groups = &scanner;
+    defer run.shell.groups = null;
     const occupied = bash_group_scan.capacity - 2;
     const tokens: [occupied]u32 = @splat(0);
     const checks: [occupied]bash.GroupCheck = @splat(.{ .pgid = 1, .leader = 1 });
     try std.testing.expectEqual(occupied, scanner.ask(&tokens, &checks));
-    try std.testing.expect(advanceBash(run, fixture.work.value, started));
+    try std.testing.expect(Shell.advanceBash(run, fixture.work.value, started));
     try std.testing.expectEqual(0, scanner.ask(tokens[0..1], checks[0..1]));
     for (commands[0..2]) |command| try std.testing.expectEqual(.asked, command.lifecycle.view().group_check);
     try std.testing.expect(run.slots.finishingBash(2, started));
@@ -10222,7 +9002,7 @@ test "ready Bash exits that exceed scanner room settle their remaining checks sy
     defer scanner.stop(thread);
     var wait = event.waitUntil(DispatchWake.afterMs(10_000));
     try std.testing.expect(try wait.poll());
-    _ = takeBashGroupAnswers(run);
+    _ = Shell.takeBashGroupAnswers(run);
     for (commands[0..2]) |command| {
         try std.testing.expectEqual(.reaping, command.lifecycle.view().phase);
         try std.testing.expectEqual(.none, command.lifecycle.view().group_check);
@@ -10230,6 +9010,7 @@ test "ready Bash exits that exceed scanner room settle their remaining checks sy
 }
 
 test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
+    if (!bundled) return error.SkipZigTest;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -10240,10 +9021,10 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     var home: LaneLink = .{ .unit = .{ .lane = &fixture.storage.lanes()[0] } };
     run.homes = &.{&home};
     defer run.homes = &.{};
-    run.bash_ready = try bash.ReadySet.open();
+    run.shell.ready = try bash.ReadySet.open();
     defer {
-        run.bash_ready.?.close();
-        run.bash_ready = null;
+        run.shell.ready.?.close();
+        run.shell.ready = null;
     }
     const age: std.Io.Duration = .fromSeconds(1);
     const live = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
@@ -10266,11 +9047,11 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     const sooner_deadline = commands[1].lifecycle.view().deadline.?;
     const tick: std.Io.Clock.Duration = .{ .raw = .fromNanoseconds(1), .clock = .awake };
 
-    try std.testing.expect(!advanceBash(run, fixture.work.value, sooner_deadline.subDuration(tick)));
+    try std.testing.expect(!Shell.advanceBash(run, fixture.work.value, sooner_deadline.subDuration(tick)));
     try std.testing.expectEqual(@as(usize, 2), run.slots.table.count(.bash_quiet));
     try std.testing.expectEqual(commands[1].deadlineNs(), run.slots.quiet_deadline_ns);
 
-    try std.testing.expect(advanceBash(run, fixture.work.value, sooner_deadline));
+    try std.testing.expect(Shell.advanceBash(run, fixture.work.value, sooner_deadline));
     try std.testing.expect(commands[1].lifecycle.view().phase != .running);
     try std.testing.expectEqual(.running, commands[0].lifecycle.view().phase);
     try std.testing.expectEqual(run.slots.at(1), run.slots.table.first(.bash).?);
@@ -10279,11 +9060,11 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     home.ready = .{};
     TestBashChild.detach(run, 1);
 
-    try std.testing.expect(!advanceBash(run, fixture.work.value, later_deadline.subDuration(tick)));
+    try std.testing.expect(!Shell.advanceBash(run, fixture.work.value, later_deadline.subDuration(tick)));
     try std.testing.expectEqual(.running, commands[0].lifecycle.view().phase);
     try std.testing.expectEqual(@as(usize, 1), run.slots.table.count(.bash_quiet));
 
-    try std.testing.expect(advanceBash(run, fixture.work.value, later_deadline));
+    try std.testing.expect(Shell.advanceBash(run, fixture.work.value, later_deadline));
     try std.testing.expect(commands[0].lifecycle.view().phase != .running);
     try std.testing.expectEqual(@as(usize, 0), run.slots.table.count(.bash_quiet));
     try std.testing.expect(run.slots.dueBash(later_deadline) == null);
@@ -10940,7 +9721,7 @@ fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_
 }
 
 test "Bash cleanup failure during a sibling replacement greeting keeps dispatch fenced after recovery" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
@@ -10964,7 +9745,7 @@ test "Bash cleanup failure during a sibling replacement greeting keeps dispatch 
     _ = home.link.ready.popFirst();
     const slot = run.slots.at(0);
     try std.testing.expect(run.slots.claimTerminalDelivery(slot.bash.attempt.token));
-    closeBashDelivery(run, slot);
+    Shell.closeBashDelivery(run, slot);
 
     var sockets = try @import("socket_fixture.zig").Directory.init();
     defer sockets.cleanup();
@@ -10998,8 +9779,8 @@ test "Bash cleanup failure during a sibling replacement greeting keeps dispatch 
     defer if (slot.* == .bash) {
         slot.bash.execution.stdout_capture.cleanup_fault = .none;
     };
-    try std.testing.expect(reclaimBash(run, slot, .now(io, .awake)));
-    try std.testing.expect(!reclaimBash(run, slot, slot.bash.delivery.closed.reclaim_at));
+    try std.testing.expect(Shell.reclaimBash(run, slot, .now(io, .awake)));
+    try std.testing.expect(!Shell.reclaimBash(run, slot, slot.bash.delivery.closed.reclaim_at));
     state.target.?.address = original;
     const stalled = try listener.accept(io);
     stalled.close(io);
@@ -11011,13 +9792,13 @@ test "Bash cleanup failure during a sibling replacement greeting keeps dispatch 
     const cause = lifecycle.retainedCause() orelse return error.MissingCleanupFence;
     try std.testing.expectEqualStrings("Bash resource reclamation", cause.phase.slice());
     slot.bash.execution.stdout_capture.cleanup_fault = .none;
-    try std.testing.expect(reclaimBash(run, slot, slot.bash.delivery.closed.reclaim_at));
+    try std.testing.expect(Shell.reclaimBash(run, slot, slot.bash.delivery.closed.reclaim_at));
     try std.testing.expect(!lifecycle.launchAllowed());
     try std.testing.expectEqual(0, fixture.execution.custody.occupied());
 }
 
 test "lane group releases and accounts for a proved model before a replayed Action fences" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
@@ -11109,14 +9890,14 @@ test "lane group releases and accounts for a proved model before a replayed Acti
     try std.testing.expect(unit.idle() and db.isFenced());
     try testing.hostSchedule.expectAnswer(db, owner.binding.operation_id, "proved answer");
     try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(db, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{action.action_id}));
-    try std.testing.expect(reclaimBash(run, run.slots.at(1), .now(io, .awake)));
+    try std.testing.expect(Shell.reclaimBash(run, run.slots.at(1), .now(io, .awake)));
     try std.testing.expectEqual(0, fixture.retention.occupied());
     try std.testing.expectEqual(0, fixture.execution.custody.occupied());
     try std.testing.expectEqual(0, fixture.host.scratch_used.load(.acquire));
 }
 
 test "lane group saves unseen Bash instructions and keeps spills according to its own proof" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const Clock = struct {
@@ -11268,7 +10049,7 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         try std.testing.expectEqual(case == .own_loss or case == .sibling_lost, db.isFenced());
         try std.testing.expectEqual(case == .sibling_lost, unit.settlement == .committed_but_fenced);
         for ([_][]const u8{ "first.out", "second.out" }, 0..) |path, i| {
-            try std.testing.expect(reclaimBash(&fixture.run, fixture.run.slots.at(i), .now(io, .awake)));
+            try std.testing.expect(Shell.reclaimBash(&fixture.run, fixture.run.slots.at(i), .now(io, .awake)));
             if (saved) {
                 const stat = try tmp.dir.statFile(io, path, .{});
                 try std.testing.expectEqual(24_000, stat.size);
@@ -11475,7 +10256,7 @@ const HostSchedule = struct {
                 session.proof = unit.lane.pendingTicketForTesting();
             },
             .mutation => if (unit.work.mutation == .message and self.message == null) {
-                try std.testing.expect(self.preflight);
+                try std.testing.expectEqual(bundled, self.preflight);
                 self.message = unit.lane.pendingTicketForTesting();
             },
             .failure => return error.UnexpectedHostFailure,
@@ -11523,7 +10304,7 @@ const HostSchedule = struct {
         const b = direct.loans[0].model.?.bash_lane;
         try std.testing.expect(a != b);
         var free: [store_module.cohort_max]u8 = undefined;
-        try std.testing.expectEqual(free.len - 2, freeBashLanes(run, &native.workspace.bash_lanes, &free).len);
+        try std.testing.expectEqual(free.len - 2, Shell.freeBashLanes(run, &native.workspace.bash_lanes, &free).len);
         const draining = self.scenario == .shutdown or self.scenario == .failed;
         if (draining) _ = try self.stop(native);
         while (!unit.advance()) unit.awaitForTesting();
@@ -11532,14 +10313,14 @@ const HostSchedule = struct {
         } else try direct.finish(native, draining);
         try std.testing.expectEqual(a, queued.link.bash.?.buffer);
         try std.testing.expect(unit.idle());
-        const available = freeBashLanes(run, &native.workspace.bash_lanes, &free);
+        const available = Shell.freeBashLanes(run, &native.workspace.bash_lanes, &free);
         try std.testing.expect(std.mem.indexOfScalar(u8, available, a) == null);
         try std.testing.expectEqual(self.scenario != .direct, std.mem.indexOfScalar(u8, available, b) != null);
         while (!queued.link.unit.advance()) queued.link.unit.awaitForTesting();
         try queued.finish(native, draining);
         if (!draining) _ = try self.stop(native);
         try std.testing.expect(queued.link.bash == null);
-        try std.testing.expectEqual(draining or self.scenario == .declined, std.mem.indexOfScalar(u8, freeBashLanes(run, &native.workspace.bash_lanes, &free), a) != null);
+        try std.testing.expectEqual(draining or self.scenario == .declined, std.mem.indexOfScalar(u8, Shell.freeBashLanes(run, &native.workspace.bash_lanes, &free), a) != null);
         return true;
     }
 
@@ -11558,13 +10339,13 @@ const HostSchedule = struct {
                 try std.testing.expect(!damaged.scratch.model_preparation.state.active and !damaged.scratch.model_preparation.page.isActive());
             }
             if (self.scenario == .limited) try std.testing.expectEqual(3, native.run.slots.freeSlots());
-            if (self.scenario == .queued_failure) {
+            if (bundled and self.scenario == .queued_failure) {
                 const queued = &homes[self.slow];
                 const buffer = queued.link.bash.?.buffer;
                 while (!blocked.advance()) blocked.awaitForTesting();
                 try std.testing.expectError(error.InjectedAttemptCommitFailure, queued.finish(native, false));
                 var free: [store_module.cohort_max]u8 = undefined;
-                try std.testing.expect(std.mem.indexOfScalar(u8, freeBashLanes(native.run, &native.workspace.bash_lanes, &free), buffer) != null);
+                try std.testing.expect(std.mem.indexOfScalar(u8, Shell.freeBashLanes(native.run, &native.workspace.bash_lanes, &free), buffer) != null);
                 return self.stop(native);
             }
             if (self.scenario == .declined) blocked.work.bash.input[0].capacity = .fromFree(0, false);
@@ -11586,7 +10367,7 @@ const HostSchedule = struct {
             return true;
         }
         try self.observe(native, fast);
-        if (self.stall == .arguments and self.scenario != .cohort and fast.link.unit.phase == .running and fast.link.unit.work == .model) {
+        if (bundled and self.stall == .arguments and self.scenario != .cohort and fast.link.unit.phase == .running and fast.link.unit.work == .model) {
             return self.offers(native, &homes[self.slow], fast);
         }
         const reactor = native.reactor.?;
@@ -11685,7 +10466,7 @@ const HostSchedule = struct {
         self.peer = try http.testing.Peer.start(allocator, .{ .context = self, .on_request = respond });
         defer self.peer.stop();
         var served: providers.Providers = .{};
-        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .one(.{ .url = self.peer.url(), .codec = .@"openai-responses/2", .web_search = true }), .credential = .none });
+        try served.table.set(provider_route.nameOf(.codex), .{ .formats = codexWithSearch(self.peer.url()), .credential = .none });
         var lease: platform.StoreLease = .{ .io = io, .paths = .{}, .store_dir = tmp.dir, .lock_file = null };
         try lease.paths.scratch.set(root);
         try lease.paths.store_identity.set(root);
@@ -11722,7 +10503,7 @@ const HostSchedule = struct {
         defer mapped.unmap();
         const workspace = mapped.value;
         defer workspace.closeLanes(io);
-        defer workspace.bash_lanes.releaseAll();
+        defer if (bundled) workspace.bash_lanes.releaseAll();
         const file = try tmp.dir.createFile(io, "client", .{ .read = true });
         try file.writeStreamingAll(io, "follow up");
         try file.sync(io);
@@ -11745,8 +10526,10 @@ const HostSchedule = struct {
             try serveHomes(&native, storage.lanes(), self);
             try std.testing.expect(self.held and self.stopping);
         }
-        var buffers: [store_module.cohort_max]u8 = undefined;
-        try std.testing.expectEqual(buffers.len, freeBashLanes(&run, &workspace.bash_lanes, &buffers).len);
+        if (bundled) {
+            var buffers: [store_module.cohort_max]u8 = undefined;
+            try std.testing.expectEqual(buffers.len, Shell.freeBashLanes(&run, &workspace.bash_lanes, &buffers).len);
+        }
         try std.testing.expectEqual(0, owner.custody.occupied());
         try std.testing.expectEqual(0, run.slots.status().occupied);
         try std.testing.expect(host.lifecycle.endsAsAsked());
@@ -11758,6 +10541,7 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
     const count = store_module.compiled_lanes;
     if (count < 2 or store_module.cohort_max < 4) return error.SkipZigTest;
     for (std.enums.values(HostSchedule.Stall)) |stall| {
+        if (!bundled and stall == .arguments) continue;
         for ([_]u8{ 0, count - 1 }) |slow| {
             const mapped = try pages.Mapped(HostSchedule).map();
             defer mapped.unmap();
@@ -11769,6 +10553,7 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
 }
 
 fn exerciseHostScenario(scenario: HostSchedule.Scenario, stall: HostSchedule.Stall) !void {
+    if (!bundled and stall == .arguments) return error.SkipZigTest;
     if (store_module.compiled_lanes < 2 or store_module.cohort_max < 4) return error.SkipZigTest;
     const mapped = try pages.Mapped(HostSchedule).map();
     defer mapped.unmap();
@@ -11801,7 +10586,8 @@ test "independent Bash frees buffers as individual owners depart" {
 }
 
 test "independent Bash buffers follow queued and direct owners through declines, failure and drain" {
-    const memory = try pages.Mapped(BashLaneMemory).map();
+    if (!bundled) return error.SkipZigTest;
+    const memory = try pages.Mapped(Shell.BashLaneMemory).map();
     defer memory.unmap();
     const lanes = memory.value;
     defer lanes.releaseAll();
@@ -11818,16 +10604,16 @@ test "independent Bash buffers follow queued and direct owners through declines,
     const offer: @TypeOf(direct.bash) = .{ .out = &lanes.at(1).input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 };
     direct.bash = offer;
     run.slots.table.set(run.slots.at(0), .{ .bash_preparing = .{ .attempt = undefined, .lane = 2, .stage = .preparing } });
-    try std.testing.expectEqual(store_module.cohort_max - 3, freeBashLanes(&run, lanes, &free).len);
+    try std.testing.expectEqual(store_module.cohort_max - 3, Shell.freeBashLanes(&run, lanes, &free).len);
     try std.testing.expectEqual(3, free[0]);
     direct.bash = null;
-    try std.testing.expectEqual(1, freeBashLanes(&run, lanes, &free)[0]);
+    try std.testing.expectEqual(1, Shell.freeBashLanes(&run, lanes, &free)[0]);
     direct.bash = offer;
     links[1].unit.phase = .idle;
-    try std.testing.expectEqual(1, freeBashLanes(&run, lanes, &free)[0]);
+    try std.testing.expectEqual(1, Shell.freeBashLanes(&run, lanes, &free)[0]);
     links[0].bash = null;
     run.slots.table.set(run.slots.at(0), .free);
-    try std.testing.expectEqual(store_module.cohort_max, freeBashLanes(&run, lanes, &free).len);
+    try std.testing.expectEqual(store_module.cohort_max, Shell.freeBashLanes(&run, lanes, &free).len);
 }
 
 test "Home core continuation keeps captured inputs through settlement" {
@@ -11851,6 +10637,7 @@ fn mysqlCoreContinuation(loss: TranscriptLoss) !void {
 }
 
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
+    if (!bundled) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged, search } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
@@ -12057,6 +10844,7 @@ test "Home agent tools on MySQL create and reach sessions through lane loans and
 
 const AgentTools = struct {
     fn run(engine: *const store_module.testing.Case) !void {
+        if (!bundled) return error.SkipZigTest;
         for (std.enums.values(AgentCase)) |case| {
             errdefer std.debug.print("failed agent case {s}\n", .{@tagName(case)});
             try exerciseAgentTool(engine, case);

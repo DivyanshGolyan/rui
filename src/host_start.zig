@@ -4950,7 +4950,7 @@ test "command key deadline stops running commands and descendants holding stdout
     const poll = @import("test_poll");
     const Observer = struct {
         const Observation = extern struct { kind: c_int, value: c_int };
-        extern fn rui_bash_observe(pid: c_int, observation: *Observation) c_int;
+        extern fn rui_process_observe(pid: c_int, observation: *Observation) c_int;
         dir: std.Io.Dir,
         io: std.Io,
         leader: ?std.posix.pid_t,
@@ -4958,7 +4958,7 @@ test "command key deadline stops running commands and descendants holding stdout
             self.dir.access(self.io, "ready", .{}) catch return false;
             if (self.leader) |pid| {
                 var observation: Observation = undefined;
-                return rui_bash_observe(pid, &observation) == 1;
+                return rui_process_observe(pid, &observation) == 1;
             }
             return true;
         }

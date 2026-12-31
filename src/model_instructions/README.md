@@ -1,7 +1,10 @@
 # Built-in instructions
 
-`model_instructions.txt` (one level up) is Rui's own frame, sent to every model.
-For the OpenAI models Codex publishes instructions for, Rui adds Codex's own template for that model:
+With `-Dbundled-tools=false`, Rui uses [`neutral.txt`](neutral.txt) for every model, including during compaction.
+The frame identifies the Session and precedes the caller's instructions. It contains no workspace or model-specific template.
+
+The default build uses [`model_instructions.txt`](../model_instructions.txt) as its coding frame.
+For supported OpenAI models, this build also includes the corresponding Codex template.
 
 - `codex/` holds each template byte for byte as Codex publishes it in `codex-rs/models-manager/models.json`, at the commit pinned in [`tests/ci/codex_instructions.py`](../../tests/ci/codex_instructions.py), which also maps templates to models.
 - [`codex_edits.txt`](codex_edits.txt) lists every line Rui changes, each with its reason. Everything else ships as Codex wrote it.

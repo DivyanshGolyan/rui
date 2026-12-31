@@ -905,13 +905,14 @@ pub const ActionTool = struct {
     description: protocol.Bounded(protocol.max_tool_description_bytes),
     server: ?protocol.Bounded(64) = null,
 
-    pub fn runner(self: *const ActionTool) !tools.Runner {
+    pub fn runner(self: *const ActionTool) !?tools.Runner {
         if (!protocol.validToolName(self.name.slice())) return error.InvalidObservation;
         if (self.server) |server| {
             if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
             return .mcp;
         }
-        return tool_record.storedRunner(self.name.slice()) orelse error.InvalidObservation;
+        if (tool_record.builtIn(self.name.slice()) == null) return null;
+        return tool_record.storedRunner(self.name.slice());
     }
 };
 
@@ -991,12 +992,12 @@ const ArgumentSource = struct {
 };
 
 pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
-    switch (try tool.runner()) {
+    if (try tool.runner()) |runner| switch (runner) {
         .bash => return request(io, scratch, sink, colour, unicode_script, workspace),
         .core => if (tool_record.storedAsksFirst(tool.name.slice()) != true) return error.InvalidObservation,
         .mcp, .read_image, .github_pr_watch, .timer, .app => {},
         .provider, .imported => return error.InvalidObservation,
-    }
+    };
     return toolRequest(io, scratch, sink, colour, unicode_script, tool);
 }
 
@@ -1104,7 +1105,7 @@ fn request(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicod
     try indented.finish();
 }
 
-test "permission cards reject non-asking built-ins, providers and unknown tools before drawing" {
+test "permission cards reject non-asking built-ins, providers and malformed names before drawing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.createFile(std.testing.io, "arguments", .{ .read = true });
@@ -1115,7 +1116,7 @@ test "permission cards reject non-asking built-ins, providers and unknown tools 
             return error.UnexpectedCard;
         }
     };
-    for ([_][]const u8{ "list_mcp_servers", "curr_time", "web_search", "unknown_tool" }) |name| {
+    for ([_][]const u8{ "list_mcp_servers", "list_models", "web_search", "invalid/name" }) |name| {
         const tool: ActionTool = .{ .name = try .from(name), .description = .{} };
         try std.testing.expectError(error.InvalidObservation, renderPermissionArguments(std.testing.io, scratch, NoOutput{}, false, true, &tool, "/w"));
     }
@@ -1139,6 +1140,8 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         .{ .name = "bash", .arguments = "{\"description\":\"Probe\",\"cmd\":\"true\",\"stdin\":null,\"timeout_ms\":null}" },
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
         .{ .name = "configure_mcp_server", .arguments = "{}" },
+        .{ .name = "unknown_tool", .arguments = "{}" },
+        .{ .name = "curr_time", .arguments = "{}" },
         .{ .name = "fetch_page", .server = "docs", .arguments = "{}" },
         .{ .name = "watch_github", .server = "notes", .arguments = "{}" },
         .{ .name = "list_mcp_servers", .server = "docs", .arguments = "{}" },
@@ -1149,7 +1152,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         if (case.server) |server| {
             tool.server = .{};
             try tool.server.?.set(server);
-            try std.testing.expectEqual(tools.Runner.mcp, try tool.runner());
+            try std.testing.expect(try tool.runner() == .mcp);
         }
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);

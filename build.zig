@@ -62,6 +62,7 @@ pub fn build(b: *std.Build) void {
         b.step("ci-export-linux-transport", "Pack the pinned Linux transport libraries").dependOn(&pack.step);
     }
 
+    product.bundled_tools = b.option(bool, "bundled-tools", "Include the bundled Host tools") orelse true;
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const split_release_host = b.option(bool, "split-release-host", "Compile the serving Host separately in the native release") orelse false;
     const split_release_target = (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) or
@@ -423,6 +424,14 @@ pub fn build(b: *std.Build) void {
         }),
     });
     mysql_launch_admin.root_module.addImport("mysql_connection", mysql_connection);
+
+    const empty = b.addSystemCommand(&.{"env"});
+    empty.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
+    empty.addArgs(&.{ "python3", "-B" });
+    empty.addFileArg(b.path("tests/integration/empty_install.py"));
+    empty.addFileArg(release_safe);
+    if (!product.bundled_tools) empty.addArg("--bare");
+    b.step("empty-install", "Run a conversation, compaction and restart with no tools selected").dependOn(&empty.step);
 
     const host_status_actor = b.addExecutable(.{
         .name = "rui-host-status-test",

@@ -8,7 +8,6 @@ const HostDiagnostics = @import("HostDiagnostics.zig");
 const HostStartupWait = @import("HostStartupWait.zig");
 const TerminalText = @import("TerminalText.zig");
 const TestObservation = @import("TestObservation.zig");
-const bash = @import("bash.zig");
 const environment = @import("environment.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const descriptor_capacity = @import("descriptor_capacity.zig");
@@ -1214,6 +1213,7 @@ fn serveOpened(
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
+    try store_module.opening.retireUnavailable(storage);
     try storage.validateRetryWaits(limits.retry_waits_ms);
     try @import("host_launch_transfer.zig").requireReadinessReader(1);
     try lease.clearStopRecord();
@@ -1223,8 +1223,8 @@ fn serveOpened(
     var listener_open = true;
     errdefer if (listener_open) listener.deinit(io);
 
-    const bash_facts = try bash.readHostFacts(io, allocator, home);
-    defer bash.freeHostFacts(allocator, bash_facts);
+    const local_tools = try server_host.LocalTools.init(io, allocator, home);
+    defer local_tools.deinit(allocator);
     const environments = try allocator.create(SessionEnvironments);
     defer allocator.destroy(environments);
     try environments.init(io, allocator);
@@ -1307,7 +1307,7 @@ fn serveOpened(
         .settings_digest = settings_digest,
         .served = served.served(),
         .presets = settings.presets.specs,
-        .bash_home = bash_facts.home,
+        .bash_home = local_tools.home(),
     };
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     replies.serveStore();
@@ -1346,7 +1346,7 @@ fn serveOpened(
         .limits = limits,
         .providers = served,
         .presets = settings.presets.specs,
-        .bash_facts = bash_facts,
+        .bash_facts = local_tools.facts,
         .mcp_servers = mcp_servers,
         .mcp_management = management,
     };
@@ -4221,7 +4221,7 @@ test "inline skills suggestions answer heap exhaustion as busy, not a catalog re
         }
         try std.testing.expect(std.mem.startsWith(u8, status, "HTTP/1.1 503 "));
     }
-    try std.testing.expect(fail_index > 0);
+    try std.testing.expectEqual(@import("build_options").bundled_tools, fail_index > 0);
 }
 
 test "SH-51 a route that cannot serve a parts value refuses it as ordinary and leaves the Host serving" {

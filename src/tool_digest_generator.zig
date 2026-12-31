@@ -6,7 +6,7 @@ pub fn main() void {
     std.debug.print("const Record = struct {{ name: []const u8, description: []const u8, input_schema: []const u8, owner: enum {{ rui, provider, mcp }}, server: []const u8 }};\n", .{});
     std.debug.print("pub const Entry = struct {{ record: Record, digest: [32]u8 }};\n", .{});
     std.debug.print("pub const entries = [_]Entry{{\n", .{});
-    for (tools.built_in_tool_set.records) |record| {
+    for (tools.built_in_records) |record| {
         const digest = tools.recordDigest(&record);
         std.debug.print("    .{{ .record = .{{ .name = \"{f}\", .description = \"{f}\", .input_schema = \"{f}\", .owner = .{s}, .server = \"{f}\" }}, .digest = .{{", .{ std.zig.fmtString(record.name), std.zig.fmtString(record.description), std.zig.fmtString(record.input_schema), @tagName(record.owner), std.zig.fmtString(record.server) });
         for (digest) |byte| std.debug.print("0x{x:0>2},", .{byte});

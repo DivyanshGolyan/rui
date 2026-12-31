@@ -681,67 +681,12 @@ test "the offered-owner SQL agrees with Owner.offered over every owner" {
     }.run);
 }
 
-test "EXR-68 runner SQL agrees with runnerOf over every owner and built-in name" {
-    try store_testing.forEachEngine(struct {
-        const records = @import("../../tool_record.zig");
-        const Runner = records.Runner;
-        const Case = struct { owner: records.Owner, name: []const u8 };
-        const cases = blk: {
-            var names: []const []const u8 = &.{};
-            for (std.enums.values(records.Tool)) |tool| names = names ++ .{@tagName(tool)};
-            names = names ++ .{ @import("../../built_in_tool.zig").clock_name, "not_a_built_in_tool" };
-            var out: []const Case = &.{};
-            for (std.enums.values(records.Owner)) |owner| {
-                for (names) |name| out = out ++ .{Case{ .owner = owner, .name = name }};
-            }
-            break :blk out;
-        };
-
-        fn pinned(comptime entry: Case) Runner {
-            return switch (entry.owner) {
-                .mcp => .mcp,
-                .provider => .provider,
-                .app => .app,
-                .imported => .imported,
-                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
-            };
-        }
-
-        fn expectSql(storage: *Store, comptime probe: []const u8, expected: u64) !void {
-            try std.testing.expectEqual(expected, try store_testing.queryU64(storage, "SELECT " ++ probe, .{}));
-        }
-
-        fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            inline for (cases) |entry| {
-                const record: records.Record = .{ .name = entry.name, .owner = entry.owner };
-                const expected = comptime pinned(entry);
-                errdefer std.debug.print("runner SQL disagrees for owner {s} name {s}\n", .{ @tagName(entry.owner), entry.name });
-                try std.testing.expectEqual(expected, records.runnerOf(&record));
-                const owner = "'" ++ @tagName(entry.owner) ++ "'";
-                const name = "'" ++ entry.name ++ "'";
-                try expectSql(&storage, "(" ++ records.sql.runnerOf(owner, name) ++ ")='" ++ @tagName(expected) ++ "'", 1);
-                try expectSql(&storage, "CASE WHEN " ++ records.sql.notDefaultTest(owner, name) ++ " THEN 1 ELSE 0 END", @intFromBool(expected != records.default_runner));
-                try expectSql(&storage, "CASE WHEN (" ++ records.sql.runnerOf(owner, name) ++ ")<>'" ++ @tagName(Runner.app) ++ "' THEN 1 ELSE 0 END", @intFromBool(expected != .app));
-                inline for (comptime std.enums.values(Runner)) |runner| {
-                    try expectSql(&storage, "CASE WHEN " ++ records.sql.runnerTest(owner, name, runner) ++ " THEN 1 ELSE 0 END", @intFromBool(expected == runner));
-                }
-            }
-        }
-    }.run);
-}
-
 test "core tool table routes every built-in and promotion excludes the full core domain" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const records = @import("../../tool_record.zig");
             for (std.enums.values(records.Tool)) |tool| {
                 errdefer std.debug.print("table routing failed for {s}\n", .{@tagName(tool)});
-                const row = records.built_in_rows.get(tool);
                 const expected: records.Runner = switch (tool) {
                     .bash => .bash,
                     .read_image => .read_image,
@@ -750,8 +695,8 @@ test "core tool table routes every built-in and promotion excludes the full core
                     .web_search => .provider,
                     else => .core,
                 };
-                try std.testing.expectEqual(expected, row.runner);
-                try std.testing.expectEqual(expected, records.runnerOf(records.record(tool)));
+                const installed = @import("build_options").bundled_tools or tool == .web_search;
+                try std.testing.expectEqual(if (installed) expected else null, records.runnerOf(records.record(tool)));
 
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -762,6 +707,10 @@ test "core tool table routes every built-in and promotion excludes the full core
                 var command = try completeConfiguration("table-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
                 command.configuration.tools = try .of(&.{@tagName(tool)});
                 const configured = try storage.configure(&command, .{});
+                if (!installed) {
+                    try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
+                    continue;
+                }
                 try std.testing.expect(configured == .accepted);
                 const session = configured.accepted.session;
                 try submitTestMessage(&storage, &tmp, "table-input", "table-input", session.slice(), "call");
@@ -1319,7 +1268,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         } else if (runner == .read_image) {
                             try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
                         } else if (runner == .github_pr_watch or runner == .timer) {
-                            try std.testing.expectEqualStrings(workspace, @field(input.runner, @tagName(runner)).workspace.slice());
+                            try std.testing.expectEqualStrings(@tagName(runner), @tagName(input.runner));
                         } else {
                             try std.testing.expect(input.runner.mcp.parent == null);
                             try std.testing.expectEqualStrings(session.slice(), input.runner.mcp.root.slice());

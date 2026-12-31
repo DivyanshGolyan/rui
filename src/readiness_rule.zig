@@ -71,7 +71,7 @@ pub fn laneOf(runner: tool_record.Runner) ?ready_set.Lane {
         .mcp => .mcp,
         .bash => .bash,
         .provider, .app, .imported => null,
-        .read_image, .github_pr_watch, .timer => .local,
+        else => .local,
     };
 }
 

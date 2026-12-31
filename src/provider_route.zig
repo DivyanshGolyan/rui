@@ -62,6 +62,7 @@ pub const Protocols = struct {
 
     pub fn servesSaved(self: Protocols, codec: Codec) bool {
         if (!codec.clientClock()) return true;
+        if (@import("tool_record.zig").requiredRead(codec) == null) return false;
         const regular = switch (self.formats orelse return false) {
             .policy => |policy| (policy.endpointFor(connection.codecFamily(codec)) orelse return false).dialect,
             .fixed => |format| format.codec,
@@ -74,8 +75,8 @@ pub const Protocols = struct {
             .policy => |policy| connection.formatFor(policy, model).dialect,
             .fixed => |format| format.codec,
         };
-        if (effort == .persistent and catalog.offersPersistentReasoning(model)) return self.clock(codec) orelse codec;
-        return codec;
+        const selected = if (effort == .persistent and catalog.offersPersistentReasoning(model)) self.clock(codec) orelse codec else codec;
+        return if (self.servesSaved(selected)) selected else null;
     }
 };
 
@@ -344,11 +345,14 @@ test "Persistent protocol follows the served route rather than the connection na
         var served: Served = .{};
         try served.put(.{ .name = nameOf(.openai), .label = .{}, .route = case.route, .formats = .{ .fixed = .{ .codec = case.configured, .web_search = false } } });
         const protocols = served.protocols("openai");
-        try std.testing.expectEqual(case.selected, protocols.creation(model, .persistent).?);
+        const local_clock = @import("build_options").bundled_tools;
+        try std.testing.expectEqual(if (local_clock) case.selected else null, protocols.creation(model, .persistent));
         try std.testing.expectEqual(case.configured, protocols.creation(model, .high).?);
         try std.testing.expectEqual(case.configured, protocols.creation("another-model", .persistent).?);
-        for (cases) |old| try std.testing.expectEqual(old.selected == case.selected, protocols.servesSaved(old.selected));
+        for (cases) |old| try std.testing.expectEqual(local_clock and old.selected == case.selected, protocols.servesSaved(old.selected));
         served.entries[0].route = .endpoint;
-        try std.testing.expect(!served.protocols("openai").servesSaved(case.selected));
+        const endpoint = served.protocols("openai");
+        try std.testing.expect(!endpoint.servesSaved(case.selected));
+        try std.testing.expectEqual(case.configured, endpoint.creation(model, .persistent).?);
     }
 }

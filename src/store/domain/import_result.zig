@@ -39,7 +39,7 @@ const open_call = rsql.Read(.{
         content_domain.Field.joinStored("call_id", "tool_call.call_id_content_id") ++ action_domain.callOfferJoinsSql("operation") ++
         "WHERE action.resolved_at IS NULL AND action.session_ref=?1 AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " " ++
         "AND call_id.digest=?2 AND call_id.byte_length=?3 AND call_id.private=0 AND " ++
-        action_domain.offered_name_sql ++ " AND " ++ tool_record.sql.runnerTest("tool.owner", "tool.name", .imported) ++ " ORDER BY action.action_id LIMIT 1",
+        action_domain.offered_name_sql ++ " AND tool.owner='imported' ORDER BY action.action_id LIMIT 1",
     .Args = struct { session: []const u8, digest: [32]u8, length: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, background: bool },
     .cardinality = .optional,

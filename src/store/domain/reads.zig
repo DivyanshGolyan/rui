@@ -2946,8 +2946,7 @@ const timer_source = "LEFT JOIN action_value v ON v.admission_id=t.first_admissi
     "AND o.purpose=0 AND o.import_ordinal IS NULL AND operation.import_ordinal IS NULL " ++
     "AND NOT EXISTS(SELECT 1 FROM admission other @index(admission_session_order) WHERE other.session_ref=m.session_ref " ++
     "AND other.turn_id=m.turn_id AND other.admission_id<=o.input_cutoff AND other.admission_id<>m.admission_id AND other.admitted_at>0) " ++
-    "AND EXISTS(" ++ action_domain.offeredCallSelectSql("action", "operation", "1") ++ " AND tool_call.session_ref=m.session_ref AND " ++
-    tool_record.sql.runnerTest("tool.owner", "tool.name", .timer) ++ ")) ";
+    "AND EXISTS(" ++ action_domain.offeredCallSelectSql("action", "operation", "1") ++ " AND tool_call.session_ref=m.session_ref AND tool.owner='rui' AND tool.name='timer')) ";
 
 const ending_details = rsql.Read(.{
     .sql = "SELECT " ++ diagnostic.rejection_sql ++ ",k.slot,o.attempt_ordinal,CASE WHEN r.provider IN ('codex','chatgpt') THEN r.provider END AS provider,v.action_id,v.ordinal,o.settings_revision,f.observed_at," ++

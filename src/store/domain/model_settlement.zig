@@ -25,6 +25,7 @@ const saved_label = @import("../../saved_label.zig");
 const mcp_arguments = @import("../../mcp/arguments.zig");
 const mcp_document = @import("../../codecs/json_document.zig");
 const tool_set = @import("tool_set.zig");
+const executors = @import("executors.zig");
 const output_format = @import("../../output_format.zig");
 const connection = @import("../../connection.zig");
 const provider_name = @import("../../provider_name.zig");
@@ -681,15 +682,22 @@ pub const RecoverExhausted = struct {
 
 const max_offered_detail_bytes = tool_record.namesDetailBytes(tool_name.max_offered_list_name_bytes, tool_name.max_offered_tools);
 
+const LocalNames = Bounded(tool_name.max_offered_names_bytes);
+const frozen_locals = " FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+    "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='rui' AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name");
+
+const proposed: executors.Offer = .{ .tool = "tool", .codec = "r.codec" };
+
 const OfferedNames = struct {
     rui: []const u8 = "",
     mcp: []const u8 = "",
     app: []const u8 = "",
     imported: []const u8 = "",
     invalid_owner: bool = false,
+    local_count: u16 = 0,
 };
 
-fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
+fn offeredNames(detail: []u8, available: []const u8) error{CorruptStore}!OfferedNames {
     var stack: [256]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&stack);
     var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), detail);
@@ -714,14 +722,24 @@ fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
                 else => return error.CorruptStore,
             };
             switch (owner) {
-                .rui => if (isRetired(name)) continue,
+                .rui => {
+                    for (tool_record.retired_names) |retired| {
+                        if (std.mem.eql(u8, name, retired)) break;
+                    } else {
+                        names.local_count += 1;
+                    }
+                    if (!tool_name.valid(name)) return error.CorruptStore;
+                    var active = std.mem.tokenizeScalar(u8, available, ',');
+                    while (active.next()) |candidate| {
+                        if (std.mem.eql(u8, candidate, name)) break;
+                    } else continue;
+                },
                 .provider => {
                     if (std.meta.stringToEnum(tool_record.Tool, name) == null) names.invalid_owner = true;
                     continue;
                 },
                 .mcp, .app, .imported => {},
             }
-            if (owner == .rui and tool_record.activeRow(name) == null) names.invalid_owner = true;
             if (written != start) {
                 detail[written] = ',';
                 written += 1;
@@ -746,17 +764,13 @@ fn nextToken(scanner: *std.json.Scanner) error{CorruptStore}!std.json.Token {
     return scanner.next() catch error.CorruptStore;
 }
 
-fn isRetired(name: []const u8) bool {
-    for (tool_record.retired_names) |retired| if (std.mem.eql(u8, retired, name)) return true;
-    return false;
-}
-
 test "offered names come from a tool set's detail as the settle facts read them" {
     const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
     const cases = [_]Case{
         .{ .detail = "{}" },
         .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
-        .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
+        .{ .detail = "{\"rui\":[\"no_such_tool\"]}" },
+        .{ .detail = "{\"rui\":[\"echo\"]}", .rui = "echo" },
         .{ .detail = "{\"rui\":[\"curr_time\"]}", .rui = "curr_time" },
         .{ .detail = "{\"provider\":[\"curr_time\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
@@ -769,7 +783,7 @@ test "offered names come from a tool set's detail as the settle facts read them"
         var buffer: [256]u8 = undefined;
         const detail = buffer[0..case.detail.len];
         @memcpy(detail, case.detail);
-        const names = try offeredNames(detail);
+        const names = try offeredNames(detail, "bash,find_tools,echo,curr_time");
         try std.testing.expectEqualStrings(case.rui, names.rui);
         try std.testing.expectEqualStrings(case.mcp, names.mcp);
         try std.testing.expectEqualStrings(case.app, names.app);
@@ -780,7 +794,7 @@ test "offered names come from a tool set's detail as the settle facts read them"
         var buffer: [64]u8 = undefined;
         const detail = buffer[0..bad.len];
         @memcpy(detail, bad);
-        try std.testing.expectError(error.CorruptStore, offeredNames(detail));
+        try std.testing.expectError(error.CorruptStore, offeredNames(detail, ""));
     }
 }
 
@@ -792,6 +806,8 @@ fn SettleFacts(comptime offered: bool) type {
             rsql.session_head_columns ++ ",s.birth_id," ++
             open_operation_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
+            "(SELECT count(*)" ++ frozen_locals ++ ") AS local_count," ++
+            "coalesce((SELECT @list(tool.name)" ++ frozen_locals ++ " AND " ++ proposed.available() ++ "), '') AS available_locals," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
             "coalesce(head.permission_mode,0) AS permission_mode,s.revision," ++
             (if (offered) "s.workspace," ++
@@ -828,6 +844,8 @@ const SettleFactsRow = struct {
     turn_open: bool = undefined,
     frozen_revision: ?rsql.Positive = null,
     tool_detail: *Bounded(max_offered_detail_bytes),
+    local_count: u64 = 0,
+    available_locals: *LocalNames,
     importing: bool = false,
     permission_mode: bool = false,
     revision: rsql.Positive = undefined,
@@ -1138,7 +1156,7 @@ const Approval = @import("mail_activity.zig").Approval;
 const historical_names = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT DISTINCT tool.name FROM model_call o JOIN tool_set_member member ON " ++
-        "(member.tool_set_id IN (SELECT earlier.tool_set_id FROM model_call earlier WHERE earlier.session_ref=o.session_ref AND earlier.admission_position<o.admission_position) " ++
+        "(member.tool_set_id IN (SELECT earlier.tool_set_id FROM model_call earlier WHERE earlier.session_ref=o.session_ref AND earlier.admission_position<=o.admission_position) " ++
         "OR member.tool_set_id IN (SELECT " ++ tool_set.offeredSetSql("r") ++ " FROM session_revision r WHERE r.session_ref=o.session_ref AND r.revision<o.settings_revision)) " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE o.operation_id=?1 AND tool.name IN (" ++ parameters(2, batch_items) ++ ")",
     .Args = NameArgs(),
@@ -1263,8 +1281,8 @@ pub const Batch = struct {
         };
     }
 
-    fn settleFacts(batch: *Batch, workspace: *BashWorkspace) SettleFactsRow {
-        return .{ .workspace = workspace, .tool_detail = &batch.tool_detail, .call_model = &batch.call_model, .context = &batch.context };
+    fn settleFacts(batch: *Batch, workspace: *BashWorkspace, locals: *LocalNames) SettleFactsRow {
+        return .{ .workspace = workspace, .tool_detail = &batch.tool_detail, .available_locals = locals, .call_model = &batch.call_model, .context = &batch.context };
     }
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
@@ -1616,7 +1634,7 @@ pub const SettleSuccess = struct {
         const batch: *Batch = r.settlementBatch();
         const operation_id = t.input.binding.operation_id;
         t.input.scratch.* = .{ .workspace = .{} };
-        t.facts = batch.settleFacts(&t.input.scratch.workspace);
+        t.facts = batch.settleFacts(&t.input.scratch.workspace, try r.declarationArena().create(LocalNames));
         t.bash_offered = if (t.input.reservation()) |reserved| r.canStartBash(reserved.capacity) else false;
         if (t.offer()) |bash_offer| {
             t.facts.workspace = bash_offer.workspace();
@@ -1640,12 +1658,12 @@ pub const SettleSuccess = struct {
         try attemptStanding(&t.facts, binding);
         const row = &t.facts;
         const batch: *Batch = r.settlementBatch();
-        batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len]);
+        batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len], row.available_locals.slice());
         const offered = batch.offered_names;
         try settlement_rule.admits(.{
             .found = t.found.get(),
             .frozen = t.facts.frozen_revision != null,
-            .invalid_owner = offered.invalid_owner,
+            .invalid_owner = offered.invalid_owner or offered.local_count != row.local_count,
             .importing = t.facts.importing,
         }, if (t.input.imported) |item| .{ .next = t.import_next.fits, .same_session = std.mem.eql(u8, &row.session.ref, item.session) } else null);
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
@@ -2048,7 +2066,7 @@ const Settlement = struct {
         s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = call.settled.rejection() != null } });
         const action = call.settled.accepted() orelse return;
         const action_id = try a.identity(.action_id);
-        const runner = tool_record.runnerOf(&call.facts.tool.?);
+        const runner = tool_record.runnerOf(&call.facts.tool.?) orelse return error.CorruptOutputMetadata;
         const offer = if (action.authorized and runner == .bash) s.bash else null;
         if (offer) |bash| {
             const arguments = FieldCertificate.read(&call.field_metadata, @backingInt(tool_proposal.Field.arguments));
@@ -2581,7 +2599,7 @@ noinline fn inspectOutputCall(io: std.Io, output: *const ValidatedOutput, name: 
             .encoded = .{ .io = io, .file = output.source, .position = arguments.start, .end = try arguments.end() },
         };
         facts.cut_off = !try tool_defs.checkJsonObjectArguments(&again);
-        if (facts.cut_off and tool_record.runnerOf(&facts.tool.?).takesForeignArguments()) facts.invalid_json_arguments = true;
+        if (facts.cut_off and (tool_record.runnerOf(&facts.tool.?) orelse return error.CorruptOutputMetadata).takesForeignArguments()) facts.invalid_json_arguments = true;
     }
     return facts;
 }

@@ -38,6 +38,7 @@ LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
 MODULES = {
+    "product": "src/bundled.zig",
     "url": "src/url.zig", "http1": "src/http1/http1.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
     "test_poll": "src/testing/poll.zig", "http": "src/http/http.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
     "mysql_connection": "src/store/wire/mysql_connection.zig", "preferences": "src/preferences.zig",
@@ -74,6 +75,7 @@ I = "tests/integration/"
 DISPATCH_RETENTION_INPUTS = ("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py")
 UPGRADE = "src/[Uu]pgrade*.zig"
 FIXTURES = {
+    "empty-install": ((I + "empty_install.py",), (I + "mysql_launch_admin.zig",), ()),
     "admission-integration": ((I + "admission_integration.sh",), (), ()),
     "admission-debug-integration": ((I + "admission_integration.sh",), (), ()),
     "dispatch-integration": ((I + "dispatch_integration.py",), (), ()),
@@ -447,14 +449,14 @@ RULES = (
      "Three-client creation parity uses the TypeScript helper against both Store engines"),
     (("tests/integration/mcp_sdk/*",), ("settings-integration", "ts-client"), ("settings-integration", "ts-client"),
      "The MCP SDK servers a settings document starts"),
-    (("src/mcp/Connection.zig", "src/mcp/stdio_process.zig", "src/server_mcp*.zig"),
+    (("src/mcp/Connection.zig", "src/mcp/stdio_process.zig", "src/process_platform.c", "src/process_platform.h", "src/server_mcp*.zig"),
      ("ts-client",), ("ts-client",), "The native Host's configured MCP stdio server and Action lifecycle"),
     (("src/mcp/*", "src/http1/*"), ("settings-integration",), ("settings-integration",),
      "The MCP and HTTP/1.1 clients, value cores included, against the real MCP SDK servers"),
     (("src/environment.zig",), ("bash-integration", "bash-environment-integration"),
      ("bash-integration", "bash-environment-integration"),
      "The Bash child environment core; Bash and peer calls read what it builds"),
-    (("src/bash_platform.c",),
+    (("src/bash_platform.c", "src/process_platform.c", "src/process_platform.h"),
      ("test", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration", "bash-integration"),
      ("test", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration", "bash-integration"),
      "Bash's native platform adapter, linked into the unit roots and Rui"),
@@ -466,7 +468,7 @@ RULES = (
      ("test", "codex-h2-integration", "transport-h2-integration"),
      ("test", "codex-h2-integration", "transport-h2-integration"),
      "OpenSSL's processor capabilities, linked into the unit roots and every TLS connection"),
-    (("src/host_serve_*.zig", "src/runtime_options.zig"),
+    (("src/host_serve_*.zig", "src/bundled_host.zig", "src/bundled_cli.zig", "src/runtime_options.zig"),
      ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
      ("host-launch-integration", "public-parts-integration", "upgrade-integration"),
      "Host serving boundary: startup, caller traffic and upgrade"),

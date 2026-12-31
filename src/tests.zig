@@ -1,3 +1,5 @@
+pub const bundled = @import("bundled.zig");
+
 test {
     _ = @import("DiagramRuntime.zig");
     _ = @import("diagram_feed.zig");
@@ -228,6 +230,7 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_owner.zig");
     _ = @import("bash.zig");
+    _ = @import("bundled_shell.zig");
     _ = @import("shell_context.zig");
     _ = @import("bash_group_scan.zig");
     _ = @import("named_scratch.zig");
@@ -295,4 +298,9 @@ test "core runners use the shared settlement boundary" {
             try std.testing.expect(std.mem.indexOf(u8, production, entry) == null);
         }
     }
+}
+
+test "find_tools loads saved name and description matches once in one revision and settles newly loaded tools" {
+    if (!@import("build_options").bundled_tools) return error.SkipZigTest;
+    try @import("find_tools_tests.zig").checkNewlyLoadedTool(@import("server_execution.zig").testing_parts.runCoreAction);
 }

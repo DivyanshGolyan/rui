@@ -78,16 +78,16 @@ const BashObservation = extern struct {
     value: c_int,
 };
 
-extern fn rui_bash_observe(pid: c_int, observation: *BashObservation) c_int;
+extern fn rui_process_observe(pid: c_int, observation: *BashObservation) c_int;
 extern fn rui_bash_reap(pid: c_int, observation: *BashObservation) c_int;
 extern fn rui_bash_exit_watch(pid: c_int) c_int;
 extern fn rui_bash_ready_set() c_int;
 extern fn rui_bash_ready_watch(set: c_int, fd: c_int, token: u32) c_int;
 extern fn rui_bash_ready_take(set: c_int, tokens: [*]u32, capacity: c_int) c_int;
-extern fn rui_bash_pipe_queued_bytes(fd: c_int, bytes: *u64) c_int;
+extern fn rui_process_pipe_queued_bytes(fd: c_int, bytes: *u64) c_int;
 extern fn rui_bash_group_absent(pgid: c_int) c_int;
-extern fn rui_bash_group_holds_only(pgid: c_int, leader: c_int) c_int;
-extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, count: usize, alone: [*]u8) c_int;
+extern fn rui_process_group_holds_only(pgid: c_int, leader: c_int) c_int;
+extern fn rui_process_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, count: usize, alone: [*]u8) c_int;
 
 pub const group_check_batch = 64;
 
@@ -105,7 +105,7 @@ pub fn groupsAlone(checks: []const GroupCheck, alone: []bool) void {
         pgids[index] = check.pgid;
         leaders[index] = check.leader;
     }
-    const status = rui_bash_groups_alone(&pgids, &leaders, checks.len, &answers);
+    const status = rui_process_groups_alone(&pgids, &leaders, checks.len, &answers);
     for (alone[0..checks.len], 0..) |*value, index| value.* = status == 0 and answers[index] == 1;
 }
 pub const ReadySet = struct {
@@ -252,7 +252,7 @@ test "native Bash observation agrees with reap for wide process exit values" {
             value: BashObservation = undefined,
 
             fn ready(self: *@This()) !bool {
-                const result = rui_bash_observe(self.pid, &self.value);
+                const result = rui_process_observe(self.pid, &self.value);
                 try std.testing.expect(result >= 0);
                 return result == 1;
             }
@@ -928,7 +928,7 @@ pub const Execution = struct {
 
     fn peekLeader(self: *const Execution) error{BashObserveFailed}!?Term {
         var observation: BashObservation = undefined;
-        const result = rui_bash_observe(self.leader.?, &observation);
+        const result = rui_process_observe(self.leader.?, &observation);
         if (result < 0) return error.BashObserveFailed;
         return if (result == 0) null else decodeObservation(observation);
     }
@@ -1018,7 +1018,7 @@ pub const Execution = struct {
         const pipe = self.pipes.get(stream).?;
         var queued: u64 = 0;
         const observed = self.faults.lifecycle != .tail_snapshot and
-            rui_bash_pipe_queued_bytes(pipe.handle, &queued) >= 0;
+            rui_process_pipe_queued_bytes(pipe.handle, &queued) >= 0;
         _ = self.lifecycle.apply(.{ .begin_tail = .{ .stream = stream, .queued = if (observed) queued else null } });
         self.releaseClosedDescriptor(io, stream);
     }
@@ -1465,13 +1465,13 @@ test "the group probe sees a lone exited leader and any member it left behind" {
         observation: BashObservation = undefined,
 
         fn exited(self: *@This()) !bool {
-            const result = rui_bash_observe(self.leader, &self.observation);
+            const result = rui_process_observe(self.leader, &self.observation);
             try std.testing.expect(result >= 0);
             return result == 1;
         }
 
         fn alone(self: *@This()) !bool {
-            const result = rui_bash_group_holds_only(self.leader, self.leader);
+            const result = rui_process_group_holds_only(self.leader, self.leader);
             try std.testing.expect(result >= 0);
             return result == 1;
         }
@@ -1496,11 +1496,11 @@ test "the group probe sees a lone exited leader and any member it left behind" {
         var probe: Probe = .{ .leader = leader };
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromMilliseconds(1500)), &probe, Probe.exited);
         if (shape == .member) {
-            try std.testing.expectEqual(@as(c_int, 0), rui_bash_group_holds_only(leader, leader));
+            try std.testing.expectEqual(@as(c_int, 0), rui_process_group_holds_only(leader, leader));
             _ = @import("os/process.zig").signalGroup(leader, .KILL);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromMilliseconds(5000)), &probe, Probe.alone);
         }
-        try std.testing.expectEqual(@as(c_int, 1), rui_bash_group_holds_only(leader, leader));
+        try std.testing.expectEqual(@as(c_int, 1), rui_process_group_holds_only(leader, leader));
         try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(leader, &probe.observation));
         reaped = true;
     }
@@ -1514,7 +1514,7 @@ test "one batch answers each group check as its own probe would" {
         observation: BashObservation = undefined,
 
         fn exited(self: *@This()) !bool {
-            const result = rui_bash_observe(self.leader, &self.observation);
+            const result = rui_process_observe(self.leader, &self.observation);
             try std.testing.expect(result >= 0);
             return result == 1;
         }
@@ -1553,8 +1553,8 @@ test "one batch answers each group check as its own probe would" {
     var answers: [2]bool = undefined;
     groupsAlone(&checks, &answers);
     try std.testing.expectEqualSlices(bool, &.{ true, false }, &answers);
-    try std.testing.expectEqual(@as(c_int, 1), rui_bash_group_holds_only(probes[0].leader, probes[0].leader));
-    try std.testing.expectEqual(@as(c_int, 0), rui_bash_group_holds_only(probes[1].leader, probes[1].leader));
+    try std.testing.expectEqual(@as(c_int, 1), rui_process_group_holds_only(probes[0].leader, probes[0].leader));
+    try std.testing.expectEqual(@as(c_int, 0), rui_process_group_holds_only(probes[1].leader, probes[1].leader));
 
     _ = @import("os/process.zig").signalGroup(probes[1].leader, .KILL);
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromMilliseconds(5000)), &probes[1], Probe.aloneNow);
@@ -1562,7 +1562,7 @@ test "one batch answers each group check as its own probe would" {
     try std.testing.expectEqualSlices(bool, &.{ true, true }, &answers);
     var single: [1]bool = undefined;
     groupsAlone(checks[1..], &single);
-    try std.testing.expectEqual(@as(c_int, 1), rui_bash_group_holds_only(probes[1].leader, probes[1].leader));
+    try std.testing.expectEqual(@as(c_int, 1), rui_process_group_holds_only(probes[1].leader, probes[1].leader));
     try std.testing.expect(single[0]);
     try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(probes[0].leader, &probes[0].observation));
     try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(probes[1].leader, &probes[1].observation));
@@ -1631,7 +1631,7 @@ test "a command first serviced long after its cleanup began retires without a fa
         now: std.Io.Clock.Timestamp = undefined,
 
         fn exited(self: *@This()) !bool {
-            const result = rui_bash_observe(self.leader, &self.observation);
+            const result = rui_process_observe(self.leader, &self.observation);
             try std.testing.expect(result >= 0);
             return result == 1;
         }

@@ -23,12 +23,17 @@ const request_encoding = @import("request_encoding.zig");
 const object_check = @import("codecs/object_check.zig");
 const store = @import("store.zig");
 const stderr = @import("stderr.zig");
-const tools = @import("tools.zig");
+const tools = @import("tool_record.zig");
+const bundled_tools = @import("build_options").bundled_tools;
 
-const builtin_summary_instructions = "This conversation is about to be compacted: your summary will replace everything before it. " ++
-    "Write the summary you would need to continue the work without the history: the user's goals and constraints, " ++
-    "decisions made and why, the current state (files changed, commands run and their results), what is unfinished, " ++
-    "and the next step. Keep exact names, paths, numbers and error messages. Leave out what no longer matters.";
+const builtin_summary_instructions = if (bundled_tools)
+    "This conversation is about to be compacted: your summary will replace everything before it. " ++
+        "Write the summary you would need to continue the work without the history: the user's goals and constraints, " ++
+        "decisions made and why, the current state (files changed, commands run and their results), what is unfinished, " ++
+        "and the next step. Keep exact names, paths, numbers and error messages. Leave out what no longer matters."
+else
+    "Your summary will replace the earlier conversation. Preserve the user's goals and constraints, " ++
+        "key details, decisions and their reasons, what remains unresolved, and the next step.";
 
 const ScratchBudget = provider.ScratchBudget;
 const PreparedRequest = provider.PreparedRequest;
@@ -701,6 +706,7 @@ const HistoricalSource = struct {
     }
 };
 
+const neutral_parts = std.mem.cut(u8, @embedFile("model_instructions/neutral.txt"), "{}").?;
 const context_parts = blk: {
     @setEvalBranchQuota(10_000);
     var parts = std.mem.splitSequence(u8, @embedFile("model_instructions.txt"), "{}");
@@ -1339,7 +1345,7 @@ pub const Preparation = struct {
     }
 
     fn currentOperationItem(self: *Preparation) !Next {
-        self.state.stage = if (@import("tool_record.zig").requiredRead(self.settings.codec) != null) .turn_guidance else .compaction_trigger;
+        self.state.stage = if (tools.requiredRead(self.settings.codec) != null) .turn_guidance else .compaction_trigger;
         if (codecs.declaresTools(self.settings.codec)) if (self.page.currentDeclaration()) |declaration| self.declare(declaration, self.state.stage);
         return self.loadItemHeader(if (self.settings.effort_update)
             .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
@@ -1380,7 +1386,7 @@ pub const Preparation = struct {
                     self.handles[0] = .{ .text = self.tool.name.slice() };
                     self.handles[1] = .{ .content = self.tool.description };
                     self.handles[2] = .{ .content = self.tool.input_schema };
-                    if (@import("tool_record.zig").requiredRead(self.settings.codec)) |record| {
+                    if (tools.requiredRead(self.settings.codec)) |record| {
                         if (self.tool.name.eql(record.name)) {
                             const digest = @import("content_string.zig").digest;
                             if (self.tool.owner != .rui or !std.mem.eql(u8, &self.tool.description.digest, &digest(record.description)) or
@@ -1414,6 +1420,8 @@ pub const Preparation = struct {
 
     fn loadProviderTool(self: *Preparation) !Next {
         if (!self.tool.name.eql(tools.web_search_record.name)) return error.SessionDamaged;
+        const binding = self.state.routes.binding(self.settings.provider.slice());
+        if (!binding.runsTool(self.settings.codec, self.tool.name.slice())) return error.IncompatibleConnection;
         return self.loadItemHeader(.web_search, 0);
     }
 
@@ -1612,7 +1620,7 @@ pub const Preparation = struct {
         return switch (self.handles[handle]) {
             .text => |bytes| if (index == 0) .{ .source = .{ .bytes = bytes } } else null,
             .content => |content| if (index == 0) .{ .source = .{ .content = content } } else null,
-            .instructions => switch (index) {
+            .instructions => if (bundled_tools) switch (index) {
                 0 => .{ .source = .{ .bytes = context_parts[0] } },
                 1 => .{ .source = .{ .bytes = self.settings.workspace.slice() }, .quoted = true },
                 2 => .{ .source = .{ .bytes = context_parts[1] } },
@@ -1621,6 +1629,12 @@ pub const Preparation = struct {
                 5 => .{ .source = .{ .bytes = model_catalog.builtinInstructions(self.settings.model.slice()).bytes() } },
                 6 => .{ .source = .{ .bytes = context_parts[3] } },
                 7 => .{ .source = .{ .content = self.settings.baseline_instructions } },
+                else => null,
+            } else switch (index) {
+                0 => .{ .source = .{ .bytes = neutral_parts[0] } },
+                1 => .{ .source = .{ .bytes = self.settings.session.slice() }, .quoted = true },
+                2 => .{ .source = .{ .bytes = neutral_parts[1] } },
+                3 => .{ .source = .{ .content = self.settings.baseline_instructions } },
                 else => null,
             },
             .action_final => switch (index) {
@@ -2246,8 +2260,8 @@ test "a prepared request carries the Responses codec's headers with its Session'
 
 const DrainedRequest = struct { bytes: []u8, length: u64, digest: [32]u8 };
 
-const bash_tool_json = "{\"type\":\"function\",\"name\":\"bash\",\"description\":\"" ++ tools.bash_record.description ++
-    "\",\"strict\":false,\"parameters\":" ++ tools.bash_record.input_schema ++ "}";
+const bash_tool_json = "{\"type\":\"function\",\"name\":\"bash\",\"description\":\"" ++ tools.catalog.bash_record.description ++
+    "\",\"strict\":false,\"parameters\":" ++ tools.catalog.bash_record.input_schema ++ "}";
 const declared_bash_json = "{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[" ++ bash_tool_json ++ "]}";
 const default_top_tools_json = "{\"type\":\"web_search\",\"external_web_access\":true}";
 
@@ -4707,7 +4721,9 @@ test "an open-responses Session with no compaction instructions asks for a summa
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
-    const session = try setup.configure("builtin-summary-config");
+    var command = try store.testing.completeConfiguration("builtin-summary-config", "", setup.workspace, "model-a");
+    if (!bundled_tools) command.configuration.tools = try .of(&.{});
+    const session = (try setup.storage.configure(&command, .{})).accepted.session;
     try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ "open-responses/1", session.slice() });
     try setup.submit("builtin-summary-first", "builtin-summary-first-key", session.slice(), "first host input");
     var first = (try setup.storage.admitNextModelAttempt(.{})).?;
@@ -4729,7 +4745,8 @@ test "an open-responses Session with no compaction instructions asks for a summa
     try std.testing.expect(prep.settings.operation == .compaction and prep.settings.compaction_instructions == null);
     try std.testing.expectEqual(store.ModelOperationKind.assistant_response, prep.settings.decodedAs());
     try std.testing.expect(std.mem.indexOf(u8, request.bytes, builtin_summary_instructions) != null);
-    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "\"name\":\"bash\"") != null);
+    try std.testing.expectEqual(bundled_tools, std.mem.indexOf(u8, request.bytes, "\"name\":\"bash\"") != null);
+    try std.testing.expectEqual(bundled_tools, std.mem.indexOf(u8, request.bytes, "files changed, commands run") != null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "tool_choice"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "compaction_trigger"));
 }
@@ -5333,6 +5350,10 @@ test "Persistent keeps the same local clock through two compactions on every Ope
         command.configuration.tools = try .of(&.{});
         try command.configuration.compaction_trigger.value.set("1000");
         const configured = try setup.storage.configure(&command, .{});
+        if (!bundled_tools) {
+            try std.testing.expect(configured == .rejected and configured.rejected.code == .connection_unserved);
+            continue;
+        }
         try std.testing.expect(configured == .accepted);
         try setup.submit("begin", "begin", configured.accepted.session.slice(), "do the work");
         const codec = served.protocols(@tagName(case.provider)).creation("gpt-6.3-astra", .persistent).?;
@@ -5398,12 +5419,20 @@ test "Persistent keeps the same local clock through two compactions on every Ope
     };
 }
 
+fn configureHostedClockForTesting(setup: *PreparationTestSetup) !protocol.Bounded(protocol.max_session_bytes) {
+    var command = try store.testing.completeConfiguration("hosted-clock", "", setup.workspace, "gpt-6.3-astra");
+    command.configuration.reasoning_effort.state = .value;
+    try command.configuration.reasoning_effort.value.set("persistent");
+    command.configuration.tools = try .of(&.{});
+    return (try setup.storage.configure(&command, .{})).accepted.session;
+}
+
 test "a persistent Session keeps one clock configuration across turns and cold replay" {
     const on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
-    const session = try configureMemoSessionModelForTesting(&setup, "gpt-6.3-astra", .persistent);
+    const session = try configureHostedClockForTesting(&setup);
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
     var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
@@ -5666,7 +5695,7 @@ test "a tool change keeps each request's input a prefix of the next" {
         }
         previous = try std.testing.allocator.dupe(u8, request.bytes[0..input_end]);
         try std.testing.expectEqual(@as(usize, if (round < 3) 1 else 2), std.mem.count(u8, request.bytes, "additional_tools"));
-        try std.testing.expectEqual(round >= 2, std.mem.indexOf(u8, request.bytes, tools.removed_tool_result) != null);
+        try std.testing.expectEqual(round >= 2, std.mem.indexOf(u8, request.bytes, @import("call_classification.zig").removed_tool_result) != null);
         const top = request.bytes[input_end + "],\"tools\":[".len ..];
         try std.testing.expectEqual(round == 4, std.mem.startsWith(u8, top, default_top_tools_json));
         if (round != 4) try std.testing.expect(std.mem.startsWith(u8, top, "]"));
@@ -6139,6 +6168,7 @@ test "one saved codec distinguishes a removed format from a model excluded by mo
     entry.formats = .{ .policy = &policy };
     try routes.put(entry);
     const codec = protocol.Codec.@"openai-client-clock/1";
+    if (!bundled_tools) return std.testing.expectError(error.IncompatibleConnection, checkSavedModel(&routes, "openai", codec, "model-a"));
     try checkSavedModel(&routes, "openai", codec, "model-a");
     const cases = [_]struct { err: anyerror, code: []const u8, cause: diagnostics.Cause }{
         .{ .err = error.ModelNotAllowed, .code = "model_not_allowed", .cause = .{ .codec = .model_not_allowed } },
@@ -7151,8 +7181,50 @@ test "raw image preparation rejects a wrong canonical digest before sealing" {
     try std.testing.expectEqual(@as(u64, 0), used.load(.monotonic));
 }
 
+test "saved private clocks require a local read before preparing a request" {
+    const Case = struct { saved: protocol.Codec, route: protocol.Codec };
+    for ([_]Case{
+        .{ .saved = .@"openai-client-clock/1", .route = .@"openai-responses/2" },
+        .{ .saved = .@"openai-plan-clock/1", .route = .@"openai-responses/3" },
+    }) |case| {
+        var setup: PreparationTestSetup = undefined;
+        try setup.init();
+        defer setup.close();
+        const session = try configureHostedClockForTesting(&setup);
+        try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ @tagName(case.saved), session.slice() });
+        const served = setup.storage.servedSet();
+        served.* = .{};
+        var entry = provider_route.builtIn(.codex, .key_file);
+        entry.formats.fixed.codec = case.route;
+        try served.put(entry);
+        try setup.submit("input", "message", session.slice(), "continue");
+        const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try std.testing.expectError(if (bundled_tools) error.CodecDeclined else error.IncompatibleConnection, prepareMemoForTesting(&setup, binding, null, .{}));
+    }
+}
+
+test "a frozen hosted search offer needs a connection that still supports search" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    var command = try store.testing.completeConfiguration("hosted", "", setup.workspace, "model-a");
+    command.configuration.tools = try .of(&.{"web_search"});
+    const session = (try setup.storage.configure(&command, .{})).accepted.session;
+    try setup.submit("input", "message", session.slice(), "search");
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const request = try prepareMemoForTesting(&setup, binding, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    try std.testing.expectEqual(1, std.mem.count(u8, request.bytes, default_top_tools_json));
+    const served = setup.storage.servedSet();
+    served.* = .{};
+    var entry = provider_route.builtIn(.codex, .endpoint);
+    entry.formats.fixed.web_search = false;
+    try served.put(entry);
+    try std.testing.expectError(error.IncompatibleConnection, prepareMemoForTesting(&setup, binding, null, .{}));
+}
+
 test "CM-66 request preparation streams shared and built-in instructions across provider routes" {
-    const models = [_][]const u8{ "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "openai/gpt-6-luna" };
+    const models = [_][]const u8{ "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "openai/gpt-6-luna" };
     const baseline = "Caller rules {} \"quoted\"\n雪";
     for (models) |model| for ([_][]const u8{ "codex", "openai", "chatgpt" }) |provider_name| {
         const body = model_catalog.builtinInstructions(model).bytes();
@@ -7198,15 +7270,18 @@ test "CM-66 request preparation streams shared and built-in instructions across 
         try std.testing.expectEqualStrings(model, parsed.value.object.get("model").?.string);
         const quoted_workspace = try std.json.Stringify.valueAlloc(std.testing.allocator, setup.workspace, .{});
         defer std.testing.allocator.free(quoted_workspace);
-        const expected = try std.mem.concat(std.testing.allocator, u8, &.{ context_parts[0], quoted_workspace[1 .. quoted_workspace.len - 1], context_parts[1], session.slice(), context_parts[2], body, context_parts[3], baseline });
+        const expected = if (bundled_tools)
+            try std.mem.concat(std.testing.allocator, u8, &.{ context_parts[0], quoted_workspace[1 .. quoted_workspace.len - 1], context_parts[1], session.slice(), context_parts[2], body, context_parts[3], baseline })
+        else
+            try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
         defer std.testing.allocator.free(expected);
         const instructions = requestSystemPrompt(parsed.value);
         try std.testing.expectEqualStrings(expected, instructions);
         const guidance = "When useful, link to a Session with `[label](rui-session:EXACT_ID)` using its exact ID known from Rui tools or context in the same Store. Never invent a Session ID.";
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, guidance));
         const tool_description_guidance = "When a tool's schema exposes a `description` field, fill it in on every call, including each call in a parallel batch. Use a short, user-facing phrase that describes the action and its scope.";
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, tool_description_guidance));
-        if (body.len != 0) try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, body));
+        for ([_][]const u8{ guidance, tool_description_guidance, body }) |part| {
+            if (part.len != 0) try std.testing.expectEqual(@as(usize, @intFromBool(bundled_tools)), std.mem.count(u8, instructions, part));
+        }
         try std.testing.expectEqual(@as(u64, result.bytes.len), result.length);
         try std.testing.expectEqual(protocol.contentDigest(result.bytes), result.digest);
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -7224,8 +7299,10 @@ test "CM-66 request preparation streams shared and built-in instructions across 
         const compact_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, compact_result.bytes, .{});
         defer compact_parsed.deinit();
         try std.testing.expectEqualStrings(expected, requestSystemPrompt(compact_parsed.value));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requestSystemPrompt(compact_parsed.value), guidance));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, requestSystemPrompt(compact_parsed.value), tool_description_guidance));
+        for ([_]std.json.Value{ parsed.value, compact_parsed.value }) |request| {
+            try std.testing.expectEqual(0, request.object.get("tools").?.array.items.len);
+            for (requestHistory(request)) |item| try std.testing.expect(!item.object.contains("tools"));
+        }
     };
 }
 

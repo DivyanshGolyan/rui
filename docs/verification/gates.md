@@ -73,6 +73,9 @@ Transport's C build uses explicit platform targets without host-specific CPU fla
 Ordinary local builds keep native CPU selection.
 Architecture and runner-image equality do not establish CPU compatibility.
 
+For a local build without bundled tools, run `zig build -Dbundled-tools=false`.
+`zig build -Dbundled-tools=false empty-install` drives the CLI and Host against loopback providers. It checks the conversation after compaction and restart, rejects an invented local call and exercises a separately configured MCP server.
+
 A fixture that retains a failed root copies its `probe.log`, PTY gate metadata and native-observation failure metadata through [host_process.py](../../tests/integration/host_process.py), excluding private directories, symlinks and special files.
 Each root reserves one of sixteen slots, holding at most eight files and one MiB, so concurrent fixtures stay within 128 files and sixteen MiB.
 Uploads expire after three days.

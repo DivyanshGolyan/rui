@@ -1,5 +1,5 @@
 const std = @import("std");
-const tools = @import("../tools.zig");
+const tools = @import("../tool_record.zig");
 const hs = @import("../host_settings.zig");
 const post = @import("post.zig");
 const Listing = @import("Listing.zig");
@@ -87,7 +87,7 @@ fn resolveNames(memory: std.mem.Allocator, items: []Item, sources: []const Sourc
                 continue;
             };
             var buffer: [tool_name.max_bytes]u8 = undefined;
-            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1 or tools.built_in_tool_set.find(item.remote) != null, &buffer) orelse return error.InvalidToolName;
+            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1 or tools.reservedName(item.remote), &buffer) orelse return error.InvalidToolName;
             item.kind = alias.kind;
             item.name = if (alias.kind == .literal) item.remote else try memory.dupe(u8, alias.name);
         }
@@ -280,10 +280,10 @@ test "Host installation survives an MCP refresh without restoring old bundled to
     const empty: tools.HostToolSet = .{ .records = &.{}, .digests = &.{} };
     const bare = try publish(arena, arena, &empty, &tools.built_in_tool_set, &.{}, &report);
     try std.testing.expectEqual(0, bare.records.len);
-    const remote = [_]Listing.Entry{ listed("bash"), listed("lookup") };
+    const remote = [_]Listing.Entry{ listed("read_image"), listed("lookup") };
     const external = try publish(arena, arena, &empty, &tools.built_in_tool_set, &.{.{ .server = "docs", .listed = &remote }}, &report);
     try std.testing.expectEqual(2, external.records.len);
-    try std.testing.expectEqualStrings("bash", offeredOwner(&external, "docs__bash").?.remoteName());
+    try std.testing.expectEqualStrings("read_image", offeredOwner(&external, "docs__read_image").?.remoteName());
     try std.testing.expectEqualStrings("docs", offeredOwner(&external, "lookup").?.server);
     try std.testing.expect(external.valid());
 }
@@ -300,7 +300,7 @@ test "listed tools join the built-ins in name order" {
     try std.testing.expectEqual(tools.Owner.mcp, merged.records[at].owner);
     try std.testing.expectEqualStrings("docs", merged.records[at].server);
     try std.testing.expectEqualStrings("search", merged.records[at].remote_name);
-    try std.testing.expect(merged.find("bash") != null);
+    try std.testing.expect(merged.find("web_search") != null);
     try std.testing.expectEqual(@as(usize, 0), report.drops.len);
 }
 
@@ -308,14 +308,18 @@ test "EXR-69 a clash with a built-in is offered under the server prefix, and the
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
     var report: Report = .{};
-    const found = [_]Listing.Entry{listed("bash")};
+    const found = [_]Listing.Entry{ listed("read_image"), listed("web_search") };
     const merged = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, null, &.{.{ .server = "docs", .listed = &found }}, &report);
     try std.testing.expect(merged.valid());
-    try std.testing.expectEqual(tools.Owner.rui, merged.records[merged.find("bash").?].owner);
-    const prefixed = offeredOwner(&merged, "docs__bash").?;
+    if (@import("build_options").bundled_tools) {
+        try std.testing.expectEqual(tools.Owner.rui, offeredOwner(&merged, "read_image").?.owner);
+    } else try std.testing.expect(merged.find("read_image") == null);
+    try std.testing.expectEqual(tools.Owner.provider, offeredOwner(&merged, "web_search").?.owner);
+    try std.testing.expectEqualStrings("web_search", offeredOwner(&merged, "docs__web_search").?.remoteName());
+    const prefixed = offeredOwner(&merged, "docs__read_image").?;
     try std.testing.expectEqual(tools.Owner.mcp, prefixed.owner);
-    try std.testing.expectEqualStrings("bash", prefixed.remote_name);
-    try std.testing.expectEqual(@as(?usize, null), merged.find("bash__docs"));
+    try std.testing.expectEqualStrings("read_image", prefixed.remote_name);
+    try std.testing.expectEqual(@as(?usize, null), merged.find("read_image__docs"));
     try std.testing.expectEqual(@as(usize, 0), report.drops.len);
 }
 
@@ -427,7 +431,7 @@ test "a name a server lists twice is left out by both entries" {
 test "EXR-69 the same tools in a different source order give the same offered names and servers" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
-    const x = [_]Listing.Entry{ listed("x"), listed("bash") };
+    const x = [_]Listing.Entry{ listed("x"), listed("read_image") };
     const y = [_]Listing.Entry{ listed("x"), listed("y") };
     const z = [_]Listing.Entry{listed("a__x")};
     var report_one: Report = .{};
@@ -552,7 +556,7 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
     }) |case| {
         const host_tool_set = try publish(memory.allocator(), memory.allocator(), &tools.built_in_tool_set, case.previous, case.sources, &report);
         try std.testing.expectEqualStrings(if (case.unavailable) "mcp_server_unavailable" else "unknown_tool", @tagName(host_tool_set.resolve("lookup")));
-        try std.testing.expect(host_tool_set.resolve("bash") == .found);
+        try std.testing.expect(host_tool_set.resolve("web_search") == .found);
         if (case.previous != null) try std.testing.expect(host_tool_set.resolve("kept") == .found);
     }
 

@@ -24,12 +24,15 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .set_id = 0, .member_count = 0 });
     }
+    for (self.lanes()) |*lane| try self.queue().run(store_core.Lane.releaseOpeningMemory, lane, .{});
+}
+
+pub fn retireUnavailable(self: *Store) !void {
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
         var seen: u64 = 0;
         while (retireOne(self, .{ .after = after, .authorized = authorized, .seen = &seen }) catch |err| if (seen != after and err == error.SessionDamaged) true else return err) after = seen;
     }
-    for (self.lanes()) |*lane| try self.queue().run(store_core.Lane.releaseOpeningMemory, lane, .{});
 }
 
 pub fn retireOne(self: *Store, input: action.RetireOne.Input) !bool {
@@ -194,7 +197,9 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             try std.testing.expectEqualStrings(external.server, selected.server.slice());
 
             try create.key.set("builtin-session");
-            const second = (try storage.configure(&create, .{})).accepted.session;
+            const configured = try storage.configure(&create, .{});
+            if (!@import("build_options").bundled_tools) return std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
+            const second = configured.accepted.session;
             try testing.submitTestMessage(&storage, &tmp, "new-input", "new-input", second.slice(), "Read the public transcript");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             call.encoded_arguments = if (builtin == .search_sessions) "{\\\"query\\\":\\\"parser\\\"}" else "{}";
@@ -229,4 +234,54 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
         }
     };
     for ([_]tool_record.Tool{ .read_transcript, .search_sessions, .watch_github }) |tool| try testing.forEachEngineWith(.{tool}, Cases.run);
+}
+
+test "dispatch requires the frozen local record even when an installed name still matches" {
+    if (!@import("build_options").bundled_tools) return error.SkipZigTest;
+    const testing = @import("testing.zig");
+    const fixtures = @import("tests.zig");
+    const Scenario = enum { changed, uninstalled, alias, interrupted };
+    try testing.forEachEngine(struct {
+        fn run(engine: *testing.Case) !void {
+            for (std.enums.values(Scenario)) |scenario| {
+                errdefer std.debug.print("dispatch {s}\n", .{@tagName(scenario)});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                {
+                    try testing.testingStore(engine, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    const session = try fixtures.configureTestSessionWithMode(&storage, "old-session", "bypass");
+                    const id = try fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Read\",\"cmd\":\"true\"}");
+                    if (scenario == .interrupted) try std.testing.expect((try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})) != null);
+                    var older = tool_record.record(.bash).*;
+                    switch (scenario) {
+                        .changed, .interrupted => older.input_schema = "{}",
+                        .uninstalled => older.description = "Earlier shell",
+                        .alias => older.name = "different_shell",
+                    }
+                    const saved = try saveToolSet(&storage, &.{ .records = &.{older}, .digests = &.{tool_record.recordDigest(&older)} }, null);
+                    const replaced = scenario == .changed or scenario == .interrupted;
+                    if (replaced) {
+                        try testing.exec(&storage, "UPDATE model_call SET tool_set_id=?1 WHERE operation_id=(SELECT parent_operation_id FROM action_operation WHERE action_id=?2)", .{ saved, id });
+                    }
+                    try testing.exec(&storage, "UPDATE store SET host_tool_set_id=?1 WHERE slot=1", .{saved});
+                    try std.testing.expect((try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})) == null);
+                    if (!replaced) try retireUnavailable(&storage);
+                }
+                try testing.testingStore(engine, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                try retireUnavailable(&storage);
+                if (scenario == .interrupted) {
+                    try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+                    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='indeterminate' AND attempt_ordinal=1", .{}));
+                } else {
+                    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND attempt_at IS NULL", .{}));
+                }
+                try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+                try std.testing.expect((try storage.admitNextActionAttempt(.fromFree(1, true), 300_000, .{})) == null);
+                try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+            }
+        }
+    }.run);
 }
