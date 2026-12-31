@@ -4419,6 +4419,42 @@ test "a migrated app wait preserves eligible, claimed and safely reoffered deadl
     }.run);
 }
 
+test "a migrated safe app reoffer needs no second admission but still respects Stop and expiry" {
+    const history = @import("../old_store.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for ([_]enum { fresh, stopped, expired, reoffered }{ .fresh, .stopped, .expired, .reoffered }) |state| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                var clock = std.testing.io.vtable.*;
+                const now = if (state == .expired) 30_000 else 29_999;
+                clock.now = appTime(now);
+                const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &clock };
+                const prior_claim = if (state == .fresh) "" else "UPDATE action_operation SET app_restarts_left=0 WHERE action_id=2";
+                try history.openAt(case, &storage, &tmp, io, &.{ .format = 200, .sql = history.FormatSql.neutral(migrated_apps ++
+                    ";UPDATE tool_record SET name='propose',owner='app',replay='safe',restart_limit=1,wait_ms=60000 WHERE tool_record_id=2;" ++
+                    "UPDATE model_call SET tool_set_id=4 WHERE operation_id=2;" ++
+                    "UPDATE model_output_item SET name_content_id=6 WHERE operation_id=2 AND call_ordinal=1;" ++ prior_claim) });
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(@as(?u64, if (state == .fresh) null else 30_000), try waitUntil(&storage, 2));
+                if (state == .stopped) {
+                    var stop = try shared_fixtures.completeSessionStop("stop-reoffer", "brhkcj");
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                }
+                const served = app_tools.Served.of(&.{ .name = "propose", .owner = .app, .description = "", .input_schema = "", .app = .{ .replay = .safe, .restart_limit = 1, .wait_ms = 60_000 } });
+                const claim = try storage.claimAppCall("brhkcj", &.{served}, &storage.appClaimant(2).handle(1), now, .{});
+                if (state == .reoffered) {
+                    try std.testing.expect(claim == .claimed);
+                    try std.testing.expectEqual(2, claim.claimed.binding.action_id);
+                    try std.testing.expectEqual(30_000, (try waitUntil(&storage, 2)).?);
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, offered_again_text, .{1}));
+                } else try std.testing.expect(claim == .idle);
+            }
+        }
+    }.run);
+}
+
 test "a migrated app wait behind an automatic Action starts on handoff, retirement or pre-launch failure" {
     const history = @import("../old_store.zig");
     try store_testing.forEachEngine(struct {
