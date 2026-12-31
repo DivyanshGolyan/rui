@@ -229,10 +229,10 @@ fn mixedHistorySteps(count: usize) ![report_domain.full_pages.len]i64 {
             try settleItemsForTesting(&storage, &tmp, answered, &items, "Done.");
             continue;
         }
-        const last = try store_testing.sqlite_only.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{});
+        const first = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
         for (0..count / 2) |step| {
             var key: [32]u8 = undefined;
-            try denyForTesting(&storage, target, try std.fmt.bufPrint(&key, "mixed-deny-{d}", .{step}), last - step);
+            try denyForTesting(&storage, target, try std.fmt.bufPrint(&key, "mixed-deny-{d}", .{step}), first + step);
         }
         const continued = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
         try settleItemsForTesting(&storage, &tmp, continued, &items, "Done.");
