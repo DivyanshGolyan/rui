@@ -4406,3 +4406,146 @@ test "admission holds the next app wait until a valid claim and never rewinds on
         }
     }.run);
 }
+
+const migrated_apps = "UPDATE session SET app_lane=session_ref WHERE session_ref='brhkcj';" ++
+    "UPDATE tool_record SET owner='app',replay='safe',restart_limit=1,wait_ms=60000,description_content_id=1,input_schema_content_id=1 WHERE tool_record_id=1;" ++
+    "UPDATE action_operation SET authorized=1,decided_at=1793781720,app_wait_ms=60000,app_restarts_left=1,app_wait_until=CASE WHEN action_id=1 THEN 70000 ELSE 30000 END";
+
+test "a migrated app wait starts on the first eligible claim of its predecessor" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(40_000);
+            const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &clock };
+            const history = @import("../old_store.zig");
+            try history.openAt(case, &storage, &tmp, io, &.{ .format = 200, .sql = history.FormatSql.neutral(migrated_apps) });
+            try storage.close();
+            try history.reopen(case, &storage, &tmp, io);
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(70_000, (try waitUntil(&storage, 1)).?);
+            try std.testing.expectEqual(null, try waitUntil(&storage, 2));
+            try std.testing.expect(!try unit_calls.expireAppCall(&storage, 40_000, .{}));
+            const claimant = storage.appClaimant(1);
+            const served = [_]app_tools.Served{app_tools.Served.of(&.{ .name = "bash", .owner = .app, .description = "", .input_schema = "", .app = .{ .replay = .safe, .restart_limit = 1, .wait_ms = 60_000 } })};
+            const before = storage.appCallWaits();
+            const generation = storage.commitGeneration();
+            try std.testing.expectEqual(1, (try storage.claimAppCall("brhkcj", &served, &claimant.handle(1), 40_000, .{})).claimed.binding.action_id);
+            try std.testing.expectEqual(before + 1, storage.appCallWaits());
+            try std.testing.expectEqual(generation + 1, storage.commitGeneration());
+            try std.testing.expectEqual(@as(?u64, 100_000), try waitUntil(&storage, 2));
+            try std.testing.expectEqual(2, (try storage.claimAppCall("brhkcj", &served, &claimant.handle(2), 99_999, .{})).claimed.binding.action_id);
+        }
+    }.run);
+}
+
+test "a migrated app wait preserves eligible, claimed and safely reoffered deadlines" {
+    const history = @import("../old_store.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for (.{
+                "UPDATE session_revision SET permission_mode=1 WHERE session_ref='brhkcj'",
+                "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1793781721,attempt_timeout_ms=60000 WHERE action_id=2",
+                "UPDATE action_operation SET app_restarts_left=0 WHERE action_id=2",
+                "UPDATE action_operation SET app_restarts_left=0 WHERE action_id=1",
+            }) |state| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try history.openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 200, .sql = history.FormatSql.neutral(migrated_apps ++ ";" ++ state) });
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(70_000, (try waitUntil(&storage, 1)).?);
+                try std.testing.expectEqual(30_000, (try waitUntil(&storage, 2)).?);
+            }
+        }
+    }.run);
+}
+
+test "a migrated app wait behind an automatic Action starts on handoff, retirement or pre-launch failure" {
+    const history = @import("../old_store.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for ([_]enum { retire, handoff, failed, recovery }{ .retire, .handoff, .failed, .recovery }) |outcome| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                var clock = std.testing.io.vtable.*;
+                clock.now = appTime(40_000);
+                const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &clock };
+                const first = if (outcome == .retire)
+                    "UPDATE tool_record SET name='input' WHERE tool_record_id=1;UPDATE model_output_item SET name_content_id=2 WHERE operation_id=2 AND call_ordinal=0"
+                else
+                    "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1793781721,attempt_timeout_ms=1000 WHERE action_id=1";
+                try history.openAt(case, &storage, &tmp, io, &.{ .format = 200, .sql = history.FormatSql.neutral(
+                    "UPDATE session SET app_lane=session_ref WHERE session_ref='brhkcj';" ++
+                        "UPDATE tool_record SET name='propose',owner='app',replay='unsafe',wait_ms=60000 WHERE tool_record_id=2;" ++
+                        "UPDATE model_call SET tool_set_id=4 WHERE operation_id=2;" ++
+                        "UPDATE model_output_item SET name_content_id=6 WHERE operation_id=2 AND call_ordinal=1;" ++
+                        "UPDATE action_operation SET approval_position=NULL WHERE action_id=1;" ++
+                        "UPDATE action_operation SET authorized=1,decided_at=1793781720,app_wait_ms=60000,app_wait_until=30000 WHERE action_id=2;" ++ first,
+                ) });
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(null, try waitUntil(&storage, 2));
+                const binding: @import("../../attempt.zig").ActionAttemptBinding = .{ .session = "brhkcj".*, .action_id = 1, .parent_operation_id = 2, .turn_id = 2 };
+                if (outcome == .handoff or outcome == .failed) try store_testing.exec(&storage, "UPDATE action_operation SET sender_handle='00112233445566778899aabbccddeeff' WHERE action_id=1", .{});
+                switch (outcome) {
+                    .recovery => try std.testing.expect(try storage.recoverOneUncertainAction(.empty())),
+                    .retire => try @import("../opening.zig").retireUnavailable(&storage),
+                    .handoff => {
+                        const before = storage.appCallWaits();
+                        try std.testing.expectError(error.InjectedCommitFailure, storage.acknowledgeAction(binding, .{ .before_commit = true }));
+                        try std.testing.expectEqual(null, try waitUntil(&storage, 2));
+                        try std.testing.expectEqual(before, storage.appCallWaits());
+                        try storage.acknowledgeAction(binding, .{});
+                    },
+                    .failed => _ = try storage.settleActionAttempt(binding, .spawn_failed, "failed to launch", .{}),
+                }
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=1 AND (resolved_at IS NOT NULL OR handed_off=1)", .{}));
+                try std.testing.expectEqual(@as(?u64, 100_000), try waitUntil(&storage, 2));
+            }
+        }
+    }.run);
+}
+
+test "bypass app waits all start together and 32 independent claims neither restart the timer nor add commits" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var clock = std.testing.io.vtable.*;
+            clock.now = appTime(10_000);
+            try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
+            defer storage.close() catch unreachable;
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("app-bypass", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            create.configuration.tools = .{};
+            try create.configuration.permission_mode.value.set("bypass");
+            declareAppTools(&create.configuration, safe_ask_tool);
+            const root = (try storage.configure(&create, .{})).accepted.session;
+            const operation = try admitMessage(&storage, &tmp, "batch-message", root.slice());
+            var calls: [32]TestingCall = undefined;
+            var ids: [calls.len][8]u8 = undefined;
+            for (&calls, &ids, 0..) |*call, *buffer, i| {
+                const id = try std.fmt.bufPrint(buffer, "app-{d}", .{i});
+                call.* = .{ .item_id = id, .name = "ask", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+            }
+            try settleCallsForTesting(&storage, &tmp, operation, "batch-calls", &calls);
+            const claimant = storage.appClaimant(1);
+            const served = [_]app_tools.Served{servedSafeAsk()};
+            const generation = storage.commitGeneration();
+            const wakes = storage.appCallWaits();
+            clock.now = appTime(40_000);
+            for (1..calls.len + 1) |i| {
+                const rounds = storage.testing_content_work.rounds;
+                const result = try storage.claimAppCall(root.slice(), &served, &claimant.handle(i), 40_000, .{});
+                try std.testing.expect(storage.testing_content_work.rounds - rounds <= shared_fixtures.round_budgets.get(.claimAppCall));
+                try std.testing.expectEqual(10_000 + tool_record.default_app_wait_ms, (try waitUntil(&storage, result.claimed.binding.action_id)).?);
+            }
+            try std.testing.expectEqual(generation + calls.len, storage.commitGeneration());
+            try std.testing.expectEqual(wakes, storage.appCallWaits());
+        }
+    }.run);
+}

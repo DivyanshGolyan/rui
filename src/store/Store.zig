@@ -6047,6 +6047,7 @@ pub const HostTools = struct {
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
     app_call_waits: std.atomic.Value(u64) = .init(1),
+    last_suspended_app: u64 = 0,
 };
 
 const Survey = struct {

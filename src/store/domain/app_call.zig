@@ -128,9 +128,39 @@ const start_wait = rsql.Write(.{
 });
 
 pub fn allowed(a: anytype, action_id: u64, session: rsql.SessionHead) !void {
-    a.write(start_wait, .{ .action_id = action_id, .session = session, .now_ms = try a.milliseconds() });
+    const now = if (comptime @hasDecl(@TypeOf(a.*), "milliseconds")) try a.milliseconds() else try a.lane.transactionMilliseconds();
+    a.write(start_wait, .{ .action_id = action_id, .session = session, .now_ms = now });
     noteWaits(a);
 }
+
+pub const Suspended = struct {
+    const limit = 8;
+    const eligible = rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ " FROM action_operation action @index(action_operation_open) " ++
+            "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+            "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "WHERE action.session_ref=?1 AND action.resolved_at IS NULL AND action.action_id<=?2 AND action.app_wait_ms IS NOT NULL " ++
+            "AND action.app_wait_until IS NULL AND " ++ @import("action.zig").ready_sql ++ " ORDER BY action.action_id LIMIT " ++ std.fmt.comptimePrint("{d}", .{limit}),
+        .Args = struct { session: []const u8, last: u64 },
+        .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
+        .cardinality = .{ .at_most = limit },
+    });
+
+    sessions: [rsql.HeadsRead.capacity]@import("../../change_ring.zig").Id = undefined,
+    count: usize = 0,
+    found: eligible.Result = undefined,
+
+    pub fn advance(self: *Suspended, a: anytype, read: bool) !bool {
+        if (read) {
+            for (self.found.slice()) |row| try allowed(a, row.action_id.get(), row.session);
+            if (self.found.len < limit) self.count -= 1;
+        }
+        if (self.count == 0) return false;
+        a.read(eligible, .{ .session = &self.sessions[self.count - 1], .last = a.lane.host.identities().last_suspended_app }, &self.found);
+        return true;
+    }
+};
 
 const end_wait = rsql.Write(.{
     .sql = "UPDATE action_operation SET app_wait_until=NULL WHERE action_id=?1 AND session_ref=@session(?2) AND app_wait_until IS NOT NULL",

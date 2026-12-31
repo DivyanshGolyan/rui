@@ -500,7 +500,8 @@ const MailPass = struct {
     const content = @import("domain/content.zig");
     const Posts = @import("domain/mail.zig").Posts;
     const Reconcile = session_obligation.ReconcileSet;
-    stage: enum { writes, next, closing, lookup, owed } = .writes,
+    stage: enum { writes, waits, next, closing, lookup, owed } = .writes,
+    waits: @import("domain/app_call.zig").Suspended = .{},
     pending: union {
         closing: struct {
             keys: Publication.Read.Args.Buffer = .{},
@@ -515,7 +516,11 @@ const MailPass = struct {
 
     fn advance(self: *MailPass, a: anytype) !bool {
         while (true) switch (self.stage) {
-            .writes => {
+            .writes, .waits => {
+                if (try self.waits.advance(a, self.stage == .waits)) {
+                    self.stage = .waits;
+                    return true;
+                }
                 self.stage = .next;
                 if (a.queued != 0) return true;
             },
@@ -633,6 +638,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
+        check_waits: bool = false,
         rides: enum { unasked, yes, no } = .unasked,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -1010,6 +1016,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 if (S != session_obligation.set_since) a.touch(@field(args, field), moves);
                 a.lane.shard.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
+            if (comptime publishes and session_facts.movesReadiness(S.sql)) {
+                const last = a.lane.host.identities().last_suspended_app;
+                if (last != 0) {
+                    const id = if (@hasField(@TypeOf(args.*), "action_id") and @FieldType(@TypeOf(args.*), "action_id") == u64) args.action_id else 0;
+                    if (id < last) a.check_waits = true;
+                }
+            }
             if (comptime hostWide(S)) a.checkHostLane();
             _ = a.queueStatement(S, args, runWrite(S, .host), target);
         }
@@ -1359,14 +1372,22 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.lane.shard.touched.mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;
+            const waits = if (a.check_waits) a.obligation_count else 0;
+            a.check_waits = false;
+            var sessions: @TypeOf(a.obligation_heads) = undefined;
+            if (waits != 0) @memcpy(sessions[0..waits], a.obligation_heads[0..waits]);
             try a.collectObligations();
             if (publishes) {
                 const closing = for (a.claims[0..a.claimed]) |*claim| {
                     if (claim.closing_turn != null) break true;
                 } else false;
-                if (closing or (a.obligation_count != 0 and a.obligation_moved)) {
+                if (waits != 0 or closing or (a.obligation_count != 0 and a.obligation_moved)) {
                     if (a.mail == null) a.mail = try std.heap.page_allocator.create(MailPass);
                     a.mail.?.* = .{};
+                    if (waits != 0) {
+                        a.mail.?.waits.count = waits;
+                        @memcpy(a.mail.?.waits.sessions[0..waits], sessions[0..waits]);
+                    }
                     return;
                 }
             }
