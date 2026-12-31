@@ -2364,8 +2364,6 @@ test "one pending approval stays bounded after background publications" {
 test "scoped pages seek by publication even when births run backwards" {
     const Check = struct {
         const Page = session_list_read_domain.workspace_list_page;
-        const sqlite = @import("../sqlite.zig");
-        const c = sqlite.c;
 
         fn run(case: *store_testing.Case) !void {
             for ([_]u64{ 64, 4096 }) |size| {
@@ -2385,7 +2383,7 @@ test "scoped pages seek by publication even when births run backwards" {
                 for ([_]bool{ false, true }) |rare| {
                     for ([_]u64{ std.math.maxInt(i64), size / 2 }) |newest| {
                         const args: Page.Args = .{ .newest = newest, .digest = if (rare) sparse else dense, .workspace = if (rare) "/sparse" else "/dense", .archive = .active };
-                        const keyed = try seekPlan(case, &storage, args);
+                        const keyed = try store_testing.scopedPageSeeks(&storage, args);
                         const entry = try store_core.enterFixture(storage.testingLane(), .none);
                         defer entry.release();
                         var reader: reads_domain.ReadAccess = .open(&entry);
@@ -2413,26 +2411,6 @@ test "scoped pages seek by publication even when births run backwards" {
                     }
                 }
             }
-        }
-
-        fn seekPlan(case: *store_testing.Case, storage: *Store, args: Page.Args) !bool {
-            if (case.engine == .mysql) {
-                var buffer: [8192]u8 = undefined;
-                const plan = try @import("../mysql_testing.zig").planStatement(storage, Page, .{ args.newest, store_testing.Blob{ .bytes = &args.digest }, args.workspace, args.archive }, &buffer);
-                return std.mem.indexOf(u8, plan, "Index range scan on o using session_workspace_list") != null and
-                    std.mem.indexOf(u8, plan, "0 < created_seq") != null and
-                    std.mem.indexOf(u8, plan, "Sort:") == null;
-            }
-            const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ Page.sql);
-            defer _ = c.sqlite3_finalize(statement);
-            try sqlite.bindArgs(statement, Page, &args, 0);
-            var range = false;
-            while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
-                const detail = std.mem.span(c.sqlite3_column_text(statement, 3));
-                if (std.mem.indexOf(u8, detail, "TEMP B-TREE") != null) return false;
-                if (std.mem.indexOf(u8, detail, "session_workspace_list (workspace_digest=? AND created_seq>? AND created_seq<?)") != null) range = true;
-            }
-            return range;
         }
     };
     try store_testing.forEachEngine(Check.run);
