@@ -439,7 +439,7 @@ const BashFixture = struct {
         }
         if (answer.verdict == .committed) {
             const launch = answer.verdict.committed;
-            try std.testing.expectEqual(input.id, launch.binding.action_id);
+            try std.testing.expectEqual(input.id, launch.ids.action_id);
             try std.testing.expectEqual(if (input.id == seed.override_id) @as(u64, 12_345) else input.timeout_ms, launch.timeout_ms);
             const index = std.mem.indexOfScalar(u64, seed.actions[0..plan_width], input.id).?;
             try std.testing.expectEqual(seed.arguments[index], launch.content);
@@ -3631,7 +3631,7 @@ test "SH-205 plan fits the Store scratch reservation" {
     try std.testing.expectEqual(7624, @sizeOf(Admission));
     try std.testing.expectEqual(10171, Admission.groupBytes(2));
     try std.testing.expectEqual(81277, Admission.groupBytes(transition.cohort_max));
-    try std.testing.expectEqual(2624, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(2616, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2288, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
