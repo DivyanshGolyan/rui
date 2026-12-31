@@ -3478,8 +3478,7 @@ fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
         }
         pieces[count] = sql[start..];
         count += 1;
-        const text = renderSqlite(joinPieces(pieces[0..count])) ++ "\x00";
-        return text[0 .. text.len - 1 :0];
+        return renderSqlite(joinPieces(pieces[0..count])) ++ "";
     }
 }
 
