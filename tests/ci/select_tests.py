@@ -75,6 +75,7 @@ I = "tests/integration/"
 DISPATCH_RETENTION_INPUTS = ("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py")
 UPGRADE = "src/[Uu]pgrade*.zig"
 FIXTURES = {
+    "empty-install": ((I + "empty_install.py",), (), ()),
     "admission-integration": ((I + "admission_integration.sh",), (), ()),
     "admission-debug-integration": ((I + "admission_integration.sh",), (), ()),
     "dispatch-integration": ((I + "dispatch_integration.py",), (), ()),

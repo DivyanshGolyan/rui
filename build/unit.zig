@@ -318,10 +318,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .filters = test_filters,
             .test_runner = runner,
         });
-        parser_fuzz.root_module.addImport("url", product.addUrl(b));
-        parser_fuzz.root_module.addImport("http1", product.addHttp1(b));
-        parser_fuzz.root_module.addImport("wire_identity", product.addWireIdentity(b));
-        parser_fuzz.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
+        product.configureSettingsImports(b, parser_fuzz.root_module);
         const run = ci.run(parser_fuzz);
         run.has_side_effects = true;
         runs.set(definition.id, &run.step);

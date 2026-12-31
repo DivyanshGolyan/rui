@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sys
 import tempfile
 
 import host_process
@@ -60,7 +61,7 @@ def check_requests(w, requests, tools=frozenset()):
         assert not leaked, (request["model"], leaked)
 
 
-def conversation(w, engine):
+def conversation(w, engine, bare):
     session = configure(w, "--tools", "none", "--permission-mode", "ask")
     first, = ask(w, session, "first-user-text")
     compact = fixture.encode_sse([
@@ -80,7 +81,12 @@ def conversation(w, engine):
     assert report["actions"]["count"] == "0", report
     assert report["session"]["tools"] == report["session"]["loaded_tools"] == [], report
     print(f"empty install ({engine}) 3 answers, 4 requests, compaction anchor after restart, 0 Actions", flush=True)
-    check_requests(w, [first, trigger, after, resumed])
+    requests = [first, trigger, after, resumed]
+    if bare:
+        check_requests(w, requests)
+    else:
+        for request in requests:
+            assert not declarations(request), request["model"]
     assert messages(first, "user") == ["first-user-text"]
     assert messages(resumed, "user")[-1] == "resume-user-text"
 
@@ -176,22 +182,30 @@ def external_only(w):
 
 def main():
     host_process.enter()
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--bare"]):
+        sys.exit("usage: empty_install.py RUI [--bare]")
+    bare = sys.argv[2:] == ["--bare"]
     with tempfile.TemporaryDirectory() as home, profile_worlds() as worlds:
         os.environ["HOME"] = home
-        install_probe(Path(home), "home-probe")
+        if bare:
+            install_probe(Path(home), "home-probe")
         for engine, world in worlds:
             with world("empty-install", call_ceiling=None) as w:
                 w.endpoint.responses_by_input = None
                 (w.workspace / ".git").mkdir()
-                (w.workspace / "AGENTS.md").write_text("GUIDANCE-CANARY")
-                install_probe(w.workspace, "project-probe")
-                conversation(w, engine)
+                if bare:
+                    (w.workspace / "AGENTS.md").write_text("GUIDANCE-CANARY")
+                    install_probe(w.workspace, "project-probe")
+                conversation(w, engine, bare)
+                if not bare:
+                    continue
                 templates(w)
                 invented_call(w)
                 external_only(w)
                 provider_search(w)
                 print(f"empty install ({engine}) neutral templates, invented Bash rejected, external echo and hosted search", flush=True)
-        without_search()
+        if bare:
+            without_search()
 
 
 if __name__ == "__main__":
