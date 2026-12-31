@@ -590,7 +590,13 @@ def main():
                     required_fields={"execution": "enabled"}, isolate_settings=False,
                 )
             if args.running_host:
-                assert_incompatible(previous_artifact, store)
+                previous_socket = pathlib.Path(ready["socket"])
+                if previous_socket.resolve() == host_process.store_endpoint(store).resolve():
+                    assert_incompatible(previous_artifact, store)
+                else:
+                    assert not os.path.lexists(previous_socket), previous_socket
+                    state, shown = previous_cli.host_status(previous_artifact, store, 5)
+                    assert state == "owned_unavailable", shown
             recovered = dialect.observe(store, "upgrade-message")
             assert recovered["result"]["status"] == "completed", recovered
             assert dialect.binding(recovered) == original_binding, "upgrade replayed completed work"
