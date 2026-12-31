@@ -127,7 +127,9 @@ If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted
 The client defaults `interface.lifetime` to `stdin`: the child lives while the application keeps that pipe open unless you explicitly choose `detached`.
 Calling `rui.close()` shuts it down, so do not close immediately after admitting work that you still want to run.
 
-Each Session needs a `model` and a `workspace`, and a provider when the Host serves several; a named preset or a parent Session can supply the `workspace`.
+Supply the model and, when the Host serves several connections, select the connection for each new Session.
+A preset can supply these settings.
+A new Session also needs a `workspace`, which a preset or parent can supply.
 Bash runs in that `workspace`.
 Bash runs with your user's full privileges, not in a sandbox.
 Approval settings are per Session.

@@ -61,7 +61,7 @@ test "Session list pages accepted creation order with exact workspace, newest fi
             const other = other_buffer[0..try nested.realPath(std.testing.io, &other_buffer)];
             var used = std.atomic.Value(u64).init(0);
             var unrelated = try completeConfiguration("rejected-list", "", workspace, "model");
-            unrelated.configuration.workspace.state = .omitted;
+            try unrelated.configuration.workspace.value.set("relative");
             try std.testing.expect(try storage.configure(&unrelated, .{}) == .rejected);
             const empty = try testingSessionList(&storage, &tmp, .{}, &used, 1);
             defer std.testing.allocator.free(empty);
@@ -1063,10 +1063,10 @@ test "creating a Session takes the same work however many Sessions exist, in rou
             const few = TwinRounds.start(&storage);
             _ = try configureTestSession(&storage, "creation-rounds-few");
             const few_rounds = few.taken();
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO session(session_ref,workspace,provider," ++
-                "revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO session(session_ref,provider," ++
+                "revision,created_at,created_seq,birth_id) " ++
                 "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<2000) " ++
-                "SELECT 100000+value,'/','codex',1,1,value+1000000,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
+                "SELECT 100000+value,'codex',1,1,value+1000000,value+1000000 FROM sequence", .{});
             const many = TwinRounds.start(&storage);
             _ = try configureTestSession(&storage, "creation-rounds-many");
             try std.testing.expectEqual(few_rounds, many.taken());
@@ -1074,7 +1074,7 @@ test "creating a Session takes the same work however many Sessions exist, in rou
     }.run);
 }
 
-test "a Workspace's changed page reads only its own Sessions, however many others changed, in rounds" {
+test "a scoped changed page returns only its own Sessions in bounded rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1102,7 +1102,9 @@ test "a Workspace's changed page reads only its own Sessions, however many other
                 defer storage.unlockChanges();
                 try std.testing.expect(changes.walk(request.since.?.generation) != .forgotten);
             }
-            try std.testing.expectEqual(alone, try rounds(&storage, &tmp, request, &watched));
+            const per_round = session_list.session_list_page_size * @import("../pass_plan.zig").capacity(.read);
+            const extra = (change_ring.capacity - 1) / per_round;
+            try std.testing.expectEqual(alone + extra, try rounds(&storage, &tmp, request, &watched));
         }
 
         fn configure(store: *Store, key: []const u8, session: []const u8, place: []const u8) !change_ring.Id {

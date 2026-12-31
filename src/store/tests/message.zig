@@ -1923,22 +1923,16 @@ test "creation image defaults and parent authority match receipts on replay" {
                 create.configuration.compaction_trigger.state = .omitted;
                 create.configuration.tools = if (explicit) try .of(&.{"bash"}) else .{};
                 if (loaded != .omitted) create.configuration.loaded_tools = if (!explicit and loaded == .reachable) try .of(&.{ "bash", "find_tools" }) else try .of(&.{"bash"});
-                var inherited_tools: @import("../../command_input.zig").ToolsField = .{};
                 if (with_parent) {
                     var parent = try completeConfiguration("image-default-parent", "", workspace, "unlisted-model");
                     parent.configuration.tools = .{ .state = .value };
                     for (@import("../../tools.zig").built_in_tool_set.records) |record| {
                         if (!std.mem.eql(u8, record.name, "read_image")) try parent.configuration.tools.insert(record.name);
                     }
-                    inherited_tools = parent.configuration.tools;
-                    for (inherited_tools.names.bytes[0..inherited_tools.names.len]) |*byte| if (byte.* == ' ') {
-                        byte.* = ',';
-                    };
                     stage = "parent creation";
                     const result = try storage.configure(&parent, .{});
                     try std.testing.expect(result == .accepted);
                     create.configuration.workspace.state = .omitted;
-                    create.configuration.provider.state = .omitted;
                     create.configuration.parent.state = .value;
                     try create.configuration.parent.value.set(result.accepted.session.slice());
                 }
@@ -1948,16 +1942,14 @@ test "creation image defaults and parent authority match receipts on replay" {
                 defer message.removeTemporaryContent(std.testing.io) catch unreachable;
                 var fresh: @import("../../creation_receipt.zig").Configuration = undefined;
                 var replay: @import("../../creation_receipt.zig").Configuration = undefined;
-                const parent_refused = false;
-                const unreachable_loaded = !explicit and loaded == .missing_discovery;
-                const refused = parent_refused or unreachable_loaded;
+                const refused = !explicit and loaded == .missing_discovery;
                 stage = "creation and replay";
                 if (as_message) {
                     const first = storage.submitMessageWithModelInto(&message, null, &fresh, .{});
                     const again = storage.submitMessageWithModelInto(&message, null, &replay, .{});
                     if (refused) {
                         try std.testing.expect(first == .rejected and again == .rejected);
-                        try std.testing.expectEqual(if (parent_refused) protocol.MessageRejection.tools_not_in_parent else .loaded_tools_unreachable, first.rejected.code);
+                        try std.testing.expectEqual(protocol.MessageRejection.loaded_tools_unreachable, first.rejected.code);
                         try std.testing.expect(again.rejected.replayed);
                         continue;
                     }
@@ -1969,7 +1961,7 @@ test "creation image defaults and parent authority match receipts on replay" {
                     const again = try storage.configureInto(&create, &replay, .{});
                     if (refused) {
                         try std.testing.expect(first == .rejected and again == .rejected);
-                        try std.testing.expectEqual(if (parent_refused) protocol.ConfigurationRejection.tools_not_in_parent else .loaded_tools_unreachable, first.rejected.code);
+                        try std.testing.expectEqual(protocol.ConfigurationRejection.loaded_tools_unreachable, first.rejected.code);
                         try std.testing.expect(again.rejected.replayed);
                         continue;
                     }
@@ -1978,7 +1970,7 @@ test "creation image defaults and parent authority match receipts on replay" {
                     try std.testing.expectEqualStrings(first.accepted.session.slice(), again.accepted.session.slice());
                 }
                 stage = "receipt defaults";
-                const defaults = if (with_parent) inherited_tools.names.slice() else product.creationTools(images, can_read_images);
+                const defaults = product.creationTools(images, can_read_images and !with_parent);
                 try std.testing.expectEqualStrings(if (explicit) "bash" else defaults, fresh.tools.slice());
                 try std.testing.expectEqualStrings(if (explicit) "bash" else if (loaded == .reachable) "bash,find_tools" else defaults, fresh.loaded_tools.slice());
                 try expectCreationReceipt(fresh, replay);

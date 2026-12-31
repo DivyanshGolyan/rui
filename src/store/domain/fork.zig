@@ -201,9 +201,9 @@ const Opening = struct {
 const OpeningRows = rsql.RowListOf(Opening, 1);
 
 const open_session = rsql.Write(.{
-    .sql = "INSERT INTO session(session_ref,workspace,provider,revision,created_seq,birth_id,workspace_digest,workspace_key,app_lane,compaction_default_derived," ++
+    .sql = "INSERT INTO session(session_ref,provider,revision,created_seq,birth_id,app_lane,compaction_default_derived," ++
         "import_id,import_source_system,import_source_version,import_source_id,import_transcript_version,import_next_ordinal,discover_mcp,follow_defaults) " ++
-        "SELECT batch.session,s.workspace,s.provider,s.revision,batch.created_seq,batch.birth_id,s.workspace_digest,s.workspace_key,batch.session,s.compaction_default_derived," ++
+        "SELECT batch.session,s.provider,s.revision,batch.created_seq,batch.birth_id,batch.session,s.compaction_default_derived," ++
         "batch.import_id,'rui.fork','1',batch.source_id," ++ history_import.fork_version ++ ",1,s.discover_mcp,s.follow_defaults " ++
         "FROM @rows(?1) batch CROSS JOIN session s WHERE s.session_ref=batch.source",
     .Args = OpeningRows,
@@ -269,12 +269,12 @@ fn writeStop(r: anytype, head: rsql.SessionHead, key: *StopKey, position: u64, a
 }
 
 const source_facts = rsql.Read(.{
-    .sql = "SELECT workspace_key,birth_id," ++ history_import.importOpenSql("session") ++ " AS importing," ++
+    .sql = "SELECT birth_id," ++ history_import.importOpenSql("session") ++ " AS importing," ++
         "(SELECT count(*) FROM session_revision v WHERE v.session_ref=session.session_ref) AS revisions," ++
         "(SELECT count(*) FROM session_model_choice m WHERE m.session_ref=session.session_ref) AS model_choices " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive, birth_id: rsql.Positive, importing: bool, revisions: u64, model_choices: u64 },
+    .Row = struct { birth_id: rsql.Positive, importing: bool, revisions: u64, model_choices: u64 },
     .cardinality = .optional,
 });
 
@@ -353,7 +353,7 @@ pub const Open = struct {
     }
 
     fn head(t: *const Open) rsql.SessionHead {
-        return .{ .ref = t.reference, .workspace_key = .of(t.source.?.workspace_key.get()), .next_position = .of(t.point.closing() + 2) };
+        return .{ .ref = t.reference, .next_position = .of(t.point.closing() + 2) };
     }
 
     fn write(t: *Open, r: *transition.Round(Open)) !void {

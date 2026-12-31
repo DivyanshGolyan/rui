@@ -257,17 +257,6 @@ pub const StartAgent = struct {
         input.attached = self.attached;
         input.configuration = &self.configuration;
     }
-
-    pub fn inheritCallingRoute(self: *StartAgent, model: []const u8, name: connection.Name) !void {
-        if (self.configuration.model.state == .omitted) {
-            try self.configuration.model.value.set(model);
-            self.configuration.model.state = .value;
-        }
-        if (!self.explicit_model and self.configuration.provider.state == .omitted) {
-            try self.configuration.provider.value.set(name.slice());
-            self.configuration.provider.state = .value;
-        }
-    }
 };
 
 pub const StartAgentCheck = union(enum) {
@@ -370,15 +359,15 @@ const effort_choices = blk: {
     break :blk text;
 };
 
-fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configuration: *wire_request.Configuration, comptime inherits_parent: bool) error{OutOfMemory}!StartAgentCheck {
+fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configuration: *wire_request.Configuration, comptime starting_agent: bool) error{OutOfMemory}!StartAgentCheck {
     if (spec.contains("parent")) return refused("spec.parent: parent is only valid on Session creation");
-    if (inherits_parent) {
-        if (spec.contains("workspace")) return refused("spec.workspace: an agent always works in your Workspace");
+    if (starting_agent) {
+        if (spec.contains("workspace")) return refused("spec.workspace is not a child setting");
         if (spec.contains("provider")) return refused("spec.provider: use spec.connection to select a connection");
     }
     if (try protocol.parseAgentSpec(wire_request.Custody, arena, spec, configuration)) |reason|
         return .{ .rejected = reason };
-    if (!inherits_parent) if (protocol.missingCreatingSetting(configuration)) |name|
+    if (protocol.missingCreatingSetting(configuration)) |name|
         return .{ .rejected = try std.fmt.allocPrint(arena, "spec.{s} is required", .{name}) };
     if (configuration.provider.state == .value and connection.Name.parse(configuration.provider.value.slice()) == null)
         return refused("spec.connection must be a connection name");
@@ -524,7 +513,7 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"bash\",\"bash\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":0,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.compactAt must be a positive number of tokens" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"never\",\"label\":null}}", .refusal = "spec.permissionMode must be ask or bypass" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace: an agent always works in your Workspace" },
+        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace is not a child setting" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"provider\":\"codex\"}}", .refusal = "spec.provider: use spec.connection to select a connection" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"note\":1," ++ spec ++ "}", .refusal = "note is not a start_agent field" },
         .{ .arguments = "{\"task\":\"read\",\"task\":\"again\",\"attached\":true," ++ spec ++ "}", .refusal = "a field appears more than once" },
@@ -549,7 +538,7 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
     }
 }
 
-test "ordinary child delegation may omit spec and inherits the model" {
+test "ordinary child delegation needs a model in the spec or preset" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const start = try arena.allocator().create(StartAgent);
@@ -557,9 +546,7 @@ test "ordinary child delegation may omit spec and inherits the model" {
         "{\"task\":\"read\",\"attached\":true}",
         "{\"task\":\"read\",\"attached\":true,\"spec\":{\"tools\":[]}}",
     }) |arguments| {
-        try std.testing.expect(try checkStartAgent(arena.allocator(), arguments, start) == .accepted);
-        try std.testing.expect(!start.explicit_model);
-        try std.testing.expectEqual(protocol.FieldState.omitted, start.configuration.model.state);
+        try std.testing.expectEqualStrings("spec.model is required", (try checkStartAgent(arena.allocator(), arguments, start)).rejected);
     }
 }
 
@@ -691,8 +678,12 @@ test "core_tools sparse specs preserve every omitted explicit and defaulted Host
                 try checkStartAgentWithPresets(arena, "{\"task\":\"read\",\"attached\":true,\"preset\":\"review\"}", &presets, start)
             else
                 try checkStartAgent(arena, arguments, start);
+            if (!model_present) {
+                try std.testing.expectEqualStrings("spec.model is required", result.rejected);
+                continue;
+            }
             try std.testing.expect(result == .accepted);
-            try std.testing.expectEqual(model_present and !preset, start.explicit_model);
+            try std.testing.expectEqual(!preset, start.explicit_model);
             selector = combination / 2;
             const model_state: protocol.FieldState = if (model_present) .value else .omitted;
             try std.testing.expectEqual(model_state, configuration.model.state);
@@ -725,19 +716,19 @@ test "core_tools sparse specs preserve every omitted explicit and defaulted Host
     }
 }
 
-test "core_tools sparse specs leave Workspace completeness to Host and preserve inherited bindings" {
+test "core_tools sparse specs require a model and leave connection selection to the Host" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const configuration = try arena.create(wire_request.Configuration);
     const start = try arena.create(StartAgent);
     const cases = [_]struct { spec: []const u8, direct: ?[]const u8 = null, agent: ?[]const u8 = null }{
-        .{ .spec = "{}", .direct = "spec.model" },
+        .{ .spec = "{}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":null}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"\"}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"custom\"}" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"]}" },
-        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model" },
+        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"],\"workspace\":\"/\"}", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"workspace\":\"\"}", .direct = "spec.workspace", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"connection\":\"openai\"}" },
@@ -1073,7 +1064,7 @@ test "start_agent presets cannot supply workspace even with overrides" {
         const arguments = try std.fmt.allocPrint(arena, "{{\"task\":\"read\",\"attached\":true,\"preset\":\"review\"{s}}}", .{overrides});
         const result = try checkStartAgentWithPresets(arena, arguments, &presets, start);
         try std.testing.expect(result == .rejected);
-        try std.testing.expect(std.mem.startsWith(u8, result.rejected, "spec.workspace:"));
+        try std.testing.expect(std.mem.startsWith(u8, result.rejected, "spec.workspace"));
     }
 }
 
@@ -1183,10 +1174,10 @@ test "start_agent declares and accepts every Session start effort in both fields
     for (choices[0 .. choices.len - 1], direct[1..], preferred) |word, explicit, preference| {
         try std.testing.expectEqualStrings(word, explicit.string);
         try std.testing.expectEqualStrings(word, preference.string);
-        const args = try std.json.Stringify.valueAlloc(arena, .{ .task = "read", .attached = true, .spec = .{ .effort = word } }, .{});
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .task = "read", .attached = true, .spec = .{ .model = "model-a", .effort = word } }, .{});
         try std.testing.expect(try checkStartAgent(arena, args, start) == .accepted);
         try std.testing.expectEqualStrings(word, start.configuration.reasoning_effort.value.slice());
-        const prefs = try std.json.Stringify.valueAlloc(arena, .{ .task = "read", .attached = true, .spec = .{ .preferences = .{ .reasoning_effort = word } } }, .{});
+        const prefs = try std.json.Stringify.valueAlloc(arena, .{ .task = "read", .attached = true, .spec = .{ .model = "model-a", .preferences = .{ .reasoning_effort = word } } }, .{});
         try std.testing.expect(try checkStartAgent(arena, prefs, start) == .accepted);
         try std.testing.expectEqual(protocol.FieldState.omitted, start.configuration.reasoning_effort.state);
         try std.testing.expectEqualStrings(word, start.configuration.preferences.?.reasoning_effort.value.slice());

@@ -269,7 +269,7 @@ def model_choice_refresh(*, prewarm=False):
     print("tool profiles (sqlite): child route selection preserves in-flight and completed listings before starting a confirmed route", flush=True)
 
 
-class InheritedChoiceReplies(dict):
+class ChildChoiceReplies(dict):
     def __init__(self, preset):
         super().__init__()
         self.preset = preset
@@ -282,10 +282,10 @@ class InheritedChoiceReplies(dict):
         if text == "choice parent":
             self.parent_requests += 1
             if self.parent_requests == 1:
-                args = {"task": "inherited child", "attached": False}
+                args = {"task": "choice child", "attached": False}
                 if self.preset:
-                    args["preset"] = "inherited"
-                return fixture.sse_tool_calls("inherited-start", [("start_agent", "inherited", json.dumps(args))])
+                    args["preset"] = "luna"
+                return fixture.sse_tool_calls("choice-start", [("start_agent", "choice", json.dumps(args))])
             if self.parent_requests == 2:
                 args = {"task": "ambiguous child", "attached": False, "spec": {"model": "gpt-6-luna"}}
                 widening = {"task": "forbidden child", "attached": False,
@@ -297,22 +297,22 @@ class InheritedChoiceReplies(dict):
             return answer("choice-parent")
         if text.startswith(PEER_PREFIX):
             return answer("choice-child-ending")
-        assert text == "inherited child", text
-        return answer("inherited-child")
+        assert text == "choice child", text
+        return answer("choice-child")
 
 
-def inherited_choice_does_not_seed():
+def child_choice_preserves_ambiguity():
     ready = {}
 
     def start_host(store, endpoint, *, call_ceiling):
         host, fields = start_choice_host(store, endpoint,
-                                         "--set", 'presets.inherited={"model":"gpt-6-luna","connection":"codex"}',
+                                         "--set", 'presets.luna={"model":"gpt-6-luna","connection":"codex"}',
                                          call_ceiling=call_ceiling)
         ready.update(fields)
         return host
 
     for preset in (False, True):
-        replies = InheritedChoiceReplies(preset)
+        replies = ChildChoiceReplies(preset)
         with overview_fixture.world("choice-provenance", replies, host_factory=start_host,
                                     endpoint_factory=ChoiceEndpoint, call_ceiling=2) as w:
             for name in ("codex", "alpha", "beta"):
@@ -335,22 +335,27 @@ def inherited_choice_does_not_seed():
                                 "context_window": None, "efforts": list(EFFORTS)}],
                 }, sources
             parent = w.session("--tools", "bash,find_tools,start_agent", "--loaded-tools", "find_tools,start_agent",
-                               "--permission-mode", "ask")
+                               "--permission-mode", "bypass")
             w.run("session", "send", "--store", w.store, "--session", parent, input="choice parent")
             finished(w, parent)
             outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
                        for item in request["input"] if item.get("type") == "function_call_output"}
             assert "Multiple connections" in outputs["ambiguous"] and "ask the user" in outputs["ambiguous"], outputs
-            assert "Started " in outputs["inherited"], outputs
             assert "web_search" in outputs["widening"] and "Nothing was started" in outputs["widening"], outputs
             listing = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
             children = [row["reference"] for row in listing if row["creator"] == parent]
-            assert len(children) == 1 and children[0] in outputs["inherited"], (children, outputs)
-            child = profile(w, children[0], ["bash", "find_tools", "start_agent"],
-                            ["find_tools", "start_agent"], "ask")
+            if not preset:
+                assert "spec.model is required" in outputs["choice"], outputs
+                assert not children, (children, outputs)
+                continue
+            child_id, = children
+            assert outputs["choice"].startswith("Started " + child_id), outputs
+            allowed = ["bash", "find_tools", "start_agent"]
+            child = profile(w, child_id, allowed, allowed, "ask")
             assert child["connection"] == "codex" and child["model"] == "gpt-6-luna", child
-            first_request(w, children[0], ["find_tools", "start_agent"])
-    print("tool profiles (sqlite): inherited and preset children leave ambiguous model selection unseeded", flush=True)
+            first_request(w, child_id, allowed)
+    print("tool profiles (sqlite): a missing model and a preset leave ambiguous model selection unseeded", flush=True)
+
 
 def restrictions(world, engine):
     cases = (
@@ -422,8 +427,8 @@ class ChildReplies(dict):
     def __init__(self):
         super().__init__()
         self.parent_requests = 0
-        self.model = None
-        self.connection = None
+        self.model = "gpt-6-sol"
+        self.connection = "codex"
 
     def __bool__(self):
         return True
@@ -450,15 +455,13 @@ def attached_child(world, engine):
     with world("attached-tool-profile", replies, call_ceiling=2) as w:
         parent = w.session("--tools", "skill,start_agent", "--permission-mode", "ask")
         parent_saved = profile(w, parent, ["skill", "start_agent"], ["skill", "start_agent"], "ask")
-        replies.model = parent_saved["model"]
-        replies.connection = parent_saved["connection"]
+        assert parent_saved["model"] != replies.model, parent_saved
         w.run("session", "send", "--session", parent, input="restricted parent")
         finished(w, parent)
         children = [session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]
         child, = children
         saved = profile(w, child, ["skill"], ["skill"], "ask")
-        parent_saved = w.inspect(parent)["session"]
-        assert saved["workspace"] == parent_saved["workspace"] and saved["connection"] == parent_saved["connection"], saved
+        assert saved["workspace"] == parent_saved["workspace"] and saved["connection"] == replies.connection, saved
         first = first_request(w, child, ["skill"])
         assert first["model"] == saved["model"] == replies.model, first
         assert first["reasoning"] == {"effort": start_effort(replies.model)}, first
@@ -689,7 +692,7 @@ def refusal_routes(failure):
 def main():
     model_choice_refresh()
     model_choice_refresh(prewarm=True)
-    inherited_choice_does_not_seed()
+    child_choice_preserves_ambiguity()
     refused_child_routes()
     with profile_worlds() as worlds:
         for engine, world in worlds:

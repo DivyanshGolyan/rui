@@ -45,6 +45,39 @@ pub const Capture = struct {
     name_or_directory: []const u8,
     content_id: u64,
     bytes: u64 = 0,
+
+    const Binding = struct { admission: u64, position: u64 };
+    const append_capture = rsql.Write(.{
+        .loop_debt = true,
+        .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,directory,directory_digest,content_id) " ++
+            "SELECT s.session_ref,coalesce((SELECT max(c.sequence) FROM context_capture c WHERE c.session_ref=s.session_ref),0)+1," ++
+            "?2,?3,?4,?5,?6,?7,?8 FROM session s WHERE s.session_ref=@session(?1)",
+        .Args = struct {
+            session: rsql.SessionHead,
+            kind: []const u8,
+            admission: ?u64 = null,
+            position: ?u64 = null,
+            name: ?[]const u8 = null,
+            directory: ?[]const u8 = null,
+            directory_digest: ?[32]u8 = null,
+            content_id: u64,
+        },
+        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    });
+
+    pub fn append(capture: Capture, a: anytype, session: rsql.SessionHead, binding: ?Binding) !void {
+        const text = capture.name_or_directory;
+        switch (capture.kind) {
+            .skill => {
+                const at = binding orelse return error.CorruptStore;
+                a.write(append_capture, .{ .session = session, .kind = "skill", .admission = at.admission, .position = at.position, .name = text, .content_id = capture.content_id });
+            },
+            .agents_md => {
+                a.write(append_capture, .{ .session = session, .kind = "agents_md", .directory = text, .directory_digest = @import("../../content_string.zig").digest(text), .content_id = capture.content_id });
+                (try a.positions(session)).event(.{ .agents_md_added = capture.bytes });
+            },
+        }
+    }
 };
 
 pub const Instruction = struct {
@@ -53,12 +86,18 @@ pub const Instruction = struct {
     text: @import("../../history_totals.zig").Sized,
 };
 
+pub const Origin = struct {
+    workspace_digest: [32]u8,
+    workspace: Bounded(@import("../../workspace_path.zig").max_bytes),
+    workspace_key: u64,
+};
+
 pub const Request = struct {
     key: Key,
     source: Source,
     command_key: CommandKey,
     input_digest: [32]u8,
-    workspace_digest: [32]u8,
+    origin: ?Origin = null,
     settings: Settings,
     creator: ?Id = null,
     offer: ?tool_offer.Stored = null,

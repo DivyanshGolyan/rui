@@ -634,7 +634,7 @@ test "Host installation offers a refreshed MCP schema only for the same server a
                 try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "after-refresh", session.slice()), expected);
                 for ([_]bool{ false, true }) |explicit| {
                     var buffer: [128]u8 = undefined;
-                    const key = if (explicit) "explicit-refresh" else "inherited-refresh";
+                    const key = if (explicit) "explicit-refresh" else "default-refresh";
                     const child = try configureChild(&storage, key, session.slice(), if (explicit) &.{name} else null, &buffer);
                     if (explicit and change != .schema) {
                         try std.testing.expect(child == .rejected);
@@ -642,9 +642,9 @@ test "Host installation offers a refreshed MCP schema only for the same server a
                         continue;
                     }
                     try std.testing.expect(child == .accepted);
-                    const call = try admitMessage(&storage, &tmp, if (explicit) "explicit-call" else "inherited-call", child.accepted);
-                    try expectFrozenToolNames(&storage, call, expected);
-                    if (change == .schema) try expectFrozenDescription(&storage, call, name, "New lookup.");
+                    const call = try admitMessage(&storage, &tmp, if (explicit) "explicit-call" else "default-call", child.accepted);
+                    try expectFrozenToolNames(&storage, call, if (explicit) expected else &.{});
+                    if (explicit) try expectFrozenDescription(&storage, call, name, "New lookup.");
                 }
             }
         }
@@ -2007,7 +2007,45 @@ test "SH-163 a re-declare changes the next request's tools, and the admitted req
     }.run);
 }
 
-test "model admission follows a named app record through a host shadow, replacement and lane clear" {
+test "a child grant pins delegated MCP records across schema changes" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var digests: [membership_records.len][32]u8 = undefined;
+            const host = membershipToolSet(&digests);
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+            const names: []const []const u8 = &.{ "fetch_page", "find_tools" };
+            const root = try configureMembership(&storage, names, &.{"find_tools"});
+            var child_buffer: [128]u8 = undefined;
+            const child = (try configureChild(&storage, "mcp-grant", root.slice(), names, &child_buffer)).accepted;
+            var defaults_buffer: [128]u8 = undefined;
+            const defaults = (try configureChild(&storage, "mcp-defaults", root.slice(), null, &defaults_buffer)).accepted;
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "independent-defaults", defaults), &.{"find_tools"});
+            try storage.close();
+            opened = false;
+            const replacement = comptime testingHostToolRecords(&.{.{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Updated page reader.", .input_schema = "{\"type\":\"object\"}" }});
+            var next_digests: [replacement.len][32]u8 = undefined;
+            for (&replacement, &next_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+            const changed: tool_defs.HostToolSet = .{ .records = &replacement, .digests = &next_digests };
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &changed });
+            opened = true;
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "mcp-new-offer", child), &.{"find_tools"});
+            var edit: wire_request.ConfigureCommand = .{};
+            try edit.session.set(child);
+            try edit.key.set("mcp-upgrade");
+            edit.configuration.tools = try .of(names);
+            try std.testing.expectEqual(.tools_not_in_parent, (try storage.configure(&edit, .{})).rejected.code);
+            var nested: [128]u8 = undefined;
+            try std.testing.expectEqual(.tools_not_in_parent, (try configureChild(&storage, "mcp-delegate", child, names, &nested)).rejected);
+        }
+    }.run);
+}
+
+test "model admission pins a child app grant across host shadow, replacement and lane clear" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2038,8 +2076,12 @@ test "model admission follows a named app record through a host shadow, replacem
             try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
             try expectOfferStale(&storage, replaced, true);
             const binding = try admitMessage(&storage, &tmp, "app-replace-message", replaced);
-            try expectFrozenToolNames(&storage, binding, names);
-            try expectFrozenDescription(&storage, binding, "ask", "Ask again.");
+            try expectFrozenToolNames(&storage, binding, &.{"bash"});
+            var edit: wire_request.ConfigureCommand = .{};
+            try edit.session.set(replaced);
+            try edit.key.set("app-replacement-refused");
+            edit.configuration.tools = try .of(names);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, (try storage.configure(&edit, .{})).rejected.code);
 
             try update.key.set("app-clear");
             declareAppTools(&update.configuration, "[]");
@@ -2050,7 +2092,7 @@ test "model admission follows a named app record through a host shadow, replacem
     }.run);
 }
 
-test "SH-164 an attached child that names no tools offers every app tool its lane declares" {
+test "SH-164 omitted child tools do not grant the serving lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2064,8 +2106,8 @@ test "SH-164 an attached child that names no tools offers every app tool its lan
             const child = (try configureChild(&storage, "sh151-child", root, null, &child_buffer)).accepted;
             var offer: Offered = undefined;
             try offerOf(&storage, try admitMessage(&storage, &tmp, "sh151-message", child), &offer);
-            try std.testing.expect(offer.owner("ask") != null);
-            try std.testing.expect(offer.owner("other") != null);
+            try std.testing.expect(offer.owner("ask") == null);
+            try std.testing.expect(offer.owner("other") == null);
         }
     }.run);
 }
@@ -2188,13 +2230,13 @@ test "a child's effective app offer respects the saved protocol at creation and 
                     const persistent = std.mem.eql(u8, effort, "persistent");
                     var offer: Offered = undefined;
                     try offerOf(&storage, try admitMessage(&storage, &tmp, session.slice(), session.slice()), &offer);
-                    try std.testing.expectEqual(tool_record.Owner.app, offer.owner("other").?);
+                    try std.testing.expect(offer.owner("other") == null);
                     if (persistent) {
                         try std.testing.expect(offer.owner("clock") == null);
                         try std.testing.expectEqual(tool_record.Owner.rui, offer.owner("curr_time").?);
                     } else {
-                        try std.testing.expectEqual(tool_record.Owner.app, offer.owner("clock").?);
-                        try std.testing.expectEqual(tool_record.Owner.app, offer.owner("curr_time").?);
+                        try std.testing.expect(offer.owner("clock") == null);
+                        try std.testing.expect(offer.owner("curr_time") == null);
                     }
                 }
             }
@@ -2202,7 +2244,7 @@ test "a child's effective app offer respects the saved protocol at creation and 
     }.run);
 }
 
-test "SH-165 a child that names an app tool offers that tool alone; a child that names only Host tools offers every app tool" {
+test "SH-165 a child offers only the app tools explicitly granted" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2222,8 +2264,19 @@ test "SH-165 a child that names an app tool offers that tool alone; a child that
             try std.testing.expect(named_offer.owner("other") == null);
             var host_offer: Offered = undefined;
             try offerOf(&storage, try admitMessage(&storage, &tmp, "sh152-host-message", host), &host_offer);
-            try std.testing.expect(host_offer.owner("ask") != null);
-            try std.testing.expect(host_offer.owner("other") != null);
+            try std.testing.expect(host_offer.owner("ask") == null);
+            try std.testing.expect(host_offer.owner("other") == null);
+            var limited_buffer: [128]u8 = undefined;
+            const limited = (try configureChild(&storage, "sh165-subset", root, &.{ "ask", "find_tools" }, &limited_buffer)).accepted;
+            var load: wire_request.ConfigureCommand = .{};
+            try load.session.set(limited);
+            try load.key.set("sh165-ungranted");
+            load.configuration.loaded_tools = try .of(&.{ "find_tools", "other" });
+            try std.testing.expectEqual(.loaded_tools_not_in_tools, (try storage.configure(&load, .{})).rejected.code);
+            try load.key.set("sh165-only-find");
+            load.configuration.loaded_tools = try .of(&.{"find_tools"});
+            try std.testing.expect((try storage.configure(&load, .{})) == .accepted);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "sh165-subset-message", limited), &.{"find_tools"});
         }
     }.run);
 }
@@ -2273,7 +2326,7 @@ test "SH-167 a child names only the app tools its parent offers; a parent that n
     }.run);
 }
 
-test "SH-168 a grandchild's request carries the app tools its root's lane declares" {
+test "SH-168 a grandchild cannot acquire undelegated tools from its serving lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2286,11 +2339,13 @@ test "SH-168 a grandchild's request carries the app tools its root's lane declar
             var child_buffer: [128]u8 = undefined;
             const child = (try configureChild(&storage, "sh155-child", root, null, &child_buffer)).accepted;
             var grandchild_buffer: [128]u8 = undefined;
+            const refused = try configureChild(&storage, "sh155-widen", child, &.{"ask"}, &grandchild_buffer);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, refused.rejected);
             const grandchild = (try configureChild(&storage, "sh155-grandchild", child, null, &grandchild_buffer)).accepted;
             var offer: Offered = undefined;
             try offerOf(&storage, try admitMessage(&storage, &tmp, "sh155-message", grandchild), &offer);
-            try std.testing.expect(offer.owner("ask") != null);
-            try std.testing.expect(offer.owner("other") != null);
+            try std.testing.expect(offer.owner("ask") == null);
+            try std.testing.expect(offer.owner("other") == null);
         }
     }.run);
 }
@@ -2310,7 +2365,7 @@ test "SH-169 a Session whose lane declares no app set is never stale for its app
     }.run);
 }
 
-test "SH-171 a detached child shares its lane's app tools, as an attached child does" {
+test "SH-171 a detached child with an empty grant keeps its lane without acquiring app tools" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2324,7 +2379,7 @@ test "SH-171 a detached child shares its lane's app tools, as an attached child 
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
-            const arguments = "{\"task\":\"read\",\"attached\":false,\"spec\":{\"model\":\"model-a\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
+            const arguments = "{\"task\":\"read\",\"attached\":false,\"spec\":{\"model\":\"model-a\",\"connection\":\"codex\",\"effort\":null,\"compactAt\":100000,\"tools\":[],\"permissionMode\":\"ask\"}}";
             const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), arguments, .{});
             var calls = [_]TestingCall{.{ .item_id = "sh158-item", .name = "start_agent", .encoded_call_id = "sh158-call", .decoded_call_id = "sh158-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments }};
             try settleCallsForTesting(&storage, &tmp, model, "sh158-calls", &calls);
@@ -2342,10 +2397,15 @@ test "SH-171 a detached child shares its lane's app tools, as an attached child 
             var capture: Capture = .{};
             try std.testing.expect(try storage.startAgent(action.binding, root, start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, .{}) == .started);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND creator_ref=?2 AND parent_ref IS NULL AND app_lane=?2", .{ capture.child.slice(), root }));
+            var edit: wire_request.ConfigureCommand = .{};
+            try edit.key.set("sh158-widen");
+            try edit.session.set(capture.child.slice());
+            edit.configuration.tools = try .of(&.{"ask"});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, (try storage.configure(&edit, .{})).rejected.code);
             var offer: Offered = undefined;
             try offerOf(&storage, try admitMessage(&storage, &tmp, "sh158-child-message", capture.child.slice()), &offer);
-            try std.testing.expect(offer.owner("ask") != null);
-            try std.testing.expect(offer.owner("other") != null);
+            try std.testing.expect(offer.owner("ask") == null);
+            try std.testing.expect(offer.owner("other") == null);
         }
     }.run);
 }
@@ -3031,7 +3091,7 @@ test "retained lane tools follow the effective declaration on model and connecti
     }.run);
 }
 
-test "SH-175 configure resolves names through the lane's effective declaration, and a Host-shadowed app tool narrows no parent" {
+test "SH-175 a Host-shadowed app grant cannot widen to the rest of the serving lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -3097,7 +3157,10 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             child_ask.configuration = try testingAgentSpec(&.{"ask"}, "ask");
             child_ask.configuration.parent.state = .value;
             try child_ask.configuration.parent.value.set(shadow_root);
-            try expectAccepted("child_ask", try storage.configure(&child_ask, .{}));
+            var blocked: Offered = undefined;
+            try offerOf(&storage, try admitMessage(&storage, &tmp, "sh175-shadow-offer", shadow_root), &blocked);
+            try std.testing.expect(blocked.owner("ask") == null);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, (try storage.configure(&child_ask, .{})).rejected.code);
 
             var subset_root_command = try completeConfiguration("sh175-subset-root", "", workspace, "model-a");
             declareAppTools(&subset_root_command.configuration, ask_and_other_declaration);

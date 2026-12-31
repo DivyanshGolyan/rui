@@ -16,8 +16,8 @@ pub fn TouchedOf(comptime max_entries: usize) type {
         controlled_all: bool = false,
         everything: bool = false,
 
-        pub fn touch(self: *Self, id: []const u8, workspace: u64) void {
-            if (self.needsEntry(id)) self.add(.{ .session = id[0..id_bytes].*, .workspace = workspace });
+        pub fn touch(self: *Self, id: []const u8) void {
+            if (self.needsEntry(id)) self.add(.{ .session = id[0..id_bytes].* });
         }
 
         fn needsEntry(self: *Self, id: []const u8) bool {
@@ -182,12 +182,11 @@ pub const Actions = enum { unknown, none, some };
 
 pub const Hint = enum { change, message, control };
 
-pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown, moved: bool = false };
+pub const Entry = struct { session: Id, actions: Actions = .unknown, moved: bool = false };
 
 pub const Ring = struct {
     generations: [capacity]u64 = @splat(0),
     sessions: [capacity]Id = undefined,
-    workspaces: [capacity]u64 = undefined,
     actions: [capacity]Actions = undefined,
     moved: [capacity]bool = undefined,
     messaged: [capacity]bool = undefined,
@@ -283,7 +282,6 @@ pub const Ring = struct {
         } else self.len += 1;
         self.generations[self.next] = generation;
         self.sessions[self.next] = entry.session;
-        self.workspaces[self.next] = entry.workspace;
         self.actions[self.next] = entry.actions;
         self.moved[self.next] = entry.moved;
         self.messaged[self.next] = kept.messaged;
@@ -351,7 +349,7 @@ pub const Ring = struct {
         return named;
     }
 
-    pub fn copyChanged(self: *const Ring, since: u64, through: u64, workspace: ?u64, out: *[capacity]Id) ?[]Id {
+    pub fn copyChanged(self: *const Ring, since: u64, through: u64, out: *[capacity]Id) ?[]Id {
         var entries = switch (self.walk(since)) {
             .forgotten => return null,
             .entries => |entries| entries,
@@ -359,7 +357,6 @@ pub const Ring = struct {
         var count: usize = 0;
         while (entries.next()) |entry| {
             if (entry.generation > through) continue;
-            if (workspace) |key| if (self.workspaces[entries.index] != key) continue;
             out[count] = entry.session;
             count += 1;
         }
@@ -467,35 +464,32 @@ pub const SessionToken = struct {
     }
 };
 
-fn touchedOf(workspace: u64, ids: []const []const u8) Touched {
+fn touchedOf(ids: []const []const u8) Touched {
     var result: Touched = .{};
-    for (ids) |id| result.touch(id, workspace);
+    for (ids) |id| result.touch(id);
     return result;
 }
 
-fn recordAll(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
-    ring.record(generation, &touchedOf(workspace, ids), null);
+fn recordAll(ring: *Ring, generation: u64, ids: []const []const u8) void {
+    ring.record(generation, &touchedOf(ids), null);
 }
 
-fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
-    var touched = touchedOf(workspace, ids);
+fn recordMessages(ring: *Ring, generation: u64, ids: []const []const u8) void {
+    var touched = touchedOf(ids);
     for (ids) |id| touched.mark(id[0..id_bytes], .{ .messaged = true });
     ring.record(generation, &touched, null);
 }
 
-test "a ring copies retained changes within the requested generations and workspace" {
+test "a ring copies retained changes within the requested generations" {
     var ring: Ring = .{};
-    recordAll(&ring, 1, 1, &.{"k7m2qx"});
-    recordAll(&ring, 2, 2, &.{"a00000"});
-    recordAll(&ring, 2, 1, &.{"k7m2qx"});
-    recordAll(&ring, 3, 1, &.{"zzzzzz"});
+    recordAll(&ring, 1, &.{"k7m2qx"});
+    recordAll(&ring, 2, &.{"a00000"});
+    recordAll(&ring, 2, &.{"k7m2qx"});
+    recordAll(&ring, 3, &.{"zzzzzz"});
     var out: [capacity]Id = undefined;
-    try std.testing.expectEqualSlices(Id, &.{ "zzzzzz".*, "k7m2qx".*, "a00000".*, "k7m2qx".* }, ring.copyChanged(0, 3, null, &out).?);
-    try std.testing.expectEqualSlices(Id, &.{ "k7m2qx".*, "a00000".* }, ring.copyChanged(1, 2, null, &out).?);
-    try std.testing.expectEqualSlices(Id, &.{}, ring.copyChanged(3, 3, null, &out).?);
-    try std.testing.expectEqualSlices(Id, &.{ "zzzzzz".*, "k7m2qx".*, "k7m2qx".* }, ring.copyChanged(0, 3, 1, &out).?);
-    try std.testing.expectEqualSlices(Id, &.{"a00000".*}, ring.copyChanged(0, 3, 2, &out).?);
-    try std.testing.expectEqualSlices(Id, &.{}, ring.copyChanged(0, 3, 3, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{ "zzzzzz".*, "k7m2qx".*, "a00000".*, "k7m2qx".* }, ring.copyChanged(0, 3, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{ "k7m2qx".*, "a00000".* }, ring.copyChanged(1, 2, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{}, ring.copyChanged(3, 3, &out).?);
 }
 
 test "an overwritten change stops the ring covering earlier generations" {
@@ -503,27 +497,27 @@ test "an overwritten change stops the ring covering earlier generations" {
     var id: Id = "000000".*;
     for (0..capacity) |index| {
         id[5] = "0123456789"[index % 10];
-        recordAll(&ring, index + 1, 1, &.{&id});
+        recordAll(&ring, index + 1, &.{&id});
     }
     try std.testing.expect(ring.walk(0) != .forgotten);
-    recordAll(&ring, capacity + 1, 1, &.{"k7m2qx"});
+    recordAll(&ring, capacity + 1, &.{"k7m2qx"});
     try std.testing.expect(ring.walk(0) == .forgotten);
     try std.testing.expect(ring.walk(1) != .forgotten);
     var out: [capacity]Id = undefined;
-    const named = ring.copyChanged(capacity - 1, capacity + 1, null, &out).?;
+    const named = ring.copyChanged(capacity - 1, capacity + 1, &out).?;
     try std.testing.expectEqual(@as(usize, 2), named.len);
-    try std.testing.expect(ring.copyChanged(0, capacity + 1, null, &out) == null);
+    try std.testing.expect(ring.copyChanged(0, capacity + 1, &out) == null);
 }
 
 test "a rolled-back commit touches everything, whatever it touched before" {
-    var touched = touchedOf(1, &.{"000001"});
+    var touched = touchedOf(&.{"000001"});
     touched.rolledBack();
     try std.testing.expect(touched.everything);
     try std.testing.expectEqual(@as(u8, 0), touched.count);
 }
 
 test "a touched Session's open Actions are known only once a head states them, and the newest statement wins" {
-    var touched = touchedOf(1, &.{ "000001", "000002" });
+    var touched = touchedOf(&.{ "000001", "000002" });
     const first = "000001".*;
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
     touched.mark(&first, .{ .actions = null });
@@ -541,11 +535,11 @@ test "a touched Session's open Actions are known only once a head states them, a
 
 test "a ring walk carries each entry's open-Action and moved marks, newest first, and a client view carries none" {
     var ring: Ring = .{};
-    var first = touchedOf(1, &.{"000001"});
+    var first = touchedOf(&.{"000001"});
     first.mark(&"000001".*, .{ .actions = true });
     first.mark(&"000001".*, .{ .moved = true });
     ring.record(1, &first, null);
-    var second = touchedOf(1, &.{"000001"});
+    var second = touchedOf(&.{"000001"});
     second.mark(&"000001".*, .{ .actions = false });
     second.mark(&"000002".*, .{ .moved = true });
     ring.record(2, &second, null);
@@ -566,7 +560,7 @@ test "a ring walk carries each entry's open-Action and moved marks, newest first
 }
 
 test "a move names one touched Session, or every one when it names none" {
-    var touched = touchedOf(1, &.{ "000001", "000002", "000003" });
+    var touched = touchedOf(&.{ "000001", "000002", "000003" });
     touched.mark(&"000001".*, .{ .moved = true });
     touched.mark(&"000002".*, .{ .moved = false });
     try std.testing.expectEqual([_]bool{ true, false, false }, [_]bool{ touched.entries[0].moved, touched.entries[1].moved, touched.entries[2].moved });
@@ -581,7 +575,7 @@ fn fullTouches() Touched {
     for (0..Touched.max) |i| {
         var id: Id = "000000".*;
         id[5] = @intCast('a' + i);
-        touched.touch(&id, 1);
+        touched.touch(&id);
     }
     return touched;
 }
@@ -590,14 +584,14 @@ test "touching too many Sessions, or a non-Session, touches everything" {
     var many = fullTouches();
     try std.testing.expect(!many.everything);
     try std.testing.expectEqual(Touched.max, many.count);
-    many.touch(&many.entries[0].session, 1);
+    many.touch(&many.entries[0].session);
     try std.testing.expect(!many.everything);
-    many.touch("extra0", 1);
+    many.touch("extra0");
     try std.testing.expect(many.everything);
-    try std.testing.expect(touchedOf(1, &.{"short"}).everything);
-    try std.testing.expectEqual(@as(u8, 1), touchedOf(1, &.{ "k7m2qx", "k7m2qx" }).count);
+    try std.testing.expect(touchedOf(&.{"short"}).everything);
+    try std.testing.expectEqual(@as(u8, 1), touchedOf(&.{ "k7m2qx", "k7m2qx" }).count);
     var ring: Ring = .{};
-    recordAll(&ring, 1, 1, &.{"k7m2qx"});
+    recordAll(&ring, 1, &.{"k7m2qx"});
     ring.record(5, &many, null);
     try std.testing.expect(ring.walk(4) == .forgotten and ring.walk(5) != .forgotten);
 }
@@ -658,9 +652,9 @@ test "Session change hints distinguish sibling changes and covered interval boun
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
     try std.testing.expect(!ring.mayHave(&session, 0, 0, .change, null, 0));
-    recordAll(&ring, 1, 1, &.{&session});
-    recordAll(&ring, 2, 2, &.{"a00000"});
-    recordAll(&ring, 3, 1, &.{ "a00000", &session });
+    recordAll(&ring, 1, &.{&session});
+    recordAll(&ring, 2, &.{"a00000"});
+    recordAll(&ring, 3, &.{ "a00000", &session });
     try std.testing.expect(ring.mayHave(&session, 0, 1, .change, null, 0));
     try std.testing.expect(!ring.mayHave(&session, 1, 2, .change, null, 0));
     try std.testing.expect(ring.mayHave(&session, 2, 3, .change, null, 0));
@@ -673,11 +667,11 @@ test "Session change hints distinguish sibling changes and covered interval boun
 test "Session change hints walk wrapped entries and conservatively report uncovered history" {
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
-    recordAll(&ring, 1, 1, &.{&session});
-    for (2..capacity + 2) |generation| recordAll(&ring, generation, 2, &.{"a00000"});
+    recordAll(&ring, 1, &.{&session});
+    for (2..capacity + 2) |generation| recordAll(&ring, generation, &.{"a00000"});
     try std.testing.expect(ring.mayHave(&session, 0, capacity + 1, .change, null, 0));
     try std.testing.expect(!ring.mayHave(&session, 1, capacity + 1, .change, null, 0));
-    recordAll(&ring, capacity + 2, 1, &.{&session});
+    recordAll(&ring, capacity + 2, &.{&session});
     try std.testing.expect(ring.mayHave(&session, capacity, capacity + 2, .change, null, 0));
     try std.testing.expect(!ring.mayHave(&session, capacity, capacity + 1, .change, null, 0));
     try std.testing.expect(!ring.mayHave(&session, capacity + 2, capacity + 2, .change, null, 0));
@@ -687,10 +681,10 @@ test "Session message hints distinguish sibling messages, other changes and cove
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
     try std.testing.expect(!ring.mayHave(&session, 0, 0, .message, null, 0));
-    recordMessages(&ring, 1, 1, &.{&session});
-    recordMessages(&ring, 2, 2, &.{"a00000"});
-    recordAll(&ring, 3, 1, &.{&session});
-    recordMessages(&ring, 4, 1, &.{ "a00000", &session });
+    recordMessages(&ring, 1, &.{&session});
+    recordMessages(&ring, 2, &.{"a00000"});
+    recordAll(&ring, 3, &.{&session});
+    recordMessages(&ring, 4, &.{ "a00000", &session });
     try std.testing.expect(ring.mayHave(&session, 0, 1, .message, null, 0));
     try std.testing.expect(!ring.mayHave(&session, 1, 3, .message, null, 0));
     try std.testing.expect(ring.mayHave(&session, 3, 4, .message, null, 0));
@@ -703,14 +697,14 @@ test "Session message hints distinguish sibling messages, other changes and cove
 test "Session control hints name marked Sessions, and a stop naming no Session reaches every Session" {
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
-    var marked = touchedOf(1, &.{ &session, "a00000" });
+    var marked = touchedOf(&.{ &session, "a00000" });
     marked.mark("a00000", .{ .controlled = true });
     try std.testing.expect(marked.mayHave("a00000", .control) and !marked.mayHave(&session, .control));
     ring.record(1, &marked, null);
-    recordMessages(&ring, 2, 1, &.{&session});
+    recordMessages(&ring, 2, &.{&session});
     try std.testing.expect(ring.mayHave("a00000", 0, 2, .control, null, 0));
     try std.testing.expect(!ring.mayHave(&session, 0, 2, .control, null, 0));
-    var unnamed = touchedOf(1, &.{});
+    var unnamed = touchedOf(&.{});
     unnamed.mark(null, .{ .controlled = true });
     try std.testing.expect(unnamed.mayHave(&session, .control) and !unnamed.mayHave(&session, .change));
     ring.record(3, &unnamed, null);
@@ -726,16 +720,16 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
     const sibling: Id = "a00000".*;
     const absent: Id = "b00000".*;
     var ring: Ring = .{};
-    var recorded = touchedOf(1, &.{&sibling});
+    var recorded = touchedOf(&.{&sibling});
     recorded.mark(&sibling, .{ .messaged = true, .controlled = true });
     ring.record(1, &recorded, null);
-    var pending = touchedOf(1, &.{ &own, &sibling });
+    var pending = touchedOf(&.{ &own, &sibling });
     pending.mark(&own, .{ .messaged = true, .controlled = true });
-    var unmarked = touchedOf(1, &.{&own});
-    var unnamed = touchedOf(1, &.{});
+    var unmarked = touchedOf(&.{&own});
+    var unnamed = touchedOf(&.{});
     unnamed.mark(null, .{ .controlled = true });
     var overflowed = fullTouches();
-    overflowed.touch("extra0", 1);
+    overflowed.touch("extra0");
     const Case = struct { session: *const Id, pending: ?*const Touched, hint: Hint, may: bool };
     const cases = [_]Case{
         .{ .session = &own, .pending = &pending, .hint = .change, .may = true },
@@ -766,18 +760,18 @@ test "a ring and an outbox name every Session that may have a message or a contr
     const sibling: Id = "a00000".*;
     const absent: Id = "b00000".*;
     const sessions = [_]*const Id{ &own, &sibling, &absent };
-    var marked = touchedOf(1, &.{ &own, &sibling });
+    var marked = touchedOf(&.{ &own, &sibling });
     marked.mark(&own, .{ .messaged = true });
     marked.mark(&sibling, .{ .controlled = true });
-    var messaged = touchedOf(1, &.{&own});
+    var messaged = touchedOf(&.{&own});
     messaged.mark(&own, .{ .messaged = true });
-    var controlled = touchedOf(1, &.{&own});
+    var controlled = touchedOf(&.{&own});
     controlled.mark(&own, .{ .controlled = true });
-    var unmarked = touchedOf(1, &.{&own});
-    var unnamed = touchedOf(1, &.{});
+    var unmarked = touchedOf(&.{&own});
+    var unnamed = touchedOf(&.{});
     unnamed.mark(null, .{ .controlled = true });
     var overflowed = fullTouches();
-    overflowed.touch("extra0", 1);
+    overflowed.touch("extra0");
     const touches = [_]?*const Touched{ null, &marked, &messaged, &controlled, &unmarked, &unnamed, &overflowed };
     for (touches, 0..) |recorded, row| for (touches) |pending| for ([_]bool{ false, true }) |forgotten| {
         var ring: Ring = .{};
@@ -818,8 +812,8 @@ test "a row's control mark names its own touched Session, and a Session the batc
         .{ .marked = &untouched, .overflowed = true, .own = true, .other = true, .all = false },
     };
     for (cases) |case| {
-        var touched = if (case.overflowed) fullTouches() else touchedOf(1, &.{ &own, &other });
-        if (case.overflowed) touched.touch("extra0", 1);
+        var touched = if (case.overflowed) fullTouches() else touchedOf(&.{ &own, &other });
+        if (case.overflowed) touched.touch("extra0");
         touched.markControl(case.marked);
         try std.testing.expectEqual(case.own, touched.mayHave(&own, .control));
         try std.testing.expectEqual(case.other, touched.mayHave(&other, .control));
@@ -831,7 +825,7 @@ test "a row's control mark names its own touched Session, and a Session the batc
 test "two batches are the same only when their control marks match, per Session and for every Session" {
     const one: Id = "k7m2qx".*;
     const two: Id = "a00000".*;
-    const base = touchedOf(1, &.{ &one, &two });
+    const base = touchedOf(&.{ &one, &two });
     var controlled_one = base;
     controlled_one.mark(&one, .{ .controlled = true });
     var controlled_two = base;
@@ -850,9 +844,9 @@ test "two batches are the same only when their control marks match, per Session 
 test "a newer walk names every entry after a generation and the newest generation" {
     var ring: Ring = .{};
     const first: Id = "k7m2qx".*;
-    recordAll(&ring, 1, 1, &.{&first});
-    recordAll(&ring, 2, 1, &.{"a00000"});
-    recordAll(&ring, 3, 1, &.{ "a00000", &first });
+    recordAll(&ring, 1, &.{&first});
+    recordAll(&ring, 2, &.{"a00000"});
+    recordAll(&ring, 3, &.{ "a00000", &first });
     try std.testing.expectEqual(@as(u64, 3), ring.newest);
     var walk = ring.walk(1).entries;
     var seen: usize = 0;
@@ -875,19 +869,19 @@ test "controls since a generation name each controlled Session once, and reach e
     const b: Id = "b00000".*;
     const c: Id = "c00000".*;
     var ring: Ring = .{};
-    var first = touchedOf(1, &.{ &a, &b });
+    var first = touchedOf(&.{ &a, &b });
     first.mark(&a, .{ .controlled = true });
     ring.record(1, &first, null);
-    var second = touchedOf(1, &.{ &a, &c });
+    var second = touchedOf(&.{ &a, &c });
     second.mark(&a, .{ .controlled = true });
     second.mark(&c, .{ .messaged = true });
     ring.record(2, &second, null);
-    var pending = touchedOf(1, &.{&b});
+    var pending = touchedOf(&.{&b});
     pending.mark(&b, .{ .controlled = true });
     var unnamed: Touched = .{};
     unnamed.mark(null, .{ .controlled = true });
     var overflowed = fullTouches();
-    overflowed.touch("extra0", 1);
+    overflowed.touch("extra0");
     var forgetful: Ring = .{};
     forgetful.record(1, &first, null);
     forgetful.forget(2);
@@ -925,26 +919,24 @@ fn outboxId(i: usize) Id {
 fn touchIds(touched: anytype, from: usize, to: usize) void {
     for (from..to) |i| {
         const id = outboxId(i);
-        touched.touch(&id, 1);
+        touched.touch(&id);
     }
 }
 
-test "L1 S3a a Session staged twice in reversed order appears once with its first workspace" {
+test "L1 S3a a Session staged twice in reversed order appears once and retains its movement" {
     const one = outboxId(1);
     const two = outboxId(2);
     var outbox: Outbox = .{};
     var first: Touched = .{};
-    first.touch(&two, 5);
-    first.touch(&one, 5);
+    first.touch(&two);
+    first.touch(&one);
     var second: Touched = .{};
-    second.touch(&one, 9);
+    second.touch(&one);
     second.mark(&one, .{ .moved = true });
-    second.touch(&two, 9);
+    second.touch(&two);
     outbox.stage(&first, 1);
     outbox.stage(&second, 1);
     try std.testing.expectEqual(@as(u8, 2), outbox.touched.count);
-    try std.testing.expectEqual(@as(u64, 5), outbox.touched.entries[0].workspace);
-    try std.testing.expectEqual(@as(u64, 5), outbox.touched.entries[1].workspace);
     try std.testing.expect(!outbox.touched.entries[0].moved);
     try std.testing.expect(outbox.touched.entries[1].moved);
 }
@@ -953,10 +945,10 @@ test "L1 S3a messaged and controlled marks from separate stages both survive" {
     const one = outboxId(1);
     var outbox: Outbox = .{};
     var messaged: Touched = .{};
-    messaged.touch(&one, 1);
+    messaged.touch(&one);
     messaged.mark(&one, .{ .messaged = true });
     var controlled: Touched = .{};
-    controlled.touch(&one, 1);
+    controlled.touch(&one);
     controlled.mark(&one, .{ .controlled = true });
     outbox.stage(&messaged, 1);
     outbox.stage(&controlled, 1);
@@ -968,16 +960,16 @@ test "L1 S3a unknown actions after known ones become unknown, and known after un
     const one = outboxId(1);
     var outbox: Outbox = .{};
     var known: Touched = .{};
-    known.touch(&one, 1);
+    known.touch(&one);
     known.mark(&one, .{ .actions = true });
     var unknown: Touched = .{};
-    unknown.touch(&one, 1);
+    unknown.touch(&one);
     outbox.stage(&known, 1);
     try std.testing.expectEqual(Actions.some, outbox.touched.actionsOf(&one));
     outbox.stage(&unknown, 1);
     try std.testing.expectEqual(Actions.unknown, outbox.touched.actionsOf(&one));
     var later: Touched = .{};
-    later.touch(&one, 1);
+    later.touch(&one);
     later.mark(&one, .{ .actions = true });
     outbox.stage(&later, 1);
     try std.testing.expectEqual(Actions.some, outbox.touched.actionsOf(&one));
@@ -1044,7 +1036,7 @@ test "L1 S3a discard clears everything and the outbox stages again" {
     try std.testing.expect(!outbox.touched.everything);
     const one = outboxId(1);
     var touched: Touched = .{};
-    touched.touch(&one, 3);
+    touched.touch(&one);
     outbox.stage(&touched, 1);
     try std.testing.expect(outbox.dirty);
     try std.testing.expectEqual(@as(u8, 1), outbox.touched.count);
@@ -1055,7 +1047,7 @@ test "L1 U1 a staged Session's marks count for a watch only when its stamp is af
     var ring: Ring = .{};
     const session = outboxId(1);
     var touched: Touched = .{};
-    touched.touch(&session, 1);
+    touched.touch(&session);
     touched.mark(&session, .{ .controlled = true, .messaged = true });
     const stamps = [_]u64{7};
     ring.record(3, &touched, &stamps);
@@ -1073,7 +1065,7 @@ test "L1 U1 a record without stamps counts at publication, so every watch from b
     var ring: Ring = .{};
     const session = outboxId(1);
     var touched: Touched = .{};
-    touched.touch(&session, 1);
+    touched.touch(&session);
     touched.mark(&session, .{ .messaged = true });
     ring.record(4, &touched, null);
     try std.testing.expect(ring.mayHave(&session, 0, 4, .message, null, 0));
@@ -1088,7 +1080,7 @@ test "L1 U1 an outbox names a Session only when its stamp is after the watch's p
     const two = outboxId(2);
     var outbox: Outbox = .{};
     var controlled: Touched = .{};
-    controlled.touch(&one, 1);
+    controlled.touch(&one);
     controlled.mark(&one, .{ .controlled = true });
     outbox.stage(&controlled, 5);
     try std.testing.expect(outbox.mayHave(&one, .control, 4));
@@ -1097,7 +1089,7 @@ test "L1 U1 an outbox names a Session only when its stamp is after the watch's p
     try std.testing.expect(!outbox.mayHave(&one, .message, 4));
     try std.testing.expect(!outbox.mayHave(&two, .control, 0));
     var plain: Touched = .{};
-    plain.touch(&two, 1);
+    plain.touch(&two);
     outbox.stage(&plain, 8);
     try std.testing.expect(outbox.mayHave(&two, .change, 7));
     try std.testing.expect(!outbox.mayHave(&two, .change, 8));
@@ -1108,11 +1100,11 @@ test "L1 U1 a later stage moves a Session's stamp forward and leaves other Sessi
     const two = outboxId(2);
     var outbox: Outbox = .{};
     var controlled: Touched = .{};
-    controlled.touch(&one, 1);
+    controlled.touch(&one);
     controlled.mark(&one, .{ .controlled = true });
     outbox.stage(&controlled, 5);
     var other: Touched = .{};
-    other.touch(&two, 1);
+    other.touch(&two);
     outbox.stage(&other, 9);
     try std.testing.expect(!outbox.mayHave(&one, .control, 5));
     try std.testing.expect(outbox.mayHave(&one, .control, 4));
@@ -1155,7 +1147,7 @@ test "L1 U1 discard clears the outbox's stamps along with its Sessions" {
     const one = outboxId(1);
     var outbox: Outbox = .{};
     var touched: Touched = .{};
-    touched.touch(&one, 1);
+    touched.touch(&one);
     outbox.stage(&touched, 5);
     try std.testing.expectEqual(@as(u64, 5), outbox.marked_at[0]);
     outbox.discard();

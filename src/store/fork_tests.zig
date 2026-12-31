@@ -33,6 +33,7 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             const first_at = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{source});
 
             const fork = (try forking.openFork(&storage, std.testing.io, source, first_at, .{})).opened;
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1", .{@as([]const u8, &fork)}));
             const import_id = try store_testing.queryU64(&storage, "SELECT import_id FROM session WHERE session_ref=?1", .{@as([]const u8, &fork)});
             const step: @import("domain/history_import.zig").Step = .{ .import_id = import_id, .ordinal = 1 };
             var key: [@TypeOf(step).max_key_bytes]u8 = undefined;
@@ -48,6 +49,9 @@ test "a fork at the first message opens empty, takes no input until sealed, and 
             try std.testing.expectEqual(Paged.not_open, try forking.forkPage(&storage, std.testing.io, &fork, window_positions, .{}));
             try std.testing.expectEqual(Sealed.not_open, try forking.sealFork(&storage, &fork, .{}));
             try std.testing.expectEqual(Sealed.not_open, try forking.sealFork(&storage, source, .{}));
+            const observed = try storage.inspectSessionForTesting(&fork);
+            try std.testing.expect(observed.found);
+            try std.testing.expectEqual(0, observed.workspace.len);
             try store_testing.expectChecks(&storage);
             try std.testing.expectEqual(Refusal.message_not_found, (try forking.openFork(&storage, std.testing.io, source, 0, .{})).refused);
             try std.testing.expectEqual(Refusal.session_not_found, (try forking.openFork(&storage, std.testing.io, "zzzzzz", null, .{})).refused);
@@ -230,6 +234,7 @@ fn deleteSession(storage: *Store, session: []const u8) !void {
         "DELETE FROM command WHERE target=?1",
         "DELETE FROM session_model_choice WHERE session_ref=?1",
         "DELETE FROM session_state WHERE session_ref=?1",
+        "DELETE FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)",
         "DELETE FROM session WHERE session_ref=?1",
     }) |sql| try store_testing.handDelete(storage, sql, .{session});
 }

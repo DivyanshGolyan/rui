@@ -49,12 +49,22 @@ For an ordinary new Session, omitted creation settings come from the current dir
 Use `--parent ID` with `session start` or with `session configure` without `--session`:
 
 ```sh
-printf '%s' 'Investigate the error path' | rui session start --store "$STORE" --parent "$SESSION" --tools bash --permission-mode ask
+printf '%s' 'Suggest three explanations for a timeout' | rui session start --store "$STORE" \
+	--parent "$SESSION" --connection chatgpt --model gpt-6-luna --tools none --permission-mode ask
 ```
 
-The child inherits the parent's provider, Workspace and saved Bash environment. Do not pass `--connection` or `--workspace`, even with the parent's values. The child's tools must be within the parent's configured allowed tools, and an asking parent cannot have a bypass child. Other omitted settings use CLI creation defaults. If the ordinary default provider differs from the parent, set `--compaction-trigger` explicitly to choose the desired threshold.
+Choose the child's model and connection independently of the parent.
+Omit `--workspace` for a child.
+It still uses the parent's Workspace and saved Bash environment.
+The parent bounds the child's tools and permission mode at creation.
+A parent in `ask` mode cannot create a child with `bypass`.
+Later edits cannot exceed the child's initial grant.
 
-`session start` still admits the first Message in the same transaction. Its receipt reports `configuration.provider` as null and includes `configuration.parent`, because the provider comes from the parent. `session configure --parent` creates the child without a Message. A parent cannot be added to an existing Session. Recovering a captured request keeps the original child and does not replace its inherited environment.
+`session start` admits the first Message in the same transaction.
+The receipt includes `configuration.parent` and reports `configuration.connection` as null for an attached Session.
+Use `rui session inspect` to read the child's connection.
+`session configure --parent` creates the child without a Message.
+You cannot add a parent to an existing Session.
 
 ## Send Messages and read results
 

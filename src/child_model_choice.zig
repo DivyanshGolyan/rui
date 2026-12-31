@@ -6,7 +6,7 @@ const model_list = @import("model_list.zig");
 
 pub const Request = union(enum) {
     explicit: connection.Name,
-    inherited_or_preset: connection.Name,
+    preset: connection.Name,
     lookup: struct {
         saved: ?connection.Name,
         candidates: []const Availability,
@@ -53,7 +53,7 @@ const Refresh = struct {
 pub fn transition(request: Request, model: []const u8, refusals: anytype) Transition {
     switch (request) {
         .explicit => |name| return admit(name, model, refusals, name),
-        .inherited_or_preset => |name| return admit(name, model, refusals, null),
+        .preset => |name| return admit(name, model, refusals, null),
         .lookup => |lookup| {
             if (lookup.saved) |saved| {
                 if (refusals.modelRefused(saved, model)) return .{ .fail = .{ .kind = .refused } };
@@ -123,10 +123,10 @@ test "child selection checks direct routes and remembers only the explicit choic
     const other = connection.Name.parse("beta").?;
     const model = "test-model";
     const explicit: Request = .{ .explicit = name };
-    const inherited_or_preset: Request = .{ .inherited_or_preset = name };
+    const preset: Request = .{ .preset = name };
     try std.testing.expect(transition(explicit, model, TestRefusals{}).start.remember.?.eql(name));
-    try std.testing.expectEqual(null, transition(inherited_or_preset, model, TestRefusals{}).start.remember);
-    for ([_]Request{ explicit, inherited_or_preset }) |request| {
+    try std.testing.expectEqual(null, transition(preset, model, TestRefusals{}).start.remember);
+    for ([_]Request{ explicit, preset }) |request| {
         try std.testing.expectEqual(Failure.refused, transition(request, model, TestRefusals{ .refused = name }).fail.kind);
         try std.testing.expect(transition(request, model, TestRefusals{ .refused = other }) == .start);
         try std.testing.expect(transition(request, "other-model", TestRefusals{ .refused = name }) == .start);

@@ -244,7 +244,6 @@ test "configuration pre-Workspace decisions allow model revisions" {
     };
 
     var existing: CurrentConfiguration = .{};
-    try existing.workspace.set("/canonical/workspace");
     existing.provider = connection.Name.parse("codex").?;
     try existing.model.set("model-a");
     existing.instructions_id = 11;
@@ -315,7 +314,7 @@ test "configure refuses a tool name the tool set lacks and a provider tool its p
     }.run);
 }
 
-test "Store configuration requires Workspace and model and, on a Host serving several, a provider" {
+test "Store configuration requires a model and, on a Host serving several, a provider" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -338,10 +337,10 @@ test "Store configuration requires Workspace and model and, on a Host serving se
                 if (mask & 2 == 0) command.configuration.provider.state = .omitted;
                 if (mask & 4 == 0) command.configuration.model.state = .omitted;
                 const reply = try storage.configure(&command, .{});
-                if (mask == 7) {
+                if (mask & 6 == 6) {
                     try std.testing.expect(reply == .accepted);
                 } else {
-                    const expected: u3 = @as(u3, if (mask & 4 == 0) 1 else 0) | @as(u3, if (mask & 1 == 0) 2 else 0) | @as(u3, if (mask & 2 == 0) 4 else 0);
+                    const expected: u3 = @as(u3, if (mask & 4 == 0) 1 else 0) | @as(u3, if (mask & 2 == 0) 4 else 0);
                     try std.testing.expect(reply == .rejected);
                     try std.testing.expectEqual(protocol.ConfigurationRejection.missing_settings, reply.rejected.code);
                     try std.testing.expectEqual(expected, reply.rejected.missing.?.bits);
@@ -859,7 +858,7 @@ test "creation accepts omitted Host settings and preserves its supplied Workspac
     }.run);
 }
 
-test "ADM-33 a creation takes a served connection, the default or its parent's, and checks tools against that binding" {
+test "ADM-33 root and child creation check tools against the chosen connection" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Host = enum { serves_codex, serves_nothing };
@@ -1182,7 +1181,6 @@ test "configuration planning preserves sparse defaults and rejection precedence"
     try std.testing.expect(@sizeOf(ConfigurationUpdatePlan) <= 4);
     for (cases) |case| {
         var existing: CurrentConfiguration = .{};
-        try existing.workspace.set("/canonical/workspace");
         existing.provider = connection.Name.parse("codex").?;
         try existing.model.set("model-a");
         existing.instructions_id = 11;
@@ -1221,7 +1219,7 @@ test "configuration planning preserves sparse defaults and rejection precedence"
         };
         const current: ?*const CurrentConfiguration = if (case.created) null else &existing;
         var next = if (current) |value| value.* else CurrentConfiguration{};
-        const plan = configuration_domain.planConfigurationUpdate(current, &requested, workspace_matches, false, &next);
+        const plan = configuration_domain.planConfigurationUpdate(current, &requested, workspace_matches, &next);
 
         if (case.expected_rejection) |expected| {
             std.testing.expect(plan == .rejected) catch |err| {
@@ -1889,7 +1887,7 @@ test "Tools picker saves public choices without resubmitting the Persistent cloc
     }.run);
 }
 
-test "a child inherits ordinary tools but selects its own Persistent clock" {
+test "a child selects independent default tools and its own Persistent clock" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1930,7 +1928,7 @@ test "a child inherits ordinary tools but selects its own Persistent clock" {
     }.run);
 }
 
-test "parent creation uses inherited provider for omitted compaction across saved provider bindings" {
+test "child compaction follows its own connection and refuses ambiguity without a choice" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1945,19 +1943,24 @@ test "parent creation uses inherited provider for omitted compaction across save
             parent.configuration.tools.names.len = 0;
             for (tool_defs.built_in_tool_set.records) |record| try parent.configuration.tools.insert(record.name);
             const parent_session = (try storage.configure(&parent, .{})).accepted.session;
-            for ([_][]const u8{ "openai", "codex" }) |saved_provider| {
-                var child: wire_request.ConfigureCommand = .{};
-                var key: [64]u8 = undefined;
-                try child.key.set(try std.fmt.bufPrint(&key, "inherited-compaction-saved-{s}", .{saved_provider}));
-                child.configuration.parent.state = .value;
-                try child.configuration.parent.value.set(parent_session.slice());
-                child.configuration.model.state = .value;
-                try child.configuration.model.value.set("gpt-6.2-astra");
+            var child: wire_request.ConfigureCommand = .{};
+            try child.key.set("child-ambiguous");
+            child.configuration.parent.state = .value;
+            try child.configuration.parent.value.set(parent_session.slice());
+            child.configuration.model.state = .value;
+            try child.configuration.model.value.set("gpt-6.2-astra");
+            const ambiguous = (try storage.configure(&child, .{})).rejected;
+            try std.testing.expectEqual(.missing_settings, ambiguous.code);
+            try std.testing.expectEqual(0b100, ambiguous.missing.?.bits);
+            for ([_][]const u8{ "openai", "codex" }) |provider| {
+                try child.key.set(provider);
+                child.configuration.provider.state = .value;
+                try child.configuration.provider.value.set(provider);
                 const result = try storage.configure(&child, .{});
                 try std.testing.expect(result == .accepted);
                 const observed = try storage.inspectSessionForTesting(result.accepted.session.slice());
-                try std.testing.expectEqualStrings("codex", observed.provider.?.slice());
-                try std.testing.expectEqual(@as(?u64, 244800), observed.compaction_trigger);
+                try std.testing.expectEqualStrings(provider, observed.provider.?.slice());
+                if (std.mem.eql(u8, provider, "codex")) try std.testing.expectEqual(@as(?u64, 244800), observed.compaction_trigger);
                 try std.testing.expectEqualStrings("gpt-6.2-astra", observed.model.slice());
                 try std.testing.expect((try storage.configure(&child, .{})).accepted.replayed);
             }
@@ -1965,7 +1968,7 @@ test "parent creation uses inherited provider for omitted compaction across save
     }.run);
 }
 
-test "standalone creation always requires Workspace and replays saved refusal across tool sets" {
+test "pathless root creation replays across tool sets for configure and message" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |creating_message| for ([_]?[]const []const u8{ null, &.{}, &.{"web_search"}, &.{"bash"} }) |tools| {
@@ -1974,53 +1977,37 @@ test "standalone creation always requires Workspace and replays saved refusal ac
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var configure = try completeConfiguration("missing-workspace", "", workspace, "model-a");
-                configure.configuration.workspace.state = .omitted;
-                if (tools) |names| configure.configuration.tools = try .of(names) else configure.configuration.tools.state = .omitted;
-                if (creating_message) {
+                var configure: wire_request.ConfigureCommand = .{};
+                try configure.key.set("pathless");
+                configure.configuration.provider.state = .value;
+                try configure.configuration.provider.value.set("codex");
+                configure.configuration.model.state = .value;
+                try configure.configuration.model.value.set("model-a");
+                if (tools) |names| configure.configuration.tools = try .of(names);
+                const session = if (creating_message) message: {
                     var message: wire_request.MessageCommand = .{};
-                    try message.key.set("missing-workspace");
+                    try message.key.set("pathless");
                     message.configuration = configure.configuration;
-                    message.text = try testingBytesContent(&tmp, "missing-workspace-message", "create in my Workspace");
+                    message.text = try testingBytesContent(&tmp, "pathless-message", "create");
                     defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-                    const refused = storage.submitMessageWithModel(&message, null, .{});
-                    try std.testing.expect(refused == .rejected);
-                    try std.testing.expectEqual(protocol.MessageRejection.missing_settings, refused.rejected.code);
-                    try std.testing.expectEqual(@as(u3, 0b010), refused.rejected.missing.?.bits);
-                    const replay = storage.submitMessageWithModel(&message, null, .{});
-                    try std.testing.expect(replay == .rejected and replay.rejected.replayed);
-                    try std.testing.expectEqual(refused.rejected.code, replay.rejected.code);
-                    try std.testing.expectEqual(refused.rejected.missing.?.bits, replay.rejected.missing.?.bits);
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-                    try message.key.set("supplied-workspace");
-                    message.configuration.?.workspace.state = .value;
-                    try message.configuration.?.workspace.value.set(workspace);
                     const accepted = storage.submitMessageWithModel(&message, null, .{});
-                    try std.testing.expect(accepted == .accepted);
-                    const observed = try storage.inspectSessionForTesting(accepted.accepted.session.slice());
-                    try std.testing.expectEqualStrings(workspace, observed.workspace.slice());
-                    try std.testing.expectEqualStrings("model-a", observed.model.slice());
-                } else {
-                    const refused = try storage.configure(&configure, .{});
-                    try std.testing.expect(refused == .rejected);
-                    try std.testing.expectEqual(protocol.ConfigurationRejection.missing_settings, refused.rejected.code);
-                    try std.testing.expectEqual(@as(u3, 0b010), refused.rejected.missing.?.bits);
-                    const replay = try storage.configure(&configure, .{});
-                    try std.testing.expect(replay == .rejected and replay.rejected.replayed);
-                    try std.testing.expectEqual(refused.rejected.code, replay.rejected.code);
-                    try std.testing.expectEqual(refused.rejected.missing.?.bits, replay.rejected.missing.?.bits);
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-                    try configure.key.set("supplied-workspace");
-                    configure.configuration.workspace.state = .value;
-                    try configure.configuration.workspace.value.set(workspace);
+                    try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
+                    const replay = storage.submitMessageWithModel(&message, null, .{});
+                    try std.testing.expect(replay == .accepted and replay.accepted.replayed);
+                    try std.testing.expectEqualStrings(accepted.accepted.session.slice(), replay.accepted.session.slice());
+                    break :message accepted.accepted.session;
+                } else configured: {
                     const accepted = try storage.configure(&configure, .{});
-                    try std.testing.expect(accepted == .accepted);
-                    const observed = try storage.inspectSessionForTesting(accepted.accepted.session.slice());
-                    try std.testing.expectEqualStrings(workspace, observed.workspace.slice());
-                }
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+                    try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
+                    const replay = try storage.configure(&configure, .{});
+                    try std.testing.expect(replay == .accepted and replay.accepted.replayed);
+                    try std.testing.expectEqualStrings(accepted.accepted.session.slice(), replay.accepted.session.slice());
+                    break :configured accepted.accepted.session;
+                };
+                const observed = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqualStrings("model-a", observed.model.slice());
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin", .{}));
             };
         }
     }.run);
@@ -2181,7 +2168,7 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
     }.run);
 }
 
-test "Session metadata is saved per revision, refused unless a flat object of strings, and carried by an agent's child" {
+test "Session metadata is saved per revision, refused unless a flat object of strings, and omitted by default on a child" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2226,16 +2213,17 @@ test "Session metadata is saved per revision, refused unless a flat object of st
             carried.configuration.parent.state = .value;
             try carried.configuration.parent.value.set(root.slice());
             const child = (try storage.configure(&carried, .{})).accepted.session;
-            try expectDigestAt(&storage, at, child.slice(), 1, moved);
+            try expectDigestAt(&storage, at, child.slice(), 1, null);
 
             var own: wire_request.ConfigureCommand = .{};
             try own.key.set("metadata-own-child");
             own.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");
             own.configuration.parent.state = .value;
             try own.configuration.parent.value.set(root.slice());
-            own.configuration.metadata.state = .explicit_null;
+            own.configuration.metadata = try testingBytesContent(&tmp, "own-child", map);
+            defer own.removeTemporaryContent(std.testing.io) catch unreachable;
             const bare = (try storage.configure(&own, .{})).accepted.session;
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND metadata_content_id IS NOT NULL", .{bare.slice()}));
+            try expectDigestAt(&storage, at, bare.slice(), 1, map);
 
             var cleared: wire_request.ConfigureCommand = .{};
             try cleared.key.set("metadata-cleared");
@@ -2298,6 +2286,66 @@ test "a created Session offers and loads only supported default tools" {
                     try std.testing.expectEqualStrings("bash,find_tools", receipt.loaded_tools.slice());
                 }
             }
+        }
+    }.run);
+}
+
+test "child grant bounds later edits independently of parent configuration" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var served: protocol.Served = .{};
+            try served.put(protocol.servedEntry(.codex, .chatgpt_device));
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var root = try completeConfiguration("grant-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            root.configuration.tools = try .of(&.{ "bash", "find_tools", "timer" });
+            root.configuration.loaded_tools = try .of(&.{"find_tools"});
+            const parent = (try storage.configure(&root, .{})).accepted.session;
+            var create: wire_request.ConfigureCommand = .{};
+            try create.key.set("grant-child");
+            create.configuration.parent.state = .value;
+            try create.configuration.parent.value.set(parent.slice());
+            create.configuration.model.state = .value;
+            try create.configuration.model.value.set("model-b");
+            create.configuration.tools = try .of(&.{ "bash", "find_tools" });
+            create.configuration.permission_mode.state = .value;
+            try create.configuration.permission_mode.value.set("ask");
+            const child = (try storage.configure(&create, .{})).accepted.session;
+            var change: wire_request.ConfigureCommand = .{};
+            try change.session.set(child.slice());
+            try change.key.set("grant-widen");
+            change.configuration.tools = try .of(&.{"timer"});
+            try std.testing.expectEqual(.tools_not_in_parent, (try storage.configure(&change, .{})).rejected.code);
+            try change.key.set("grant-bypass");
+            change.configuration.tools = .{};
+            change.configuration.permission_mode.state = .value;
+            try change.configuration.permission_mode.value.set("bypass");
+            try std.testing.expectEqual(.permission_mode_wider_than_parent, (try storage.configure(&change, .{})).rejected.code);
+            try change.key.set("grant-loaded");
+            change.configuration.permission_mode = .{};
+            change.configuration.loaded_tools = try .of(&.{"timer"});
+            try std.testing.expectEqual(.loaded_tools_not_in_tools, (try storage.configure(&change, .{})).rejected.code);
+            const initial = (try store_core.readSessionForTesting(&storage, child.slice())).?;
+            try std.testing.expectEqual(1, initial.revision);
+            try std.testing.expect(initial.loaded_tool_set_id == null);
+            try change.key.set("grant-parent-narrow");
+            try change.session.set(parent.slice());
+            change.configuration.loaded_tools = .{};
+            change.configuration.tools = try .of(&.{});
+            try std.testing.expect((try storage.configure(&change, .{})) == .accepted);
+            try change.key.set("grant-narrow");
+            try change.session.set(child.slice());
+            try std.testing.expect((try storage.configure(&change, .{})) == .accepted);
+            try change.key.set("grant-restore");
+            change.configuration.tools = create.configuration.tools;
+            try std.testing.expect((try storage.configure(&change, .{})) == .accepted);
+            const updated = try storage.inspectSessionForTesting(child.slice());
+            try expectToolSetNames(&storage, updated.tool_set_id, &.{ "bash", "find_tools" });
+            try std.testing.expectEqual(3, updated.revision);
         }
     }.run);
 }

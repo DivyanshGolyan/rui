@@ -434,7 +434,7 @@ test "child route refusal admission follows served outcomes and credential epoch
     }};
     const requests: []const child_model_choice.Request = &.{
         .{ .explicit = name },
-        .{ .inherited_or_preset = name },
+        .{ .preset = name },
         .{ .lookup = .{ .saved = name, .candidates = candidates } },
         .{ .lookup = .{ .saved = null, .candidates = candidates } },
     };
@@ -10883,7 +10883,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     const args = switch (case) {
         .message => try std.fmt.bufPrint(&buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{peer.slice()}),
         .message_unknown => "{\"id\":\"zzzzz9\",\"text\":\"hello\"}",
-        .start, .drained_birth => "{\"task\":\"help\",\"attached\":false}",
+        .start, .drained_birth => "{\"task\":\"help\",\"attached\":false,\"spec\":{\"model\":\"model-a\",\"connection\":\"codex\"}}",
         .start_lookup => "{\"task\":\"help\",\"attached\":false,\"spec\":{\"model\":\"model-a\"}}",
         .start_refused => "{\"task\":\"help\",\"attached\":false,\"preset\":\"absent\"}",
     };

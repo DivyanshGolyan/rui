@@ -69,6 +69,5 @@ pub const Positive = enum(u64) {
 
 pub const SessionHead = struct {
     ref: change_ring.Id,
-    workspace_key: Positive,
     next_position: Positive,
 };

@@ -382,10 +382,10 @@ test "a ring wrap owes resync and drops the dirty state it supersedes" {
 test "a catch-up emits only settled Session changes and resyncs when settled history is unavailable" {
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
-    touched.add(.{ .session = "k7m2qx".*, .workspace = 1 });
+    touched.add(.{ .session = "k7m2qx".* });
     ring.record(2, &touched, null);
     touched = .{};
-    touched.add(.{ .session = "a00000".*, .workspace = 1 });
+    touched.add(.{ .session = "a00000".* });
     ring.record(3, &touched, null);
     const view = try std.testing.allocator.create(change_ring.Ring.View);
     defer std.testing.allocator.destroy(view);

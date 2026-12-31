@@ -417,15 +417,12 @@ const written_tables = blk: {
             .name = "session",
             .columns = &.{
                 .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } }, .charset = "0123456789abcdefghjkmnpqrstvwxyz" },
-                workspace_column,
                 provider_column,
                 .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
                 label_column,
                 .{ .name = "created_at", .type = .int, .range = .{ .min = 1 }, .role = .clock },
                 .{ .name = "created_seq", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "birth_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
-                .{ .name = "workspace_key", .type = .int },
                 .{ .name = "parent_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "obligation_since", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 }, .role = .clock },
                 .{ .name = "creator_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("creator_ref IS NULL OR creator_ref<>session_ref", .{}) },
@@ -447,7 +444,6 @@ const written_tables = blk: {
             .primary_key = &.{"session_ref"},
             .uniques = &.{ &.{"created_seq"}, &.{"birth_id"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },
             .checks = &.{
-                r.of("workspace_key>0 AND workspace_key<=created_seq", .{}),
                 r.of("parent_ref IS NULL OR parent_ref<>session_ref", .{}),
                 r.of("(import_id IS NULL AND import_source_system IS NULL AND import_source_version IS NULL AND import_source_id IS NULL AND import_transcript_version IS NULL AND import_next_ordinal IS NULL AND import_sealed_at IS NULL) OR " ++
                     "(import_id IS NOT NULL AND import_source_system IS NOT NULL AND import_source_version IS NOT NULL AND import_source_id IS NOT NULL AND import_transcript_version IS NOT NULL AND import_next_ordinal IS NOT NULL)", .{}),
@@ -464,6 +460,17 @@ const written_tables = blk: {
                 .{ .name = "state", .rule = r.of("EXISTS(SELECT 1 FROM session_state h WHERE h.session_ref=session.session_ref)", .{}) },
                 .{ .name = "current_revision", .rule = r.of("EXISTS(SELECT 1 FROM session_revision v WHERE v.session_ref=session.session_ref AND v.revision=session.revision)", .{}) },
             },
+        },
+        .{
+            .name = "session_origin",
+            .columns = &.{
+                .{ .name = "birth_id", .type = .int, .range = .{ .min = 1 } },
+                workspace_column,
+                .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
+                .{ .name = "workspace_key", .type = .int, .range = .{ .min = 1 } },
+            },
+            .primary_key = &.{"birth_id"},
+            .foreign_keys = &.{references("birth_id", "session", &.{"birth_id"})},
         },
         .{
             .name = "session_model_choice",
@@ -1414,7 +1421,7 @@ const written_indexes = [_]Index{
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
     .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" } },
-    .{ .name = "session_workspace_list", .table = "session", .columns = &.{ "workspace_digest", "created_seq" } },
+    .{ .name = "session_workspace_list", .table = "session_origin", .columns = &.{ "workspace_digest", "birth_id" } },
     .{ .name = "session_creator", .table = "session", .columns = &.{ "creator_ref", "session_ref" } },
     .{ .name = "session_tab", .table = "session", .columns = &.{ "archive_seq", "created_seq" } },
     .{ .name = "turn_open", .table = "turn", .columns = &.{ "outcome_at", "session_ref", "turn_id" } },

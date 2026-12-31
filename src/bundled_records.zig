@@ -35,8 +35,8 @@ pub fn Catalog(comptime defs: type) type {
             "},\"additionalProperties\":false}";
 
         pub const start_agent_description = "Start another Rui agent on a task. It creates the agent's Session, gives it the task as its first Message and returns the agent's ID at once, before any answer. " ++
-            "An attached agent is your child: it works in your Workspace with your Bash environment, and stops when you are stopped or run out of context. A standalone agent has its own lifetime. Without a preset, omit spec.model and spec.connection to inherit your model and connection. " ++
-            "Use list_models to check models and presets. If unavailable, ask for the exact model or preset. If several connections serve a model, ask once which to use. Rui remembers the choice; ask before switching an unavailable choice. The spec may only narrow your own tools and permission mode. " ++
+            "An attached agent stops when you are stopped or run out of context. A standalone agent has its own lifetime. Supply spec.model or a preset that names a model. Other omitted settings use independent defaults. " ++
+            "Use list_models to check models and presets. If unavailable, ask for the exact model or preset. If several connections serve a model, ask once which to use. Rui remembers the choice. Ask before switching an unavailable choice. The spec may only narrow your own tools and permission mode. " ++
             "An attached agent's final answer arrives as a Message that starts your next turn. A standalone agent's answer stays in its own Session, so ask it in the task to reply with message_agent. Either way, end your turn instead of waiting.";
         pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
             std.fmt.comptimePrint("\"task\":{{\"type\":\"string\",\"description\":\"The agent's first Message: nonempty UTF-8, at most {d} bytes.\"}},", .{defs.message_agent_max_text_bytes}) ++

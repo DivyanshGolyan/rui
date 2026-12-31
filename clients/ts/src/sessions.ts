@@ -61,7 +61,7 @@ export interface SessionSpec {
 	compactAt?: number | null;
 	/** Compact by asking the model for a summary under these instructions; `null` compacts the provider's way. */
 	compactionInstructions?: string | null;
-	/** The app's own flat object of strings, sent as `dev.rui/sessionMetadata` on every MCP call. An agent's child carries its parent's. */
+	/** The app's own flat object of strings, sent as `dev.rui/sessionMetadata` on every MCP call. */
 	metadata?: Record<string, string> | null;
 	/** Soft creation preferences, used when no stronger setting applies. */
 	preferences?: { reasoningEffort?: NonNullable<SessionEffort>; permissionMode?: "ask" | "bypass" };
@@ -81,10 +81,9 @@ export type SessionCreate = CreationSettings & (
 	| { workspace: string; parent?: never }
 	| { preset: string; parent?: never }
 	| {
-		/** Create an attached child, inheriting provider, Workspace and Bash environment. */
+		/** Create an attached child within the parent's tool and permission limits. */
 		parent: string;
 		workspace?: never;
-		connection?: never;
 		appTools?: never;
 	}
 );

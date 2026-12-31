@@ -100,14 +100,8 @@ fn matchingNamesSql(comptime set_column: []const u8, comptime filter: []const u8
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ filter ++ " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
 }
 
-pub fn hostShadowsSql(comptime alias: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM store host_s JOIN tool_set_member host_m ON host_m.tool_set_id=host_s.host_tool_set_id " ++
-        "JOIN tool_record host_t ON host_t.tool_record_id=host_m.tool_record_id WHERE host_s.slot=1 AND host_t.name=" ++ alias ++ ".name)";
-}
-
 pub const max_names_bytes = tool_name.max_names_bytes;
 pub const max_offered_names_bytes = tool_name.max_offered_names_bytes;
-pub const max_app_names_bytes = tool_name.max_app_names_bytes;
 
 const insert_selected_member = rsql.Write(.{
     .loop_debt = true,
@@ -623,8 +617,11 @@ pub const Selection = struct {
     }
 };
 
+pub const child_mode = 2;
+pub const child_mode_sql = std.fmt.comptimePrint("{d}", .{child_mode});
+
 pub fn modeSql(comptime session: []const u8) []const u8 {
-    return "(CASE WHEN " ++ session ++ ".follow_defaults=1 THEN CASE WHEN " ++ session ++ ".app_lane=" ++ session ++ ".session_ref THEN 1 ELSE 2 END ELSE 0 END)";
+    return "(CASE WHEN " ++ session ++ ".app_lane<>" ++ session ++ ".session_ref THEN " ++ child_mode_sql ++ " WHEN " ++ session ++ ".follow_defaults=1 THEN 1 ELSE 0 END)";
 }
 
 fn productNames(comptime profile: *const command_input.ToolsField) []const u8 {
@@ -667,7 +664,7 @@ fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []cons
 }
 
 pub fn effectiveSql(comptime record: []const u8, comptime saved: []const u8, comptime host: []const u8, comptime mode: []const u8) []const u8 {
-    return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(&retained_defaults) ++ ")) OR " ++
+    return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "<>1 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(&retained_defaults) ++ ")) OR " ++
         "(member.tool_set_id=" ++ host ++ " AND " ++ mode ++ "=1 AND " ++ record ++ ".owner IN ('rui','provider') AND " ++ record ++ ".name IN " ++ productNames(defaults.unconditional_tools) ++ " AND " ++ absentSql(record, saved) ++ "))";
 }
 
@@ -936,27 +933,6 @@ fn appMembers(comptime frozen: bool) type {
 
 const lane_app_members = appMembers(false);
 
-pub fn offeredAppNamesTo(view: *const tool_record.HostToolSet, parent_names: []const u8, out: *Bounded(max_app_names_bytes)) void {
-    var narrowed = false;
-    for (view.apps) |*app| {
-        if (!view.hasHost(app.name) and listsName(parent_names, app.name)) narrowed = true;
-    }
-    var buffer: [max_app_names_bytes]u8 = undefined;
-    var length: usize = 0;
-    for (view.apps) |*app| {
-        if (view.hasHost(app.name)) continue;
-        if (narrowed and !listsName(parent_names, app.name)) continue;
-        if (length != 0) {
-            buffer[length] = ',';
-            length += 1;
-        }
-        @memcpy(buffer[length..][0..app.name.len], app.name);
-        length += app.name.len;
-    }
-    out.* = .{};
-    out.set(buffer[0..length]) catch unreachable;
-}
-
 pub const LaneApps = struct {
     set: u64 = 0,
     count: usize = 0,
@@ -1091,12 +1067,6 @@ pub const Interning = struct {
         return id;
     }
 };
-
-fn listsName(list: []const u8, name: []const u8) bool {
-    var names = std.mem.tokenizeAny(u8, list, ", ");
-    while (names.next()) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
-    return false;
-}
 
 const SelectedMemberRecorder = struct {
     const Row = struct { set: u64, ordinal: u64, source: u64, name: []const u8, app: u64 };

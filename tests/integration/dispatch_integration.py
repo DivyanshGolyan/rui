@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from http import HTTPStatus
 
 import bash_fixture
 import host_process
@@ -942,7 +943,7 @@ def failure_correlation_cases(state, processes, endpoints, selected="all"):
     for label, status, schema, code, request_id in (
         (*variant, request_id)
         for variant in (
-            ("rejected", 200, {"type": "object"}, "unsupported_output_schema"),
+            ("rejected", HTTPStatus.OK, {"type": "object"}, "unsupported_output_schema"),
             ("correlated", 401, None, "provider_http_401"),
             ("exhausted", 503, None, "retry_exhausted"),
         )

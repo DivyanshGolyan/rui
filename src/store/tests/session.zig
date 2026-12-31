@@ -170,8 +170,6 @@ const SessionInsert = struct {
         if (ran != 1) return b.then;
         const creation: configuration_domain.Creation = .{
             .birth = .{ .ref = b.ref.*, .seq = try r.identity(.birth_id) },
-            .workspace_key = b.current.workspace_key,
-            .workspace_digest = store_core.workspaceDigest(b.current.workspace.slice()),
             .settings = b.current,
             .parent = null,
             .creator = null,

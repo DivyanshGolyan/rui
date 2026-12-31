@@ -221,7 +221,7 @@ pub const FindTools = struct {
     }
 
     fn discoverySet(t: *const FindTools) u64 {
-        if (!(t.current.discover_mcp orelse false)) return 0;
+        if (t.current.tool_mode == tool_set.child_mode or !(t.current.discover_mcp orelse false)) return 0;
         return if (t.catalog.host_tool_set_id) |id| id.get() else 0;
     }
 
@@ -433,7 +433,7 @@ pub const FindTools = struct {
         const sets = try t.input.arena.create(configuration.ToolSets);
         sets.* = .{
             .set = configured_set,
-            .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set,
+            .loaded = if (t.loadedIntent() == null or (t.current.tool_mode != 1 and selected_set == configured_set)) null else selected_set,
         };
         const applied = try t.input.arena.create(configuration.Applied);
         applied.* = .{

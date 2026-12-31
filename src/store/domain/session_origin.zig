@@ -1,0 +1,29 @@
+const rsql = @import("../rsql.zig");
+
+pub fn pathForBirth(comptime birth: []const u8) []const u8 {
+    return "coalesce((SELECT origin.workspace FROM session_origin origin WHERE origin.birth_id=" ++ birth ++ "),'')";
+}
+
+pub fn pathForReference(comptime reference: []const u8) []const u8 {
+    return pathForBirth("(SELECT original.birth_id FROM session original WHERE original.session_ref=" ++ reference ++ ")");
+}
+
+pub const workspace_key = rsql.Read(.{
+    .sql = "SELECT workspace_key FROM session_origin WHERE workspace_digest=?1 AND workspace=?2 ORDER BY birth_id LIMIT 1",
+    .Args = struct { digest: [32]u8, workspace: []const u8 },
+    .Row = struct { workspace_key: rsql.Positive },
+    .cardinality = .optional,
+});
+
+pub const insert = rsql.Write(.{
+    .sql = "INSERT INTO session_origin(birth_id,workspace,workspace_digest,workspace_key) VALUES(?1,?2,?3,?4)",
+    .Args = struct { birth_id: u64, workspace: []const u8, digest: [32]u8, workspace_key: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub const existing = rsql.Read(.{
+    .sql = "SELECT o.workspace_digest,o.workspace,o.workspace_key FROM session s JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = @import("creation.zig").Origin,
+    .cardinality = .optional,
+});

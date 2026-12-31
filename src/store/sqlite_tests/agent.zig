@@ -447,7 +447,7 @@ test "child creation inherits ordered parent tools and permission across scans" 
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT loaded_tool_set_id IS NULL FROM head_settings session WHERE session_ref=?1", .{inherited_empty.slice()}));
 }
 
-test "a start_agent call creates its agent where its caller works, with the task from the caller, and may only narrow" {
+test "a start_agent call creates a pathless agent with the supplied task and may only narrow" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -489,7 +489,7 @@ test "a start_agent call creates its agent where its caller works, with the task
     try std.testing.expectEqual(command_domain.AgentStart.failed, try storage.startAgent(bypass.binding, caller.slice(), "run freely", true, &spec, null, .{}));
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
 
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref<>?1 AND workspace=?2 AND provider=(SELECT provider FROM session WHERE session_ref=?1)", .{ caller.slice(), workspace }));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session s WHERE s.session_ref<>?1 AND NOT EXISTS(SELECT 1 FROM session_origin o WHERE o.birth_id=s.birth_id) AND s.provider='codex'", .{caller.slice()}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1", .{caller.slice()}));
     {
         var used = std.atomic.Value(u64).init(0);

@@ -241,7 +241,7 @@ test "a scoped list refresh delivers the other chats when one chat's workspace m
     var key: [32]u8 = undefined;
     var message: [32]u8 = undefined;
     for (ids[1..], 0..) |*id, index| try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&key, "moved-input-{d}", .{index}), try std.fmt.bufPrint(&message, "moved-message-{d}", .{index}), id.slice(), "q");
-    try damage(&storage, "UPDATE session SET workspace='/elsewhere' WHERE session_ref=?1", .{ids[1].slice()});
+    try damage(&storage, "UPDATE session_origin SET workspace='/elsewhere' WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{ids[1].slice()});
     const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
     try expectListed(&after, &ids);
 }
@@ -258,7 +258,7 @@ test "a scoped list refresh answers in full when the folder's only chat moved ou
     const before = try readScopedPage(&storage, &tmp, path, .{});
     try std.testing.expectEqual(1, before.count);
     try submitTestMessage(&storage, &tmp, "only-input", "only-message", id.slice(), "q");
-    try damage(&storage, "UPDATE session SET workspace='/elsewhere' WHERE session_ref=?1", .{id.slice()});
+    try damage(&storage, "UPDATE session_origin SET workspace='/elsewhere' WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{id.slice()});
     const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
     try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
     try std.testing.expectEqual(0, after.count);
@@ -316,7 +316,7 @@ test "a list refresh in one workspace answers in full when the workspace key is 
     const there = (try storage.configure(&command, .{})).accepted.session;
     const before = try readScopedPage(&storage, &tmp, path, .{});
     const wrong_key = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{there.slice()});
-    try damage(&storage, "UPDATE session SET workspace_key=?2 WHERE session_ref=?1", .{ here.slice(), wrong_key });
+    try damage(&storage, "UPDATE session_origin SET workspace_key=?2 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{ here.slice(), wrong_key });
     const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
     try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
     try std.testing.expectEqual(1, after.count);
@@ -332,7 +332,7 @@ test "a list refresh in one workspace answers in full when the workspace key is 
     const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
     const ids = try threeChats(&storage, &tmp);
     const before = try readScopedPage(&storage, &tmp, path, .{});
-    try damage(&storage, "UPDATE session SET workspace_key=0 WHERE session_ref=?1", .{ids[0].slice()});
+    try damage(&storage, "UPDATE session_origin SET workspace_key=0 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{ids[0].slice()});
     const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
     try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
     try std.testing.expectEqual(chats, after.count);

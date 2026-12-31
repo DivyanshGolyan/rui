@@ -70,6 +70,9 @@ test("the Host accepts connection-only switches within and across API formats", 
 		store: { sqlite: { dir: join(root, "store") } }, providers: {}, connections, execution: { paused: true },
 	}, { binary: binary ?? "rui" });
 	const session = await rui.sessions.create({ workspace: root, connection: "first", model: "model-a", tools: [] }, { idempotencyKey: "root" });
+	await assert.rejects(rui.sessions.create({ parent: session.id, model: "model-a", tools: [] }, { idempotencyKey: "ambiguous" }),
+		{ code: "missing_settings", missing: ["connection"] });
+	const child = await rui.sessions.create({ parent: session.id, connection: "second", model: "model-a", tools: [] }, { idempotencyKey: "child" });
 	await session.update({ connection: "second" });
 	await session.update({ connection: "other" });
 	const report = JSON.parse((await rui.call("/v1/inspect-session", JSON.stringify({
@@ -77,4 +80,8 @@ test("the Host accepts connection-only switches within and across API formats", 
 	}))).toString("utf8"));
 	assert.equal(report.session.connection, "other");
 	assert.equal(report.session.model, "model-a");
+	const childReport = JSON.parse((await rui.call("/v1/inspect-session", JSON.stringify({
+		version: WIRE_VERSION, kind: "inspect_session", store: rui.hostInfo?.store, session: child.id,
+	}))).toString("utf8"));
+	assert.equal(childReport.session.connection, "second");
 });

@@ -267,15 +267,15 @@ test "a Workspace is matched by its digest and then its text" {
     {
         var sql: [160]u8 = undefined;
         const forged = std.fmt.bytesToHex(store_core.workspaceDigest(other_workspace), .lower);
-        try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE session SET workspace_digest=x'{s}'", .{&forged}, 0));
+        try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE session_origin SET workspace_digest=x'{s}'", .{&forged}, 0));
     }
     var other_command = try completeConfiguration("digest-other", "", other_workspace, "model");
     const other = (try storage.configure(&other_command, .{})).accepted.session;
 
-    const first_key = try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{first.slice()});
-    try std.testing.expectEqual(first_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{sibling.slice()}));
+    const first_key = try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{first.slice()});
+    try std.testing.expectEqual(first_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{sibling.slice()}));
     try std.testing.expectEqual(first_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{first.slice()}));
-    const other_key = try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{other.slice()});
+    const other_key = try store_testing.sqlite_only.queryU64(&storage, "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{other.slice()});
     try std.testing.expectEqual(other_key, try store_testing.sqlite_only.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{other.slice()}));
     try std.testing.expect(other_key != first_key);
 

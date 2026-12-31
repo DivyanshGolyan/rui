@@ -1,13 +1,13 @@
 const std = @import("std");
 const command_input = @import("command_input.zig");
 
-pub const MetadataAction = enum(u2) { preserve, import_requested, clear, inherit_parent };
+pub const MetadataAction = enum(u2) { preserve, import_requested, clear };
 
-pub fn metadataAction(created: bool, inherits_parent: bool, requested: command_input.FieldState) MetadataAction {
+pub fn metadataAction(created: bool, requested: command_input.FieldState) MetadataAction {
     return switch (requested) {
         .value => .import_requested,
         .explicit_null => .clear,
-        .omitted => if (!created) .preserve else if (inherits_parent) .inherit_parent else .clear,
+        .omitted => if (created) .clear else .preserve,
     };
 }
 
@@ -44,22 +44,12 @@ pub fn toolSetWrites(comptime Loaded: type, facts: ToolSetFacts, selected: ?Load
     };
 }
 
-test "a created child with no metadata of its own inherits its parent's, and every other request keeps, imports or clears" {
-    const rows = [_]struct { bool, bool, command_input.FieldState, MetadataAction }{
-        .{ true, true, .omitted, .inherit_parent },
-        .{ true, false, .omitted, .clear },
-        .{ false, false, .omitted, .preserve },
-        .{ false, true, .omitted, .preserve },
-        .{ true, true, .explicit_null, .clear },
-        .{ true, false, .explicit_null, .clear },
-        .{ false, false, .explicit_null, .clear },
-        .{ false, true, .explicit_null, .clear },
-        .{ true, true, .value, .import_requested },
-        .{ true, false, .value, .import_requested },
-        .{ false, false, .value, .import_requested },
-        .{ false, true, .value, .import_requested },
-    };
-    for (rows) |row| try std.testing.expectEqual(row[3], metadataAction(row[0], row[1], row[2]));
+test "omitted metadata starts empty on creation and preserves the existing value on edit" {
+    for ([_]bool{ false, true }) |created| {
+        try std.testing.expectEqual(if (created) MetadataAction.clear else .preserve, metadataAction(created, .omitted));
+        try std.testing.expectEqual(.clear, metadataAction(created, .explicit_null));
+        try std.testing.expectEqual(.import_requested, metadataAction(created, .value));
+    }
 }
 
 test "a configuration writes its tool sets over the declared or lane apps, and clears its loaded set when it names tools without a loaded selection" {

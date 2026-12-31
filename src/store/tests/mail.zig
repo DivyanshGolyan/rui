@@ -796,7 +796,7 @@ test "Session mail Message answers occupied keys, failed skill and unavailable r
                 switch (reason) {
                     .occupied => try testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, two.slice(), testing.Blob{ .bytes = &digest("taken") } }),
                     .missing_state => try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{two.slice()}),
-                    .replaced => try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{two.slice()}),
+                    .replaced => try fixtures.replaceSessionBirth(&storage, two.slice()),
                     .skill => {},
                 }
                 try hop(&storage, one.slice(), two.slice(), &tree, true);
@@ -838,7 +838,7 @@ test "Session mail approval survives origin replacement and positions history wi
             try hop(&storage, parent.slice(), root.slice(), &tree, false);
             try fixtures.settleTwoActionsForTesting(&storage, &tmp, binding, "approvals");
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='approval'", .{}));
-            try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{child.slice()});
+            try fixtures.replaceSessionBirth(&storage, child.slice());
             for (0..2) |_| {
                 try hop(&storage, child.slice(), parent.slice(), &tree, true);
                 try hop(&storage, child.slice(), parent.slice(), &tree, false);
@@ -1323,6 +1323,8 @@ const Creator = struct {
         self.binding = action.binding;
         self.start_spec = try self.arena.allocator().create(wire_request.Configuration);
         self.start_spec.* = .{};
+        self.start_spec.provider.state = .value;
+        try self.start_spec.provider.value.set("codex");
         self.start_spec.model.state = .value;
         try self.start_spec.model.value.set("model-a");
     }
@@ -2092,7 +2094,7 @@ test "store.mysql cross home guarded peer delivery refuses a replaced birth or f
         const two = try testing.configureTestSessionHomedOn(&db, 1 - db.bindToRef(one.slice()).index, 2, "peer-two");
         const binding = try fixtures.proposeMessageAgent(&db, &tmp, one.slice(), two.slice(), "hello");
         try std.testing.expect((try db.postAgentMessage(binding, two.slice(), "hello", .{})) == .queued);
-        if (replace) try testing.exec(&db, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{two.slice()});
+        if (replace) try fixtures.replaceSessionBirth(&db, two.slice());
         var homes: Independent = .{};
         homes.attach(&db);
         {

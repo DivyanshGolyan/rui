@@ -271,7 +271,7 @@ test "each argument type is written as its literal" {
             .flag = true,
             .tag = .second_tag,
             .digest = .{ 0xab, 0x01 },
-            .head = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(2) },
+            .head = .{ .ref = "abc123".*, .next_position = .of(2) },
             .label = label,
             .missing = null,
         },

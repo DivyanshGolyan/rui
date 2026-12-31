@@ -409,7 +409,7 @@ test "measurement Store can force a smaller SQLite cache without changing produc
 
 test "a damaged chat neither stops the Store opening nor hides a healthy chat that sorts after a page of them" {
     const damages = [_][]const [:0]const u8{
-        &.{"UPDATE session SET workspace_key=0 WHERE session_ref<>?1"},
+        &.{"UPDATE session_state SET next_position=0 WHERE session_ref<>?1"},
         &.{"UPDATE session_state SET context='damaged' WHERE session_ref<>?1"},
         &.{ "UPDATE session SET session_ref=session_ref||'0' WHERE session_ref<>?1", "UPDATE session_state SET session_ref=session_ref||'0' WHERE session_ref<>?1" },
         &.{

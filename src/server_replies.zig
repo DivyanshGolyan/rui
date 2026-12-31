@@ -2204,7 +2204,6 @@ fn inheritEnvironment(case: *const store_module.testing.Case) !void {
     var child: wire_request.ConfigureCommand = .{};
     child.configuration = (try store_module.testingCompleteConfiguration("unused", "", root, "model-a")).configuration;
     child.configuration.workspace.state = .omitted;
-    child.configuration.provider.state = .omitted;
     child.configuration.tools = try .of(&.{"bash"});
     try child.configuration.permission_mode.value.set("ask");
     child.configuration.parent.state = .value;
@@ -2252,10 +2251,24 @@ fn inheritEnvironment(case: *const store_module.testing.Case) !void {
         try std.testing.expectEqualStrings("A=1\x00", retained);
         try key.set(try std.fmt.bufPrint(&buffer, "env-refused-{s}", .{@tagName(kind)}));
         const configuration = if (kind == .configure) &request.configure.configuration else &request.message.configuration.?;
-        configuration.provider.state = .value;
-        try configuration.provider.value.set("codex");
+        configuration.tools = try .of(&.{"timer"});
         _, const refusal = try testing_parts.mutation(&replies, &request, null, target);
-        try std.testing.expectEqualStrings("parent_provider_forbidden", refusal.result.rejected.slice());
+        try std.testing.expectEqualStrings("tools_not_in_parent", refusal.result.rejected.slice());
+        configuration.parent = .{};
+        configuration.tools = .{};
+        for ([_]u3{ 0b010, 0b111 }) |mask| {
+            if (mask == 0b111) {
+                configuration.provider = .{};
+                configuration.model = .{};
+            }
+            try key.set(try std.fmt.bufPrint(&buffer, "legacy-missing-{s}-{d}", .{ @tagName(kind), mask }));
+            for ([_]bool{ false, true }) |replayed| {
+                _, const missing = try testing_parts.mutation(&replies, &request, null, target);
+                try std.testing.expectEqualStrings("missing_settings", missing.result.rejected.slice());
+                try std.testing.expectEqual(mask, missing.missing.?.bits);
+                try std.testing.expectEqual(replayed, missing.replayed);
+            }
+        }
         try std.testing.expectEqual(count, environments.len);
     }
 }
