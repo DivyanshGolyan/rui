@@ -440,10 +440,10 @@ test "MCP find_tools expands loaded intent without losing or inventing unavailab
     }.run);
 }
 
-test "MCP find_tools discovers live additions only under inherited or root defaults" {
+test "MCP find_tools discovers live additions under root defaults and respects a child grant" {
     try testing.forEachEngine(struct {
         fn run(engine: *testing.Case) !void {
-            const Scenario = enum { fresh, existing, partial, restricted, reconfigured, inherited, narrowed, restricted_parent };
+            const Scenario = enum { fresh, existing, partial, restricted, reconfigured, child_default, granted_child, narrowed, restricted_parent };
             for (std.enums.values(Scenario)) |scenario| {
                 errdefer std.debug.print("MCP discovery {s}\n", .{@tagName(scenario)});
                 var tmp = std.testing.tmpDir(.{});
@@ -468,7 +468,8 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 testing.sortHostToolRecords(rows);
                 const full = hostToolSet(rows, try alloc.alloc([32]u8, rows.len));
                 var storage: store.Store = undefined;
-                try testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = if (scenario == .fresh) &full else &tools.built_in_tool_set });
+                const initially_installed = scenario == .fresh or scenario == .granted_child;
+                try testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = if (initially_installed) &full else &tools.built_in_tool_set });
                 defer storage.close() catch unreachable;
                 var cwd: [protocol.max_workspace_bytes]u8 = undefined;
                 var config = try testing.completeConfiguration("discover-create", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
@@ -486,12 +487,12 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                     try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                 }
                 switch (scenario) {
-                    .inherited, .restricted_parent, .narrowed => session = try startChild(&storage, &tmp, session, if (scenario == .narrowed) &.{"find_tools"} else null),
+                    .child_default, .granted_child, .restricted_parent, .narrowed => session = try startChild(&storage, &tmp, session, if (scenario == .narrowed) &.{"find_tools"} else null),
                     else => try testing.submitTestMessage(&storage, &tmp, "discover-start", "discover-start", session.slice(), "find"),
                 }
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_a"));
-                if (scenario != .fresh) try store.opening.saveHostToolSet(&storage, &full);
+                if (!initially_installed) try store.opening.saveHostToolSet(&storage, &full);
                 try store.settleCallsForTesting(&storage, &tmp, model, "discover-call", &.{.{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"fetch_a FETCH.PAGE\\\"}", .decoded_arguments = "{\"words\":\"fetch_a FETCH.PAGE\"}" }});
                 const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                 const found = try @import("find_tools.zig").read(&storage, arena.allocator(), &input);
@@ -499,7 +500,7 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 try @import("find_tools.zig").settle(&storage, &input, &found, null, search.allocator(), .{});
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const permitted = switch (scenario) {
-                    .fresh, .existing, .partial, .inherited => true,
+                    .fresh, .existing, .partial, .granted_child => true,
                     else => false,
                 };
                 try std.testing.expectEqual(permitted, try member(&storage, session.slice(), "fetch_a"));

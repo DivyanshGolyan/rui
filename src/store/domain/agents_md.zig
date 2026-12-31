@@ -1,4 +1,3 @@
-const legacy = @import("session_origin.zig");
 const std = @import("std");
 const content_string = @import("../../content_string.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -28,7 +27,7 @@ pub fn directoryDigest(directory: []const u8) [32]u8 {
 
 pub const workspace = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT coalesce(origin.workspace,'') AS workspace FROM session s LEFT JOIN session_origin origin ON origin.birth_id=s.birth_id WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { workspace: *Bounded(workspace_path.max_bytes) },
     .cardinality = .optional,
