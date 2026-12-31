@@ -1421,7 +1421,7 @@ pub const Creation = struct {
         insertSession(a, session, creation, sequence);
         if (creation.origin) |origin| {
             if (origin.workspace_key == 0 or origin.workspace_key > sequence.value) return error.CorruptStore;
-            a.write(session_origin.insert, .{ .birth_id = creation.birth.seq, .workspace = origin.workspace.slice(), .digest = origin.workspace_digest, .workspace_key = origin.workspace_key });
+            a.write(session_origin.insert, .{ .birth_id = creation.birth.seq, .created_seq = sequence.value, .workspace = origin.workspace.slice(), .digest = origin.workspace_digest, .workspace_key = origin.workspace_key });
         }
         writeCompactionChoice(a, session, null, creation.compaction_choice);
         if (creation.catalog) |*entry| try entry.insert(a, session, 1);

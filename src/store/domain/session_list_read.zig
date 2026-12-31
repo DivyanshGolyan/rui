@@ -87,9 +87,9 @@ pub const list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-const workspace_list_page = rsql.Read(.{
-    .sql = "SELECT session.created_seq,session.session_ref FROM session_origin o @index(session_workspace_list) JOIN session ON session.birth_id=o.birth_id " ++
-        "WHERE o.workspace_digest=?2 AND o.workspace=?3 AND session.created_seq>0 AND session.created_seq<=?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
+pub const workspace_list_page = rsql.Read(.{
+    .sql = "SELECT @ordered o.created_seq,session.session_ref FROM session_origin o @index(session_workspace_list) JOIN session ON session.birth_id=o.birth_id AND session.created_seq=o.created_seq " ++
+        "WHERE o.workspace_digest=?2 AND o.workspace=?3 AND o.created_seq>0 AND o.created_seq<=?1" ++ archive_membership.filterSql("session", "?4") ++ " ORDER BY o.created_seq DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{list_limit}),
     .Args = struct { newest: u64, digest: [32]u8, workspace: []const u8, archive: session_archive.Filter },
     .Row = ListPage.Row,
     .cardinality = .each,
@@ -98,7 +98,7 @@ const workspace_list_page = rsql.Read(.{
 const workspace_key = rsql.Read(.{
     .sql = "SELECT o.workspace_key,EXISTS(SELECT 1 FROM session s JOIN session_origin initial ON initial.birth_id=s.birth_id " ++
         "WHERE s.created_seq=o.workspace_key AND initial.workspace_key=o.workspace_key AND initial.workspace_digest=?1 AND initial.workspace=?2) AS valid " ++
-        "FROM session_origin o @index(session_workspace_list) WHERE o.workspace_digest=?1 AND o.workspace=?2 ORDER BY o.birth_id LIMIT 1",
+        "FROM session_origin o @index(session_workspace_list) WHERE o.workspace_digest=?1 AND o.workspace=?2 ORDER BY o.created_seq LIMIT 1",
     .Args = struct { digest: [32]u8, workspace: []const u8 },
     .Row = struct { workspace_key: rsql.Positive, valid: bool },
     .cardinality = .each,

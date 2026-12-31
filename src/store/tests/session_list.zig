@@ -2360,3 +2360,80 @@ test "one pending approval stays bounded after background publications" {
         }
     }.run);
 }
+
+test "scoped pages seek by publication even when births run backwards" {
+    const Check = struct {
+        const Page = session_list_read_domain.workspace_list_page;
+        const sqlite = @import("../sqlite.zig");
+        const c = sqlite.c;
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]u64{ 64, 4096 }) |size| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                try store_testing.exec(&storage, "INSERT INTO session(session_ref,provider,revision,created_at,created_seq,birth_id) " ++
+                    "WITH RECURSIVE digits(d) AS (SELECT 0 UNION ALL SELECT d+1 FROM digits WHERE d<63), series(n) AS (SELECT a.d*64+b.d+1 FROM digits a CROSS JOIN digits b) " ++
+                    "SELECT 100000+n,'codex',1,1,n,?1+1-n FROM series WHERE n<=?1", .{size});
+                const stride = size / 32;
+                const dense = store_core.workspaceDigest("/dense");
+                const sparse = store_core.workspaceDigest("/sparse");
+                try store_testing.exec(&storage, "INSERT INTO session_origin(birth_id,created_seq,workspace,workspace_digest,workspace_key) " ++
+                    "SELECT birth_id,created_seq,CASE WHEN created_seq%?1=0 THEN '/sparse' ELSE '/dense' END,CASE WHEN created_seq%?1=0 THEN ?2 ELSE ?3 END,CASE WHEN created_seq%?1=0 THEN ?1 ELSE 1 END FROM session", .{ stride, store_testing.Blob{ .bytes = &sparse }, store_testing.Blob{ .bytes = &dense } });
+                for ([_]bool{ false, true }) |rare| {
+                    for ([_]u64{ std.math.maxInt(i64), size / 2 }) |newest| {
+                        const args: Page.Args = .{ .newest = newest, .digest = if (rare) sparse else dense, .workspace = if (rare) "/sparse" else "/dense", .archive = .active };
+                        const keyed = try seekPlan(case, &storage, args);
+                        const entry = try store_core.enterFixture(storage.testingLane(), .none);
+                        defer entry.release();
+                        var reader: reads_domain.ReadAccess = .open(&entry);
+                        defer reader.deinit();
+                        var counter: store_testing.ReadWork = .{};
+                        try counter.begin(case, &storage);
+                        defer counter.cancel();
+                        var page: @FieldType(session_list_read_domain.Scratch, "page") = .{};
+                        reader.readEach(Page, args, protocol.session_list_page_size + 1, &page);
+                        try reader.run();
+                        const work = try counter.finish();
+                        const limit: u64 = if (case.engine == .sqlite) 500 else 24;
+                        errdefer std.debug.print("{s} size={d} {s} newest={d} seek={} work={d}\n", .{ @tagName(case.engine), size, args.workspace, newest, keyed, work });
+                        try std.testing.expect(keyed);
+                        try std.testing.expect(work > 0 and work <= limit);
+                        try std.testing.expect(page.more);
+                        try std.testing.expectEqual(page.refs.len, page.count);
+                        var expected = @min(size, newest);
+                        for (page.refs) |ref| {
+                            while ((expected % stride == 0) != rare) expected -= 1;
+                            try std.testing.expectEqual(100000 + expected, try std.fmt.parseInt(u64, &ref, 10));
+                            expected -= 1;
+                        }
+                        try std.testing.expectEqual(expected + 1, page.last);
+                    }
+                }
+            }
+        }
+
+        fn seekPlan(case: *store_testing.Case, storage: *Store, args: Page.Args) !bool {
+            if (case.engine == .mysql) {
+                var buffer: [8192]u8 = undefined;
+                const plan = try @import("../mysql_testing.zig").planStatement(storage, Page, .{ args.newest, store_testing.Blob{ .bytes = &args.digest }, args.workspace, args.archive }, &buffer);
+                return std.mem.indexOf(u8, plan, "Index range scan on o using session_workspace_list") != null and
+                    std.mem.indexOf(u8, plan, "0 < created_seq") != null and
+                    std.mem.indexOf(u8, plan, "Sort:") == null;
+            }
+            const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ Page.sql);
+            defer _ = c.sqlite3_finalize(statement);
+            try sqlite.bindArgs(statement, Page, &args, 0);
+            var range = false;
+            while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
+                const detail = std.mem.span(c.sqlite3_column_text(statement, 3));
+                if (std.mem.indexOf(u8, detail, "TEMP B-TREE") != null) return false;
+                if (std.mem.indexOf(u8, detail, "session_workspace_list (workspace_digest=? AND created_seq>? AND created_seq<?)") != null) range = true;
+            }
+            return range;
+        }
+    };
+    try store_testing.forEachEngine(Check.run);
+}

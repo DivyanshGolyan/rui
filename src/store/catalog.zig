@@ -465,6 +465,7 @@ const written_tables = blk: {
             .name = "session_origin",
             .columns = &.{
                 .{ .name = "birth_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "created_seq", .type = .int, .range = .{ .min = 1 } },
                 workspace_column,
                 .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "workspace_key", .type = .int, .range = .{ .min = 1 } },
@@ -1421,7 +1422,7 @@ const written_indexes = [_]Index{
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
     .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" } },
-    .{ .name = "session_workspace_list", .table = "session_origin", .columns = &.{ "workspace_digest", "birth_id" } },
+    .{ .name = "session_workspace_list", .table = "session_origin", .columns = &.{ "workspace_digest", "created_seq" } },
     .{ .name = "session_creator", .table = "session", .columns = &.{ "creator_ref", "session_ref" } },
     .{ .name = "session_tab", .table = "session", .columns = &.{ "archive_seq", "created_seq" } },
     .{ .name = "turn_open", .table = "turn", .columns = &.{ "outcome_at", "session_ref", "turn_id" } },
