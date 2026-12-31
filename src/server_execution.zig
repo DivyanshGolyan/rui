@@ -10852,7 +10852,7 @@ const AgentTools = struct {
     }
 };
 
-const AgentCase = enum { message, message_unknown, start, start_lookup, start_refused, drained_birth };
+const AgentCase = enum { message, message_unknown, start, start_lookup, fork_attached, fork_standalone, start_refused, drained_birth };
 
 fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) !void {
     const testing = store_module.testing;
@@ -10873,7 +10873,17 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     config.configuration.tools = try .of(&.{name});
     config.configuration.permission_mode.state = .value;
     try config.configuration.permission_mode.value.set("bypass");
-    const session = (try storage.configure(&config, .{})).accepted.session;
+    const root = (try storage.configure(&config, .{})).accepted.session;
+    const forked = case == .fork_attached or case == .fork_standalone;
+    const session = if (forked) try @TypeOf(root).from(&try testing.forkWhole(&storage, root.slice(), null, 1)) else root;
+    const skills = @import("skills.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const home_path = try std.fs.path.join(arena.allocator(), &.{ path, "account" });
+    if (forked or case == .start) {
+        try skills.fixtureSkill(tmp.dir, ".agents/skills/project-only", "project-only", "Project skill");
+        try skills.fixtureSkill(tmp.dir, "account/.agents/skills/home-only", "home-only", "Home skill");
+    }
     try testing.submitTestMessage(&storage, &tmp, "task", "task", session.slice(), "work");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const caller = storage.bindToRef(session.slice());
@@ -10883,6 +10893,8 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     const args = switch (case) {
         .message => try std.fmt.bufPrint(&buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{peer.slice()}),
         .message_unknown => "{\"id\":\"zzzzz9\",\"text\":\"hello\"}",
+        .fork_attached => "{\"task\":\"/home-only\",\"attached\":true,\"spec\":{\"model\":\"model-a\",\"connection\":\"codex\"}}",
+        .fork_standalone => "{\"task\":\"/home-only\",\"attached\":false,\"spec\":{\"model\":\"model-a\",\"connection\":\"codex\"}}",
         .start, .drained_birth => "{\"task\":\"help\",\"attached\":false,\"spec\":{\"model\":\"model-a\",\"connection\":\"codex\"}}",
         .start_lookup => "{\"task\":\"help\",\"attached\":false,\"spec\":{\"model\":\"model-a\"}}",
         .start_refused => "{\"task\":\"help\",\"attached\":false,\"preset\":\"absent\"}",
@@ -10910,6 +10922,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = testing_parts.dispatchOf(&host);
+    dispatch.settings.bash_facts.home = home_path;
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .attempts = undefined };
     const homes = try std.testing.allocator.alloc(Home, count);
     var drained = false;
@@ -10958,15 +10971,21 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     try std.testing.expect(case != .drained_birth);
     try std.testing.expect(home.core_call == null and caller.ready.parked == null);
     const expected: []const u8 = switch (case) {
-        .message, .start, .start_lookup => "succeeded",
+        .message, .start, .start_lookup, .fork_attached, .fork_standalone => "succeeded",
         else => "failed",
     };
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1 AND parent_operation_id=?2", .{ expected, model.operation_id }));
     const created: u64 = switch (case) {
-        .start, .start_lookup => 1,
+        .start, .start_lookup, .fork_attached, .fork_standalone => 1,
         else => 0,
     };
     try std.testing.expectEqual(sessions_before + created, try testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+    if (forked or case == .start) {
+        const child = try testing.queryText(protocol.max_session_bytes, &storage, "SELECT session_ref FROM session WHERE creator_ref=?1", .{session.slice()});
+        try std.testing.expectEqual(@intFromBool(case == .fork_attached), try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2", .{ child.slice(), session.slice() }));
+        try std.testing.expectEqual(@intFromBool(!forked), try testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN session_origin o ON s.birth_id=o.birth_id WHERE s.session_ref=?1", .{child.slice()}));
+        if (forked) try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill' AND name='home-only'", .{child.slice()}));
+    }
 }
 
 fn onMysql(comptime run: anytype) !void {
