@@ -74,7 +74,7 @@ pub fn launched(self: *const Call) bool {
 }
 
 pub fn takeSubmission(self: *Call) bool {
-    return self.current.exchange.takeSubmission();
+    return self.current.takeSubmission();
 }
 
 pub fn requestSent(self: *const Call) bool {

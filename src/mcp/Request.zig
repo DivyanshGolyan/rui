@@ -78,6 +78,10 @@ pub fn launched(self: *const Request) bool {
     return self.exchange.launched();
 }
 
+pub fn takeSubmission(self: *Request) bool {
+    return self.exchange.takeSubmission();
+}
+
 pub fn requestSent(self: *const Request) bool {
     return self.exchange.requestSent();
 }

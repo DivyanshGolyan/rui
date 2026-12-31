@@ -2452,6 +2452,15 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
     }
 
+    pub fn restoreAppWaits(self: *Store, last_suspended: u64) void {
+        self.identities().last_suspended_app = last_suspended;
+    }
+
+    pub fn suspendedAppAfter(self: *const Store, predecessor: u64) ?u64 {
+        const last = self.identities().last_suspended_app;
+        return if (predecessor < last) last else null;
+    }
+
     pub fn appCallWaits(self: *const Store) u64 {
         return self.identities().app_call_waits.load(.acquire);
     }

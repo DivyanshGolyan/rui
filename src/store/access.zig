@@ -501,7 +501,7 @@ const MailPass = struct {
     const Posts = @import("domain/mail.zig").Posts;
     const Reconcile = session_obligation.ReconcileSet;
     stage: enum { writes, waits, next, closing, lookup, owed } = .writes,
-    waits: @import("domain/app_call.zig").Suspended = .{},
+    waits: @import("domain/app_call_steps.zig").Suspended = .{},
     pending: union {
         closing: struct {
             keys: Publication.Read.Args.Buffer = .{},
@@ -638,7 +638,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
-        check_waits: bool = false,
+        resume_app_through: u64 = 0,
         rides: enum { unasked, yes, no } = .unasked,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -1017,11 +1017,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.lane.shard.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
             if (comptime publishes and session_facts.movesReadiness(S.sql)) {
-                const last = a.lane.host.identities().last_suspended_app;
-                if (last != 0) {
-                    const id = if (@hasField(@TypeOf(args.*), "action_id") and @FieldType(@TypeOf(args.*), "action_id") == u64) args.action_id else 0;
-                    if (id < last) a.check_waits = true;
-                }
+                const id = if (@hasField(@TypeOf(args.*), "action_id") and @FieldType(@TypeOf(args.*), "action_id") == u64) args.action_id else 0;
+                if (a.lane.host.suspendedAppAfter(id)) |last| a.resume_app_through = last;
             }
             if (comptime hostWide(S)) a.checkHostLane();
             _ = a.queueStatement(S, args, runWrite(S, .host), target);
@@ -1372,26 +1369,30 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.lane.shard.touched.mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;
-            const waits = if (a.check_waits) a.obligation_count else 0;
-            a.check_waits = false;
-            var sessions: @TypeOf(a.obligation_heads) = undefined;
-            if (waits != 0) @memcpy(sessions[0..waits], a.obligation_heads[0..waits]);
+            const waits = a.resume_app_through != 0 and a.obligation_count != 0;
+            if (publishes and waits) {
+                const mail = try a.startPublication();
+                mail.waits.begin(a.resume_app_through, a.obligation_heads[0..a.obligation_count]);
+            }
+            a.resume_app_through = 0;
             try a.collectObligations();
             if (publishes) {
+                if (waits) return;
                 const closing = for (a.claims[0..a.claimed]) |*claim| {
                     if (claim.closing_turn != null) break true;
                 } else false;
-                if (waits != 0 or closing or (a.obligation_count != 0 and a.obligation_moved)) {
-                    if (a.mail == null) a.mail = try std.heap.page_allocator.create(MailPass);
-                    a.mail.?.* = .{};
-                    if (waits != 0) {
-                        a.mail.?.waits.count = waits;
-                        @memcpy(a.mail.?.waits.sessions[0..waits], sessions[0..waits]);
-                    }
+                if (closing or (a.obligation_count != 0 and a.obligation_moved)) {
+                    _ = try a.startPublication();
                     return;
                 }
             }
             a.markIdentities();
+        }
+
+        fn startPublication(a: *Self) Error!*MailPass {
+            if (a.mail == null) a.mail = try std.heap.page_allocator.create(MailPass);
+            a.mail.?.* = .{};
+            return a.mail.?;
         }
 
         fn markIdentities(a: *Self) void {
