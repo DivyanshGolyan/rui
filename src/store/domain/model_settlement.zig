@@ -684,7 +684,7 @@ const max_offered_detail_bytes = tool_record.namesDetailBytes(tool_name.max_offe
 
 const LocalNames = Bounded(tool_name.max_offered_names_bytes);
 const frozen_locals = " FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-    "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='rui'";
+    "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='rui' AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name");
 
 fn requiredReadSql() []const u8 {
     comptime var codecs: []const u8 = "";
@@ -729,7 +729,11 @@ fn offeredNames(detail: []u8, available: []const u8) error{CorruptStore}!Offered
             };
             switch (owner) {
                 .rui => {
-                    names.local_count += 1;
+                    for (tool_record.retired_names) |retired| {
+                        if (std.mem.eql(u8, name, retired)) break;
+                    } else {
+                        names.local_count += 1;
+                    }
                     if (!tool_name.valid(name)) return error.CorruptStore;
                     var active = std.mem.tokenizeScalar(u8, available, ',');
                     while (active.next()) |candidate| {

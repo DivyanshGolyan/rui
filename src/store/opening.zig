@@ -93,7 +93,7 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
 
 pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTools {
     if (!offered.valid()) return error.InvalidHostToolSet;
-    const handlers = tool_record.supported_tool_set;
+    const handlers = tool_record.built_in_tool_set;
     var host: store_core.HostTools = .{ .set_id = 0, .member_count = offered.records.len, .unavailable = offered.unavailableServers() };
     for (offered.records, offered.digests) |record, digest| {
         const index = handlers.find(record.name);

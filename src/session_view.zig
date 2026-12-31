@@ -911,6 +911,7 @@ pub const ActionTool = struct {
             if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
             return .mcp;
         }
+        if (tool_record.builtIn(self.name.slice()) == null) return null;
         return tool_record.storedRunner(self.name.slice());
     }
 };
@@ -1140,6 +1141,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
         .{ .name = "configure_mcp_server", .arguments = "{}" },
         .{ .name = "unknown_tool", .arguments = "{}" },
+        .{ .name = "curr_time", .arguments = "{}" },
         .{ .name = "fetch_page", .server = "docs", .arguments = "{}" },
         .{ .name = "watch_github", .server = "notes", .arguments = "{}" },
         .{ .name = "list_mcp_servers", .server = "docs", .arguments = "{}" },

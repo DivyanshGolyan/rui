@@ -661,12 +661,14 @@ pub fn record(tool: Tool) *const Record {
     unreachable;
 }
 
-pub const supported_tool_set: HostToolSet = if (bundled) built_in_tool_set else blk: {
+pub const built_in_tool_set: HostToolSet = if (bundled) .{ .records = &built_in_records, .digests = &built_in_digests } else blk: {
     @setEvalBranchQuota(200_000);
     break :blk .{ .records = &.{web_search_record}, .digests = &.{recordDigest(&web_search_record)} };
 };
 
-pub const built_in_tool_set: HostToolSet = if (bundled) .{ .records = &built_in_records, .digests = &built_in_digests } else .{ .records = &.{}, .digests = &.{} };
+pub fn reservedName(name: []const u8) bool {
+    return builtIn(name) != null or built_in_tool_set.find(name) != null;
+}
 
 pub const built_in_records = blk: {
     var out: [catalog.public.len]Record = undefined;
@@ -866,7 +868,10 @@ test "EXR-65 tool identities survive matching, stale and missing digest snapshot
     try std.testing.expectEqualSlices(u8, &recordDigest(&changes[0]), &selected[1]);
 
     try std.testing.expect(built_in_tool_set.valid());
-    for (std.enums.values(Tool), 0..) |tool, index| try std.testing.expectEqual(@as(?usize, index), built_in_tool_set.find(@tagName(tool)));
+    for (std.enums.values(Tool), 0..) |tool, index| {
+        const installed: ?usize = if (bundled) index else if (tool == .web_search) 0 else null;
+        try std.testing.expectEqual(installed, built_in_tool_set.find(@tagName(tool)));
+    }
     try std.testing.expectEqual(@as(?usize, null), built_in_tool_set.find("bas"));
     try std.testing.expectEqual(@as(?usize, null), built_in_tool_set.find("edit"));
     const provider = recordDigest(&web_search_record);
@@ -1180,7 +1185,7 @@ pub const app_tools = struct {
         const name = item.object.get("name") orelse return error.InvalidAppTools;
         if (name != .string) return error.InvalidAppTools;
         if (!tool_name.valid(name.string)) return error.InvalidAppToolName;
-        if (built_in_tool_set.find(name.string) != null) return error.AppToolBuiltInClash;
+        if (reservedName(name.string)) return error.AppToolBuiltInClash;
         const description = item.object.get("description") orelse return error.InvalidAppTools;
         if (description != .string or !tool_presentation.ToolPresentation.validDescription(description.string)) return error.InvalidAppTools;
         var schema = item.object.get("input_schema") orelse return error.InvalidAppTools;
@@ -1258,6 +1263,8 @@ pub const app_tools = struct {
             .{ .document = "[{\"name\":\"has.dot\",\"description\":\"d\",\"input_schema\":{}}]", .want = .invalid_app_tool_name },
             .{ .document = "[" ++ ok ++ "," ++ ok ++ "]", .want = .duplicate_app_tool_name },
             .{ .document = "[{\"name\":\"bash\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
+            .{ .document = "[{\"name\":\"list_models\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
+            .{ .document = "[{\"name\":\"web_search\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
             .{ .document = "[{\"name\":\"a\",\"description\":\"d\",\"input_schema\":{},\"wait_ms\":0}]", .want = .invalid_app_tool_policy },
             .{ .document = "[{\"name\":\"a\",\"description\":\"d\",\"input_schema\":{},\"restart_limit\":17}]", .want = .invalid_app_tool_policy },
             .{ .document = "[{\"name\":\"a\",\"description\":\"d\",\"input_schema\":{},\"replay\":\"maybe\"}]", .want = .invalid_app_tool_policy },

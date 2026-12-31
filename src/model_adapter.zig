@@ -7207,11 +7207,6 @@ test "a frozen hosted search offer needs a connection that still supports search
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
-    if (tools.built_in_tool_set.find(tools.web_search_record.name) == null) {
-        const records = [_]tools.Record{tools.web_search_record};
-        const digests = [_][32]u8{tools.recordDigest(&records[0])};
-        try store.opening.saveHostToolSet(&setup.storage, &.{ .records = &records, .digests = &digests });
-    }
     var command = try store.testing.completeConfiguration("hosted", "", setup.workspace, "model-a");
     command.configuration.tools = try .of(&.{"web_search"});
     const session = (try setup.storage.configure(&command, .{})).accepted.session;

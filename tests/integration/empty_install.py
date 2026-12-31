@@ -8,7 +8,8 @@ import tempfile
 
 import host_process
 import model_fixture as fixture
-from fresh_tool_profile_cases import answer, declarations
+import overview_fixture
+from fresh_tool_profile_cases import ChoiceEndpoint, answer, declarations, start_choice_host
 from tool_profile_fixture import profile_worlds
 
 
@@ -87,11 +88,34 @@ def conversation(w, engine):
 def templates(w):
     text = "Literal /project-probe and /home-probe"
     for model in fixture._INSTRUCTION_PATHS:
-        session = configure(w, model=model)
+        session = configure(w, "--tools", "none", model=model)
         request, = ask(w, session, text)
         assert request["model"] == model, request["model"]
         check_requests(w, [request])
         assert messages(request, "user") == [text], messages(request, "user")
+
+
+def provider_search(w):
+    for options in ((), ("--tools", "web_search")):
+        session = configure(w, *options)
+        request, = ask(w, session, "search-capable")
+        check_requests(w, [request], {"web_search"})
+
+
+def without_search():
+    def start(store, endpoint, *, call_ceiling):
+        host, _ = start_choice_host(store, endpoint, call_ceiling=call_ceiling)
+        return host
+
+    with overview_fixture.world("search-incapable", host_factory=start, endpoint_factory=ChoiceEndpoint) as w:
+        w.endpoint.responses_by_input = None
+        create = ("session", "configure", "--store", w.store, "--workspace", w.workspace,
+                  "--connection", "alpha", "--model", "gpt-6-luna")
+        refused = fixture.command(*create, "--tools", "web_search", expect=3)
+        assert refused["answer"]["code"] == "provider_tool_missing" and not w.endpoint.requests, refused
+        session = fixture.command(*create)["answer"]["session"]
+        request, = ask(w, session, "search-incapable")
+        check_requests(w, [request])
 
 
 def invented_call(w):
@@ -112,7 +136,8 @@ class Echo(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         response = {"jsonrpc": "2.0", "id": request["id"]}
         if request["method"] == "tools/list":
-            response["result"] = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+            response["result"] = {"tools": [{"name": name, "inputSchema": {"type": "object"}}
+                                            for name in ("echo", "web_search")]}
         elif request["method"] == "tools/call":
             self.server.calls.append(request["params"])
             response["result"] = {"content": [{"type": "text", "text": "external-answer"}]}
@@ -136,7 +161,7 @@ def external_only(w):
     try:
         w.run("mcp", "add", "external", f"http://127.0.0.1:{server.server_port}/mcp", "--store", w.store)
         host_process.wait_for(lambda: fixture.command("mcp", "get", "external", "--store", w.store)["servers"][0],
-                              "external tool listed", ready=lambda row: row["tool_names"] == ["echo"])
+                              "external tool listed", ready=lambda row: row["tool_names"] == ["echo", "external__web_search"])
         session = configure(w, "--tools", "echo", "--permission-mode", "bypass")
         proposal = fixture.sse_tool_calls("external", [("echo", "echo-call", "{}")])
         first, followup = ask(w, session, "external-tool", proposal)
@@ -164,7 +189,9 @@ def main():
                 templates(w)
                 invented_call(w)
                 external_only(w)
-                print(f"empty install ({engine}) neutral templates, invented Bash rejected, only external echo ran", flush=True)
+                provider_search(w)
+                print(f"empty install ({engine}) neutral templates, invented Bash rejected, external echo and hosted search", flush=True)
+        without_search()
 
 
 if __name__ == "__main__":

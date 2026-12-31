@@ -1,5 +1,5 @@
 const std = @import("std");
-const tools = @import("../tools.zig");
+const tools = @import("../tool_record.zig");
 const hs = @import("../host_settings.zig");
 const post = @import("post.zig");
 const Listing = @import("Listing.zig");
@@ -87,7 +87,7 @@ fn resolveNames(memory: std.mem.Allocator, items: []Item, sources: []const Sourc
                 continue;
             };
             var buffer: [tool_name.max_bytes]u8 = undefined;
-            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1 or tools.built_in_tool_set.find(item.remote) != null, &buffer) orelse return error.InvalidToolName;
+            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1 or tools.reservedName(item.remote), &buffer) orelse return error.InvalidToolName;
             item.kind = alias.kind;
             item.name = if (alias.kind == .literal) item.remote else try memory.dupe(u8, alias.name);
         }

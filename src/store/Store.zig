@@ -6026,7 +6026,7 @@ pub const SavedHostToolSet = struct {
 };
 
 pub const HostTools = struct {
-    const capacity = tool_record.supported_tool_set.records.len;
+    const capacity = tool_record.built_in_tool_set.records.len;
 
     records: [capacity]tool_record.Record = undefined,
     digests: [capacity][32]u8 = undefined,
