@@ -1693,8 +1693,8 @@ test "a call field a database team deleted reads unavailable in both reports aft
             try submitTestMessage(&storage, &tmp, "ended-fields-file", "ended-fields-message", session.slice(), "propose");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, model, "ended-fields-calls");
-            const background = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
-            const denied = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+            const denied = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+            const background = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
             var promotion: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = background };
             try promotion.key.set("ended-fields-promote");
             try std.testing.expect(storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);

@@ -2095,15 +2095,16 @@ def main(mode="all", correlation_case="all"):
         processes.append(continuation_host)
         command(
             "action", "deny", "--store", continuation_store,
-            "--record", state / "continuation-deny-3.json", "--key", "continuation-deny-3",
-            "--session", continuation_session, "--action", continuation_actions[1]["action"],
+            "--record", state / "continuation-deny-0.json", "--key", "continuation-deny-0",
+            "--session", continuation_session, "--action", continuation_actions[0]["action"],
         )
         partial_results = command(
             "session", "inspect", "--store", continuation_store, "--session", continuation_session
         )
         assert len(partial_results["actions"]["unresolved"]) == 1, partial_results
+        assert [row["action"] for row in partial_results["actionable_permissions"]] == [continuation_actions[1]["action"]], partial_results
         assert len(partial_results["actions"]["resolved"]) == 1, partial_results
-        assert partial_results["actions"]["resolved"][0]["call_ordinal"] == "3", partial_results
+        assert partial_results["actions"]["resolved"][0]["call_ordinal"] == "0", partial_results
         assert partial_results["actions"]["resolved"][0]["code"] == "denied", partial_results
         assert int(partial_results["actions"]["resolved"][0]["acceptance_position"]) > 0
         assert all(int(call["acceptance_position"]) > 0 for call in partial_results["rejected_calls"]["items"])
@@ -2118,8 +2119,8 @@ def main(mode="all", correlation_case="all"):
         processes.append(continuation_host)
         command(
             "action", "deny", "--store", continuation_store,
-            "--record", state / "continuation-deny-0.json", "--key", "continuation-deny-0",
-            "--session", continuation_session, "--action", continuation_actions[0]["action"],
+            "--record", state / "continuation-deny-3.json", "--key", "continuation-deny-3",
+            "--session", continuation_session, "--action", continuation_actions[1]["action"],
         )
         complete_results = command(
             "session", "inspect", "--store", continuation_store, "--session", continuation_session
