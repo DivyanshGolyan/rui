@@ -41,7 +41,7 @@ class HostReply:
         pass
 
     def sendall(self, data):
-        pass
+        self.request = data
 
     def recv(self, size):
         if self.sent:
@@ -371,9 +371,9 @@ class RoundTripHistoryTests(unittest.TestCase):
                 text = f"h2-2-{wave}-{index}"
                 stream = len(self.streams) * 2 + 1
                 user = {"role": "user", "content": [{"type": "input_text", "text": text}]}
-                prompt = transport.dispatch.model_instructions(transport.dispatch.fixture_workspace(), store=None, session=self.sessions[index], model="gpt-6-sol")
+                prompt = transport.dispatch.model_instructions(store=None, session=self.sessions[index], model="gpt-6-sol")
                 baseline = {"role": "developer", "content": [{"type": "input_text", "text": prompt}]}
-                request = {"input": [baseline, *histories[index], user]}
+                request = {"input": [baseline, *histories[index], user], "tools": []}
                 self.streams.append(("connection", stream, text, json.dumps(request).encode()))
                 answer = h2_fixture.observed_shape_answer(text)
                 self.answers[text] = answer.encode()
@@ -390,10 +390,19 @@ class RoundTripHistoryTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             transport.assert_round_trip_history(streams, 2, 3, self.answers, [first, first])
 
+    def test_history_rejects_a_provider_tool_without_a_grant(self):
+        address, stream, text, body = self.streams[-1]
+        request = json.loads(body)
+        request["tools"].append({"type": "web_search"})
+        self.streams[-1] = (address, stream, text, json.dumps(request).encode())
+        with self.assertRaisesRegex(AssertionError, "unexpected tools"):
+            transport.assert_round_trip_history(self.streams, 2, 3, self.answers, self.sessions)
+
     def test_ci_82_round_trip_history_oracle_rejects_corruption(self):
         transport.assert_round_trip_history(self.streams, 2, 3, self.answers, self.sessions)
         baseline, *original = json.loads(self.streams[-1][3])["input"]
         mutations = {
+            "unexpected_tools": [*original, {"type": "additional_tools", "tools": []}],
             "omit_all_history": original[-1:],
             "omit_oldest_turn": original[3:],
             "duplicate_item": [original[0], *original],
@@ -411,14 +420,14 @@ class RoundTripHistoryTests(unittest.TestCase):
                 self.assertEqual(latest, self.streams[-1][2])
                 corrupted = list(self.streams)
                 address, stream, text, _ = corrupted[-1]
-                corrupted[-1] = (address, stream, text, json.dumps({"input": [baseline, *items]}).encode())
+                corrupted[-1] = (address, stream, text, json.dumps({"input": [baseline, *items], "tools": []}).encode())
                 with self.assertRaisesRegex(AssertionError, "history"):
                     transport.assert_round_trip_history(corrupted, 2, 3, self.answers, self.sessions)
 
         for replacement in ([], [json.loads(self.streams[-2][3])["input"][0]]):
             corrupted = list(self.streams)
             address, stream, text, body = corrupted[-1]
-            corrupted[-1] = (address, stream, text, json.dumps({"input": [*replacement, *json.loads(body)["input"][1:]]}).encode())
+            corrupted[-1] = (address, stream, text, json.dumps({"input": [*replacement, *json.loads(body)["input"][1:]], "tools": []}).encode())
             with self.assertRaisesRegex(AssertionError, "history"):
                 transport.assert_round_trip_history(corrupted, 2, 3, self.answers, self.sessions)
 
@@ -428,9 +437,16 @@ class ShapedWorkTests(unittest.TestCase):
         for kind in ("configure", "message", "observe_command", "read_result", "inspect_session"):
             with self.subTest(kind=kind):
                 reply = HostReply(content_type=b"text/plain" if kind == "read_result" else b"application/json")
+                fields = {"key": "send", "session": "abc123", "text": {"state": "value", "value": "hello"}} if kind == "message" else {}
                 with patch.object(os_semantics, "unix_stream", return_value=reply):
-                    transport.closed_host_request("/fixture/socket", pathlib.Path("/fixture"), kind)
+                    transport.closed_host_request("/fixture/socket", pathlib.Path("/fixture"), kind, **fields)
                 self.assertTrue(reply.released, "caller returned before peer EOF")
+                headers, body = reply.request.split(b"\r\n\r\n", 1)
+                self.assertNotIn(b"x-rui-environment-bytes", headers.lower())
+                self.assertIn(f"Content-Length: {len(body)}".encode(), headers.split(b"\r\n"))
+                self.assertEqual(json.loads(body), {
+                    "version": host_process.WIRE_VERSION, "kind": kind, "store": str(pathlib.Path("/fixture").resolve()), **fields,
+                })
 
     def test_per_stream_shape_rejects_compensated_event_loss(self):
         payload, _ = h2_fixture.observed_shape_sse(1, "h2-2-0-0")
@@ -621,7 +637,8 @@ class ManagedDescriptorTests(unittest.TestCase):
                                b"content-type": b"application/json", b"accept": b"text/event-stream", b"session-id": b"a" * 32,
                                b"originator": b"rui", b"authorization": ("Bearer " + codex_h2.codex.ACCESS).encode(),
                                b"chatgpt-account-id": codex_h2.codex.ACCOUNT.encode(), b"user-agent": b"rui/test-revision"}
-                    body = json.dumps({"text": {"verbosity": "low"}, "parallel_tool_calls": True}).encode()
+                    prompt = codex_h2.fixture.model_instructions(store=None, session="abc123", model="gpt-6-sol")
+                    body = json.dumps({"text": {"verbosity": "low"}, "parallel_tool_calls": True, "instructions": prompt}).encode()
                     endpoint = SimpleNamespace(server_address=("localhost", 1), serve_forever=lambda: None,
                         shutdown=lambda: None, server_close=lambda: None,
                         streams=[("connection", index, None, body) for index in (1, 3, 5)], connections=["connection"],
@@ -1141,7 +1158,6 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
                     (codex_h2.threading, "Thread", lambda **kwargs: thread),
                     (codex_h2, "start_ready_process", start),
                     (codex_h2.h2_fixture, "closed_host_request", model_list),
-                    (codex_h2.fixture, "fixture_workspace", lambda: root),
                     (codex_h2.fixture, "wait_for", wait_for),
                     (codex_h2.fixture, "command", configure),
                     (codex_h2.fixture, "message", message),

@@ -111,9 +111,6 @@
   "tests/ci/test_live_engines.py": {
     "test_double": 11
   },
-  "tests/ci/test_model_instruction_fixtures.py": {
-    "test_double": 3
-  },
   "tests/ci/test_open_pr.py": {
     "test_double": 39
   },
@@ -163,7 +160,7 @@
     "test_double": 17
   },
   "tests/ci/test_tool_profile_fixture.py": {
-    "test_double": 19
+    "test_double": 20
   },
   "tests/ci/test_unit_test_names.py": {
     "test_double": 5
@@ -315,8 +312,8 @@
     "unfenced_keys": 5
   },
   "tests/integration/terminal_restoration_cases.py": {
-    "screen_wait": 8,
-    "unfenced_keys": 14
+    "screen_wait": 7,
+    "unfenced_keys": 12
   },
   "tests/integration/transport_h2_cases.py": {
     "fixed_sleep": {

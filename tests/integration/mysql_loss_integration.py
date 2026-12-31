@@ -75,6 +75,7 @@ class Cut:
         self.moment = moment
         self.mysql = mysql
         self.target = None
+        self.opened = set()
         self.events = []
 
     def commit_without_reply(self, server, packet):
@@ -132,6 +133,14 @@ class Cut:
             self.exclusion = None
         return packet
 
+    def inserts_run(self, sql):
+        for action in re.finditer(rb"INSERT INTO action_operation\([^)]+\) VALUES\(\d+,\d+,\d+,([^,]+),", sql):
+            session = action[1]
+            if session in self.opened:
+                return True
+            self.opened.add(session)
+        return False
+
     def query(self, link, packet):
         sql = packet[5:]
         if self.moment in RELEASE:
@@ -140,7 +149,7 @@ class Cut:
             link.lane = int(owner[1])
         chosen = self.moment != "backpressure" or link.unsaved > PRESSURE_BYTES
         link.unsaved = 0 if b"COMMIT;" in sql else link.unsaved + len(sql)
-        if self.target is None and chosen and b"INSERT INTO action_operation(" in sql:
+        if self.target is None and self.inserts_run(sql) and chosen:
             self.target = link
             if self.moment not in (*LOST_COMMIT, "result"):
                 self.events.append("before")
@@ -203,23 +212,28 @@ class Cut:
         return True
 
 
-def scripted_reply(request, large):
+def scripted_reply(request, root, large):
     items = request["input"]
     tag = next(item["content"][-1]["text"] for item in items if item.get("role") == "user")
     outputs = [item for item in items if item.get("type") == "function_call_output"]
+    setup = tag + "-open"
     marker = tag + "-call"
     if not outputs:
-        args = {"cmd": f"echo {marker} >> runs && echo {marker}", "description": "Record this call"}
+        return h2_fixture.NamedAnswer(
+            model_fixture.sse_tool_calls(tag + "-setup", [model_fixture.shell_open(setup, root)]), tag + "-setup")
+    if len(outputs) == 1:
+        args = {"description": "Record this call"}
         if large and tag == "loss-0":
             args["stdin"] = "\x01" * (80 * 1024)
-        return h2_fixture.NamedAnswer(
-            model_fixture.sse_tool_calls(tag + "-tool", [("bash", marker, json.dumps(args))]), tag + "-tool")
-    assert len(outputs) == 1 and outputs[0]["call_id"] == marker and marker in str(outputs[0]["output"]), outputs
+        call = model_fixture.shell_run(marker, model_fixture.shell_id(request, setup),
+                                       f"echo {marker} >> runs && echo {marker}", **args)
+        return h2_fixture.NamedAnswer(model_fixture.sse_tool_calls(tag + "-tool", [call]), tag + "-tool")
+    assert [item["call_id"] for item in outputs] == [setup, marker] and marker in str(outputs[1]["output"]), outputs
     return h2_fixture.NamedAnswer(
         model_fixture.sse_answer(tag + "-answer", tag + "-r", tag + "-m", tag)[0], tag + "-answer")
 
 
-def serve(control, address, upstream, certs, moment, mysql):
+def serve(control, address, upstream, certs, moment, mysql, root):
     release = threading.Event()
     provider_errors = []
     lock = threading.Lock()
@@ -227,7 +241,7 @@ def serve(control, address, upstream, certs, moment, mysql):
     def reply(request, stream):
         try:
             assert release.wait(10), "Messages were never released"
-            return scripted_reply(request, moment == "backpressure")
+            return scripted_reply(request, root, moment == "backpressure")
         except Exception as error:
             with lock:
                 provider_errors.append(f"provider stream {stream}: {error!r}")
@@ -302,12 +316,12 @@ def proxy(*args):
             process.close()
 
 
-def messages(ready, root, lanes, deadline):
+def messages(ready, lanes, deadline):
     def request(kind, **fields):
         return h2_fixture.closed_host_request(ready["socket"], ready["store"], kind,
                                               deadline=deadline, **fields)["answer"]
 
-    config = dict(h2_fixture.codex_wait_configuration(root), permissionMode="bypass")
+    config = dict(h2_fixture.codex_wait_configuration(), tools=["shell"], permissionMode="bypass")
     sessions = {}
     for i in range(4 * lanes):
         tag = f"loss-{i}"
@@ -349,10 +363,10 @@ def saved(mysql, root, accepted):
                   [(session, "completed") for _, session, _ in accepted]),
         "calls": (rows(mysql, "SELECT session_ref,request_id,resolution_code FROM model_call"),
                   [(session, tag + suffix, code) for tag, session, _ in accepted
-                   for suffix, code in (("-tool", "tool_proposals"), ("-answer", "answer"))]),
+                   for suffix, code in (("-setup", "tool_proposals"), ("-tool", "tool_proposals"), ("-answer", "answer"))]),
         "actions": (rows(mysql, "SELECT a.session_ref,m.request_id,a.resolution_code,a.resolution_content_id IS NOT NULL "
                                 "FROM action_operation a LEFT JOIN model_call m ON m.operation_id=a.parent_operation_id"),
-                    [(session, tag + "-tool", "succeeded", "1") for tag, session, _ in accepted]),
+                    [(session, tag + suffix, "succeeded", "1") for tag, session, _ in accepted for suffix in ("-setup", "-tool")]),
         "runs": (sorted(runs(root)),
                  [tag + "-call" for tag, _, _ in accepted]),
     }
@@ -368,8 +382,10 @@ def home(session, lanes):
 
 
 def check_unproved(mysql, root, accepted, lanes, blocked):
-    admitted = {session for session, in rows(mysql, "SELECT session_ref FROM action_operation WHERE attempt_ordinal > 0")}
-    held = {tag + "-call" for tag, session, _ in accepted if session in admitted and home(session, lanes) == blocked}
+    admitted = set(rows(mysql, "SELECT a.session_ref,m.request_id FROM action_operation a "
+                        "JOIN model_call m ON m.operation_id=a.parent_operation_id WHERE a.attempt_ordinal > 0"))
+    held = {tag + "-call" for tag, session, _ in accepted
+            if (session, tag + "-tool") in admitted and home(session, lanes) == blocked}
     assert held, "No Bash attempt was saved on the lost connection"
     unexpected = held.intersection(runs(root))
     assert not unexpected, f"Bash ran without proof of its save: {unexpected}"
@@ -412,7 +428,7 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
         mysql = Mysql(url, client)
         mysql.create(binary)
         stack.callback(mysql.drop)
-        control, port = stack.enter_context(proxy(address, upstream, certs, moment, mysql))
+        control, port = stack.enter_context(proxy(address, upstream, certs, moment, mysql, root))
         env = dict(os.environ, HOME=str(root), RUI_LOSS_URL=f"mysql://root:{urlsplit(url).password}"
                    f"@{quote(address, safe='')}/{mysql.database}")
 
@@ -436,7 +452,7 @@ def run_case(binary, lanes, moment, certs, url, client, upstream):
                 f"SELECT commit_seq FROM {mysql.database}.store_lane ORDER BY lane").splitlines()]
 
         deadline = time.monotonic() + (20 if moment == "backpressure" else 7)
-        accepted = messages(ready, root, lanes, deadline)
+        accepted = messages(ready, lanes, deadline)
         before = commits()
         assert len(before) == lanes, (lanes, before)
         control.send("release")

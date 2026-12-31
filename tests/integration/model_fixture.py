@@ -11,7 +11,6 @@ import time
 
 from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_host_cleanly, stop_process, wait_for, wait_for_execution_release
 from host_process import dispose_all
-from host_process import fixture_workspace
 
 
 RUI = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
@@ -28,77 +27,19 @@ def request_system_prompt(request):
     return text
 
 
-MODEL_CONTEXT_PARTS = (pathlib.Path(__file__).resolve().parents[2] / "src" / "model_instructions.txt").read_text().split("{}")
+MODEL_CONTEXT_PARTS = (pathlib.Path(__file__).resolve().parents[2] / "src/model_instructions/neutral.txt").read_text().split("{}")
 
 
-def _builtin_instruction_paths(source):
-    def block(pattern):
-        matches = re.findall(pattern, source, re.MULTILINE | re.DOTALL)
-        if len(matches) != 1:
-            raise ValueError("src/model_catalog.zig: unsupported built-in instruction shape")
-        return matches[0]
-
-    def rows(pattern, text):
-        matches = list(re.finditer(pattern, text))
-        if not matches or re.sub(pattern, "", text).strip():
-            raise ValueError("src/model_catalog.zig: unsupported built-in instruction rows")
-        return matches
-
-    enum = block(r"^pub const BuiltinInstructions = enum \{\n(.*?)^};$")
-    shape = re.fullmatch(
-        r"\s*((?:\w+,\s*)+)pub fn bytes\(self: BuiltinInstructions\) \[\]const u8 \{"
-        r"\s*return switch \(self\) \{(.*?)\};\s*}\s*", enum, re.DOTALL)
-    if shape is None:
-        raise ValueError("src/model_catalog.zig: unsupported built-in instruction bytes")
-    tags = re.findall(r"\w+", shape[1])
-    bodies = {}
-    for row in rows(r'((?:\.\w+\s*,\s*)*\.\w+)\s*=>\s*(?:""|@embedFile\("(model_instructions/[\w-]+\.txt)"\)),', shape[2]):
-        for tag in re.findall(r"\.(\w+)", row[1]):
-            if tag in bodies:
-                raise ValueError("src/model_catalog.zig: duplicate built-in instruction variant")
-            bodies[tag] = row[2]
-    if len(tags) != len(set(tags)) or set(tags) != set(bodies) or bodies.get("generic", "missing") is not None:
-        raise ValueError("src/model_catalog.zig: incomplete built-in instruction variants")
-    selector = block(r"^pub fn builtinInstructions\(model: \[\]const u8\) BuiltinInstructions \{\n(.*?)^}$")
-    shape = re.fullmatch(
-        r"\s*const reviewed = \.\{(.*?)\};\s*"
-        r"inline for \(reviewed\) \|entry\| if \(std\.mem\.eql\(u8, model, entry\[0\]\)\) return entry\[1\];"
-        r"\s*return \.generic;\s*", selector, re.DOTALL)
-    if shape is None:
-        raise ValueError("src/model_catalog.zig: unsupported built-in instruction selector")
-    paths = {}
-    for row in rows(r'\.\{ "([^"\\]+)", BuiltinInstructions\.(\w+) },', shape[1]):
-        model, tag = row[1], row[2]
-        if model in paths or tag not in bodies:
-            raise ValueError("src/model_catalog.zig: invalid built-in instruction selection")
-        paths[model] = bodies[tag]
-    return paths
-
-
-_INSTRUCTION_ROOT = pathlib.Path(__file__).resolve().parents[2] / "src"
-_INSTRUCTION_PATHS = _builtin_instruction_paths((_INSTRUCTION_ROOT / "model_catalog.zig").read_text())
-
-
-def builtin_instructions(model):
-    path = _INSTRUCTION_PATHS.get(model)
-    return "" if path is None else (_INSTRUCTION_ROOT / path).read_text()
-
-
-def model_instructions(workspace, baseline="", *, store, session, model):
-    parts = MODEL_CONTEXT_PARTS
-    workspace = json.dumps(str(workspace), ensure_ascii=False)[1:-1]
+def model_instructions(baseline="", *, store, session, model):
     assert len(session) == 6 and all(c in "0123456789abcdefghjkmnpqrstvwxyz" for c in session), session
-    prefix, address, middle, suffix = parts
-    return prefix + workspace + address + session + middle + builtin_instructions(model) + suffix + baseline
+    prefix, suffix = MODEL_CONTEXT_PARTS
+    return prefix + session + suffix + baseline
 
 
 def instructions_session(instructions):
-    return instructions.split(MODEL_CONTEXT_PARTS[1], 1)[1][:6]
-
-
-def instructions_workspace(instructions):
-    quoted = instructions.split(MODEL_CONTEXT_PARTS[0], 1)[1].split(MODEL_CONTEXT_PARTS[1], 1)[0]
-    return json.loads('"' + quoted + '"')
+    prefix, suffix = MODEL_CONTEXT_PARTS
+    assert instructions.startswith(prefix) and instructions.startswith(suffix, len(prefix) + 6)
+    return instructions[len(prefix):len(prefix) + 6]
 
 
 class FailureEndpoint(HeldReplies, TestHTTPServer):
@@ -339,23 +280,33 @@ def sse_tool_calls(response_id, calls):
     return encode_sse(payloads)
 
 
+def shell_open(call_id, directory):
+    return "shell", call_id, json.dumps({"operation": "open", "directory": str(directory)}, separators=(",", ":"))
+
+
+def shell_id(request, open_call_id):
+    output, = [item["output"] for item in request["input"]
+               if item.get("type") == "function_call_output" and item["call_id"] == open_call_id]
+    identity = json.loads(output)["id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", identity), output
+    return identity
+
+
+def shell_run(call_id, shell_id, cmd, **options):
+    arguments = dict(operation="run", id=shell_id, cmd=cmd, **options)
+    return "shell", call_id, json.dumps(arguments, separators=(",", ":"))
+
+
 def classification_population(prefix, forbidden_effect, count=32):
     calls = []
     for index in range(count):
         if index % 3 == 0:
-            calls.append(
-                (
-                    "bash",
-                    f"{prefix}-valid-{index}",
-                    json.dumps(
-                        {"cmd": f"touch {forbidden_effect}", "timeout_ms": None, "description": "Create forbidden effect marker"}, separators=(",", ":")
-                    ),
-                )
-            )
+            calls.append(shell_run(f"{prefix}-valid-{index}", "0" * 32, f"touch {forbidden_effect}",
+                                   description="Create forbidden effect marker"))
         elif index % 3 == 1:
             calls.append(("unknown", f"{prefix}-unknown-{index}", "{}"))
         else:
-            calls.append(("bash", f"{prefix}-malformed-{index}", "{"))
+            calls.append(("shell", f"{prefix}-malformed-{index}", "{"))
     return calls
 
 
@@ -402,6 +353,7 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers["Content-Length"])
         body = self.rfile.read(length)
+        request = None
         with self.server.lock:
             self.server.paths.append(self.path)
             self.server.requests.append(body)
@@ -417,6 +369,8 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
         if isinstance(payload, tuple):
             payload, release = payload
             hold(self.server, release, "success fixture response")
+        if callable(payload):
+            payload = payload(request if request is not None else json.loads(body))
         headers = {"X-Request-Id": f"request-{len(self.server.requests)}", "OpenAI-Model": "model-a-served"}
         status = 200
         spec = payload if isinstance(payload, ResponseSpec) else None
@@ -615,14 +569,12 @@ def configure(state, store, key, session, model, schema=None, instructions=None)
         record,
         "--key",
         key,
-        "--workspace",
-        fixture_workspace(),
         "--connection",
         "codex",
         "--model",
         model,
         "--tools",
-        "bash",
+        "shell",
         "--permission-mode",
         "ask",
     ]
@@ -645,9 +597,8 @@ def configure(state, store, key, session, model, schema=None, instructions=None)
 
 
 def configure_lost_reply(
-    state, store, key, session, model, *, workspace=None, tools=None, permission=None
+    state, store, key, session, model, *, tools=None, permission=None
 ):
-    workspace = fixture_workspace() if workspace is None else workspace
     arguments = [
         str(RUI),
         "session", "configure",
@@ -657,8 +608,6 @@ def configure_lost_reply(
         str(state / f"{key}.json"),
         "--key",
         key,
-        "--workspace",
-        str(workspace),
         "--connection",
         "codex",
         "--model",

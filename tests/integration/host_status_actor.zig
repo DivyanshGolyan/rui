@@ -34,10 +34,9 @@ pub fn main(init: std.process.Init) !void {
     const status = client.hostStatus(io, .{ .selected = args[args.len - 1] }, null);
     var buffer: [256]u8 = undefined;
     const line = switch (status) {
-        .ready => |ready| try std.fmt.bufPrint(&buffer, "ready {s} {d} {s} {s} {d} {d}\n", .{
+        .ready => |ready| try std.fmt.bufPrint(&buffer, "ready {s} {d} {s} {d} {d}\n", .{
             std.fmt.bytesToHex(ready.instance, .lower),
             ready.active_capacity,
-            if (ready.capabilities.bash) "true" else "false",
             @tagName(ready.capabilities.connections.route("codex")),
             ready.started_at,
             ready.custody_occupied,

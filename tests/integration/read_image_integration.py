@@ -31,9 +31,7 @@ PNG = fixture.ROOT / "src/codecs/fixtures/image-input/pixel.png"
 def prove_case(root, name):
     state = root / name
     state.mkdir(mode=0o700)
-    workspace = state / "workspace"
-    workspace.mkdir()
-    source = workspace / "input.bin"
+    source = state / "input.bin"
     if name in ("fifo", "deny-fifo"):
         os.mkfifo(source)
     elif name == "directory":
@@ -53,7 +51,7 @@ def prove_case(root, name):
             cap = re.search(r"max_bytes: u64 = ([0-9_]+)", limits)
             assert cap is not None, "input_media.Limits.max_bytes moved"
             output.truncate(int(cap[1].replace("_", "")) + 1)
-    arguments = json.dumps({"path": source.name})
+    arguments = json.dumps({"path": str(source)})
     call_id = name + "-call"
     responses = [
         fixture.sse_tool_calls(name, [("read_image", call_id, arguments)]),
@@ -90,7 +88,7 @@ def prove_case(root, name):
                 assert '"' + source.name + '"' not in captured and str(source) not in captured, captured
 
         configured = fixture.command(
-            "session", "configure", "--store", store, "--workspace", workspace,
+            "session", "configure", "--store", store,
             "--record", state / "configure.json", "--key", "configure",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "read_image",
             "--permission-mode", "ask" if pending else "bypass",
@@ -217,8 +215,6 @@ def prove_case(root, name):
 def prove_mcp_mixed(root):
     state = root / "mcp-mixed"
     state.mkdir(mode=0o700)
-    workspace = state / "workspace"
-    workspace.mkdir()
     image = PNG.read_bytes()
     before, after = "Before the image: α", "After the image: Ω"
     call_id = "mcp-mixed-original-call"
@@ -237,9 +233,16 @@ def prove_mcp_mixed(root):
                     {"type": "image", "mimeType": "image/png", "data": base64.b64encode(image).decode()},
                     {"type": "text", "text": after},
                 ]}
+            elif request["method"] == "subscriptions/listen":
+                result = None
             else:
                 raise AssertionError(request)
-            body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+            reply = {"jsonrpc": "2.0", "id": request["id"]}
+            if result is None:
+                reply["error"] = {"code": -32601, "message": "Method not found"}
+            else:
+                reply["result"] = result
+            body = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -271,7 +274,7 @@ def prove_mcp_mixed(root):
             "--set", f"tools.mcp.images.bearerToken=file:{token}",
         ))
         configured = fixture.command(
-            "session", "configure", "--store", store, "--workspace", workspace,
+            "session", "configure", "--store", store,
             "--record", state / "configure.json", "--key", "configure",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "mixed_image",
             "--permission-mode", "bypass",
@@ -305,12 +308,10 @@ def prove_mcp_mixed(root):
 def prove_unsupported_retained(root):
     state = root / "unsupported-retained"
     state.mkdir(mode=0o700)
-    workspace = state / "workspace"
-    workspace.mkdir()
-    image = workspace / "image.png"
+    image = state / "image.png"
     image.write_bytes(PNG.read_bytes())
     endpoint = fixture.SuccessEndpoint([
-        fixture.sse_tool_calls("image", [("read_image", "image-call", json.dumps({"path": image.name}))]),
+        fixture.sse_tool_calls("image", [("read_image", "image-call", json.dumps({"path": str(image)}))]),
         fixture.sse_answer("image-answer", "reasoning", "message", "received")[0],
         fixture.sse_answer("recalled-answer", "reasoning-2", "message-2", "recalled")[0],
     ])
@@ -320,7 +321,7 @@ def prove_unsupported_retained(root):
         store = state / "store"
         processes.append(fixture.start_azure_image_host(store, endpoint))
         configured = fixture.command(
-            "session", "configure", "--store", store, "--workspace", workspace,
+            "session", "configure", "--store", store,
             "--record", state / "configure.json", "--key", "configure",
             "--connection", "images", "--model", chat_model(catalog_provider="azure", image=True, effortless=True),
             "--tools", "read_image", "--permission-mode", "bypass",

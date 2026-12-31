@@ -7,7 +7,7 @@ from human_cli_fixture import open_new_chat
 
 def first_chat_message(master, invoke, store, records):
     def sessions():
-        return {row["reference"] for row in invoke("session", "list", "--store", store, "--all")["sessions"]}
+        return {row["reference"] for row in invoke("session", "list", "--store", store)["sessions"]}
 
     before = set(records.glob("*.json"))
     existing = sessions()
@@ -22,6 +22,7 @@ def first_chat_message(master, invoke, store, records):
     assert len(captured) == 1, captured
     request = json.loads(captured.pop().read_text())
     assert request["kind"] == "message" and request["session"] == "" and request["require_model"] is True, request
+    assert "workspace" not in request["configuration"], request
     assert request["text"] == {"state": "value", "value": text}, request
     receipt = invoke("request", "recover", request["key"])
     assert receipt["answer"]["replayed"] is True, receipt

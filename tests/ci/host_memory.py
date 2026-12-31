@@ -195,7 +195,7 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
     endpoint = h2_endpoint(root, RAMP_TO)
     with served(endpoint, codex_args(binary, root, store, endpoint, RAMP_TO),
                 required_fields={"execution": "enabled"}) as (host, ready):
-        configuration = h2_fixture.codex_wait_configuration(root)
+        configuration = h2_fixture.codex_wait_configuration()
 
         def sample(start, stop):
             admit(ready, store, configuration, start, stop)

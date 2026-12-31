@@ -3,11 +3,10 @@ const client = @import("rui_client");
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(std.heap.c_allocator);
-    if (args.len != 4) return error.InvalidArguments;
-    const workspace: ?[]const u8 = if (std.mem.eql(u8, args[2], "-")) null else args[2];
+    if (args.len != 3) return error.InvalidArguments;
     var reply_buffer: client.ReplyBuffer = .{};
-    const reply = try client.listSessions(init.io, args[1], workspace, .{
-        .before = try std.fmt.parseInt(u64, args[3], 10),
+    const reply = try client.listSessions(init.io, args[1], .{
+        .before = try std.fmt.parseInt(u64, args[2], 10),
     }, std.Io.File.stdout(), &reply_buffer);
     switch (reply) {
         .report => {},

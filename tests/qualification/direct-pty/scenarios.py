@@ -47,7 +47,7 @@ class Fixture:
             self.host = model.start_host(self.store, f"http://127.0.0.1:{self.endpoint.server_port}/responses")
         (self.output / "ownership.json").write_text(json.dumps({"root": str(self.root), "host_pid": self.host.pid}))
         result = subprocess.run([self.binary, "session", "configure", "--store", str(self.store),
-            "--workspace", str(self.root), "--connection", "codex", "--model", "gpt-6-luna"],
+            "--connection", "codex", "--model", "gpt-6-luna"],
             env=self.env, capture_output=True, timeout=20)
         assert result.returncode == 0, ("configuration setup", result.stdout, result.stderr)
         configuration = json.loads(result.stdout)
@@ -267,8 +267,8 @@ def assert_navigation_history(screen, top, browsing, feed_rows):
         ("navigation marker row", lines[marked[0]], lines[marked[0] - 1], window[-1])
 
 
-def chat_info_ready(tty, folder):
-    fields = ("Effort", "Permissions", "Allowed tools", "Folder", "Model")
+def chat_info_ready(tty, caller_directory):
+    fields = ("Effort", "Permissions", "Allowed tools", "Model")
     actions = ("Rename", "Archive", "Copy last answer")
     def ready():
         box = composer_box(tty.screen.completed)
@@ -280,8 +280,8 @@ def chat_info_ready(tty, folder):
     assert [index for index, line in enumerate(lines) if re.search(r"Chat[ ─]+esc", line)] == [chat_footer_row(tty.screen.completed)], \
         ("single bottom info footer", tty.screen.completed)
     rows = composer_box(tty.screen.completed).rows
-    value = next(row.split("Folder", 1)[1].strip() for row in rows if row.strip().startswith("Folder"))
-    assert value.endswith("/" + folder), ("read-only Folder retains basename", value, folder)
+    assert not any(row.strip().startswith("Folder") for row in rows), ("unexpected Folder row", rows)
+    assert caller_directory not in tty.screen.completed, ("caller directory displayed", tty.screen.completed)
     action = next(index for index, row in enumerate(rows) if "Rename" in row)
     assert not rows[action - 1].strip(), ("chat info action separator", tty.screen.completed)
     assert not any(line.strip().startswith("Context") and "unknown" in line for line in lines), tty.screen.completed

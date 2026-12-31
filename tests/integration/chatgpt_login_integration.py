@@ -50,6 +50,9 @@ class IssuerHandler(fixture.SuccessHandler):
                 with self.server.lock:
                     getattr(self.server, seen).append(urllib.parse.parse_qs(body.decode(), strict_parsing=True))
                     status, answer = getattr(self.server, queue).pop(0)
+                if status is None:
+                    self.close_connection = True
+                    return
                 payload = json.dumps(answer).encode() if answer is not None else b""
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -263,7 +266,7 @@ def run():
         )
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json", "--key", "configure",
-            "--workspace", fixture.fixture_workspace(), "--connection", "chatgpt", "--model", "gpt-6-sol", "--tools", "none",
+            "--connection", "chatgpt", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["answer"]["session"]
@@ -356,7 +359,7 @@ def run():
             endpoint.responses.append(fixture.sse_answer("device-1", "device-r1", "device-m1", "device-code answer")[0])
         device_session = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure-device.json", "--key", "configure-device",
-            "--workspace", fixture.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
+            "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )["answer"]["session"]
         fixture.message(state, store, "device", device_session, "device-code message")
         fixture.wait_for(lambda: fixture.completed_observation(store, "device"), "device-code answer")
@@ -463,12 +466,14 @@ def run():
         assert (credential_file.read_bytes() if credential_file.exists() else None) == built_in_before
         assert saved_default() == default_before
         revoked_before = len(endpoint.revoke_requests)
+        with endpoint.lock:
+            endpoint.revocations.extend([(None, None)] * 3)
         named_out = subprocess.run([str(fixture.RUI), "auth", "logout", "chatgpt", "--connection", "work", "--test-chatgpt-fixture-endpoint", url],
                                    capture_output=True, text=True, timeout=30)
         assert named_out.returncode == 0 and named_out.stderr == "", named_out
-        assert named_out.stdout.startswith("Rui: Signed out of ChatGPT as work in the browser"), named_out
+        assert named_out.stdout == UNCONFIRMED.replace("ChatGPT:", "ChatGPT as work in the browser:"), named_out
         asked = endpoint.revoke_requests[revoked_before:]
-        assert asked and all(request["token"] == ["plan-refresh-named"] for request in asked), asked
+        assert [request["token"] for request in asked] == [["plan-refresh-named"]] * 3, asked
         assert not named_file_present(work_file), work_file.read_text() if work_file.exists() else None
         assert (credential_file.read_bytes() if credential_file.exists() else None) == built_in_before
         again = subprocess.run([str(fixture.RUI), "auth", "logout", "chatgpt", "--connection", "work", "--test-chatgpt-fixture-endpoint", url],

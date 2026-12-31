@@ -86,7 +86,7 @@ class NavigationTests(unittest.TestCase):
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, marker="Archived"))
                             self.assertFalse(composing(screen.replace("╮", " "), draft))
 
-    def test_chat_info_observes_fields_footer_and_fitted_folder(self):
+    def test_chat_info_observes_fields_footer_and_no_caller_directory(self):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
             from scenarios import chat_info_ready
 
@@ -100,22 +100,23 @@ class NavigationTests(unittest.TestCase):
 
         lines = ["History line 099", "TD4 history end", *composer_drawing(80, [
                  "   Effort          low", "   Permissions     run without asking",
-                 "   Allowed tools   bash", "   Folder          …/long-parent/specimen",
+                 "   Allowed tools   shell",
                  "   Model           gpt-6-luna", "",
                  "   Rename     Archive     Copy last answer", "", ""], "Chat", "esc")]
         chat_info_ready(Terminal(lines), "specimen")
-        for label in ("Effort", "Permissions", "Allowed tools", "Folder", "Model", "Rename", "Archive", "Copy last answer", "Chat", "esc"):
+        for label in ("Effort", "Permissions", "Allowed tools", "Model", "Rename", "Archive", "Copy last answer", "Chat", "esc"):
             with self.subTest(missing=label), self.assertRaisesRegex(AssertionError, "chat info fields and footer"):
                 chat_info_ready(Terminal([line.replace(label, "missing") for line in lines]), "specimen")
         for label in ("Tools", "Loaded tools", "Model offer"):
             with self.subTest(misleading_tools_label=label), self.assertRaisesRegex(AssertionError, "chat info fields and footer"):
                 chat_info_ready(Terminal([line.replace("Allowed tools", label) for line in lines]), "specimen")
         with self.assertRaisesRegex(AssertionError, "chat info fields and footer"):
-            chat_info_ready(Terminal([line.replace("…/long-parent/specimen", "unavailable") for line in lines]), "specimen")
+            chat_info_ready(Terminal([line.replace("gpt-6-luna", "unavailable") for line in lines]), "specimen")
         for changed, expected in (
                 ([*lines, " Chat                esc"], "single bottom info footer"),
-                ([line.replace("…/long-parent/specimen", "…/long-parent/spec    ") for line in lines], "Folder retains basename"),
-                ([*lines[:8], composer_drawing(80, ["not a gap"])[1], *lines[9:]], "chat info action separator")):
+                ([line.replace("History line 099", "…/long-parent/specimen") for line in lines], "caller directory displayed"),
+                ([*lines[:7], composer_drawing(80, ["   Folder          /project"])[1], *lines[7:]], "unexpected Folder row"),
+                ([*lines[:7], composer_drawing(80, ["not a gap"])[1], *lines[8:]], "chat info action separator")):
             with self.subTest(expected=expected), self.assertRaisesRegex(AssertionError, expected):
                 chat_info_ready(Terminal(changed), "specimen")
 

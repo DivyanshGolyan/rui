@@ -6,9 +6,9 @@ import subprocess
 import sys
 import time
 
+import bash_fixture as bash
 import model_fixture as fixture
 from host_process import HostDiagnostics, ReleaseGate, dispose_all, retain_failure_state
-from bash_fixture import action_for, add_exchange, allow, configure, execution_custody_idle, process_exists
 
 
 def gated_producer(gate, *, prepare="", finish=""):
@@ -67,8 +67,6 @@ def prove_producer_readiness(state):
 
 
 def prove_native_background(state, *, deadline=None):
-    from bash_fixture import dispose_owner_case
-
     deadline = time.monotonic() + 220 if deadline is None else deadline
 
     def command(*args, **options):
@@ -90,14 +88,8 @@ def prove_native_background(state, *, deadline=None):
         workspace.mkdir()
         gate = ReleaseGate(workspace / "producer-gate")
         producer = recorded_producer(gate, "native-final-", separator="\n", pairs=2200)
-        arguments = json.dumps({
-            "cmd": producer,
-            "description": "Wait for native release", "timeout_ms": 30000,
-        }, ensure_ascii=False, separators=(",", ":"))
-        responses = [
-            fixture.sse_tool_calls(f"{name}-calls", [("bash", f"{name}-call", arguments)]),
-            fixture.sse_answer(f"{name}-answer", f"{name}-reason", f"{name}-message", "original answer")[0],
-        ]
+        responses = []
+        bash.add_exchange(responses, name, producer, directory=workspace, answer="original answer", timeout_ms=30000)
         if name in ("approval", "running"):
             responses.append(fixture.sse_answer(f"{name}-final-answer", f"{name}-final-reason", f"{name}-final-message", "final delivered")[0])
         endpoint = fixture.SuccessEndpoint(responses)
@@ -108,19 +100,22 @@ def prove_native_background(state, *, deadline=None):
             host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=capacity)
             diagnostics = HostDiagnostics(host)
             store = case / "store"
-            session = configure(case, store, "configure", workspace=workspace)
+            session = bash.configure(case, store, "configure")
             fixture.message(case, store, "message", session, "run ordinary Bash")
-            action = wait_for(lambda: action_for(store, session), "ordinary foreground Action")
+            action = bash.allow_open(case, store, name, session, deadline=deadline)
+            shell = fixture.shell_id(json.loads(endpoint.requests[1]), f"{name}-open")
+            arguments = json.dumps({"operation": "run", "id": shell, "cmd": producer,
+                                    "description": f"Run {name} command", "timeout_ms": 30000}, separators=(",", ":"))
             identity = action["action"]
             assert fixture.read_action(store, session, identity, "arguments") == arguments.encode(), action
             pending = command("action", "read", "--store", store, "--session", session, "--action", identity)
             assert pending["state"] == "waiting_approval" and pending["final"] is None, pending
             if name != "approval":
-                allow(case, store, "allow", session, identity)
+                bash.allow(case, store, "allow", session, identity)
                 pid = wait_for_producer_pid(workspace, wait_for, "fsynced producer launch")
-                assert process_exists(pid)
+                assert bash.process_exists(pid)
             gate.assert_held()
-            assert len(endpoint.requests) == 1, endpoint.requests
+            assert len(endpoint.requests) == 2, endpoint.requests
             assert fixture.completed_observation(store, "message") is None
             promoted = command(
                 "action", "background", "--store", store, "--session", session,
@@ -131,19 +126,19 @@ def prove_native_background(state, *, deadline=None):
             assert answer["status"] == "accepted" and answer["action_selection"]["kind"] == "background", promoted
             if capacity == 1:
                 assert fixture.completed_observation(store, "message") is None
-                assert len(endpoint.requests) == 1 and process_exists(pid)
+                assert len(endpoint.requests) == 2 and bash.process_exists(pid)
             else:
                 answer = promoted["answer"]
                 assert answer["status"] == "accepted" and answer["replayed"] is False, promoted
                 assert answer["action_selection"]["kind"] == "background" and int(answer["action_selection"]["position"]) > 0, promoted
                 wait_for(lambda: fixture.completed_observation(store, "message"), "immutable original receipt continuation")
                 assert fixture.read_result(store, "message") == b"original answer"
-                assert len(endpoint.requests) == 2, endpoint.requests
-                continuation = json.loads(endpoint.requests[1])
-                outputs = [item for item in continuation["input"] if item.get("type") == "function_call_output"]
-                assert len(outputs) == 1 and outputs[0]["call_id"] == f"{name}-call", outputs
-                receipt = outputs[0]["output"]
-                assert json.loads(receipt) == {"action": identity, "execution": "background", "accepted": True, "note": fixture.BACKGROUND_RECEIPT_NOTE}, outputs
+                assert len(endpoint.requests) == 3, endpoint.requests
+                continuation = json.loads(endpoint.requests[2])
+                setup, receipt_output = [item for item in continuation["input"] if item.get("type") == "function_call_output"]
+                assert setup["call_id"] == f"{name}-open" and receipt_output["call_id"] == f"{name}-call", continuation
+                receipt = receipt_output["output"]
+                assert json.loads(receipt) == {"action": identity, "execution": "background", "accepted": True, "note": fixture.BACKGROUND_RECEIPT_NOTE}, receipt
                 assert "native-final-" not in receipt
                 if name == "approval":
                     assert not (workspace / "launches").exists()
@@ -152,17 +147,17 @@ def prove_native_background(state, *, deadline=None):
                     assert any(item["turn"] == current["work"]["turn"] and item["outcome"] == "completed" for item in current["recent_messages"]), current
                     assert [item["action"] for item in current["actionable_permissions"]] == [identity], current
                     assert current["work"]["actions"]["decide"] == identity, current
-                    allow(case, store, "allow", session, identity)
+                    bash.allow(case, store, "allow", session, identity)
                     pid = wait_for_producer_pid(workspace, wait_for, "approval after original Turn closed")
-                assert process_exists(pid)
+                assert bash.process_exists(pid)
                 assert (workspace / "launches").read_text() == f"{pid}\n"
                 replay = command("request", "recover", "--store", store, "--record", case / "promote.json", "--kind", "action-background")
                 assert replay["answer"]["replayed"] is True and replay["answer"]["action_selection"] == answer["action_selection"], replay
-                foreign = configure(case, store, "foreign-configure", workspace=workspace)
+                foreign = bash.configure(case, store, "foreign-configure")
                 refused = command("action", "background", "--store", store, "--session", foreign, "--action", identity, "--key", "foreign", "--record", case / "foreign.json", expect=3)
                 assert refused["answer"]["status"] == "rejected" and refused["answer"]["code"] == "target_mismatch", refused
             gate.assert_held()
-            assert (workspace / "launches").read_text() == f"{pid}\n" and process_exists(pid)
+            assert (workspace / "launches").read_text() == f"{pid}\n" and bash.process_exists(pid)
             if name == "stopped":
                 stopped = command("session", "stop", "--store", store, "--session", session, "--key", "stop", "--record", case / "stop.json")
                 assert stopped["answer"]["status"] == "accepted", stopped
@@ -172,7 +167,7 @@ def prove_native_background(state, *, deadline=None):
                 lambda: (value if (value := command("action", "read", "--store", store, "--session", session, "--action", identity))["state"] == "resolved" else None),
                 "explicit sole final Resolution",
             )
-            wait_for(lambda: not process_exists(pid), "exact producer PID retired")
+            wait_for(lambda: not bash.process_exists(pid), "exact producer PID retired")
             assert (workspace / "launches").read_text() == f"{pid}\n"
             assert fixture.read_action(store, session, identity, "arguments") == arguments.encode()
             metadata = {key: first["final"][key] for key in ("position", "code", "content")}
@@ -199,21 +194,22 @@ def prove_native_background(state, *, deadline=None):
             assert replay["answer"]["action_selection"] == promoted["answer"]["action_selection"], replay
             if capacity == 1:
                 wait_for(lambda: fixture.completed_observation(store, "message"), "original continuation waits for background credit release")
-                delivered = json.loads(endpoint.requests[1])
-                outputs = [item for item in delivered["input"] if item.get("type") == "function_call_output"]
-                assert len(outputs) == 1 and json.loads(outputs[0]["output"])["execution"] == "background", outputs
+                delivered = json.loads(endpoint.requests[2])
+                setup, receipt_output = [item for item in delivered["input"] if item.get("type") == "function_call_output"]
+                assert setup["call_id"] == f"{name}-open" and receipt_output["call_id"] == f"{name}-call", delivered
+                assert json.loads(receipt_output["output"])["execution"] == "background", receipt_output
                 final_message = [item for item in delivered["input"] if item.get("role") == "user"][-1]
                 assert final_message["content"][1]["text"].encode() == assembled, final_message
                 assert fixture.read_result(store, f"rui.core/action-final/{identity}") == b"original answer"
             else:
-                assert outputs[0]["output"] == receipt
-            wait_for(lambda: execution_custody_idle(store, session), "producer cleanup before reuse")
-            expected_requests = 3 if name in ("approval", "running") else 2
-            if expected_requests == 3:
+                assert receipt_output["output"] == receipt
+            wait_for(lambda: bash.execution_custody_idle(store, session), "producer cleanup before reuse")
+            expected_requests = 4 if name in ("approval", "running") else 3
+            if expected_requests == 4:
                 final_key = f"rui.core/action-final/{identity}"
                 wait_for(lambda: fixture.completed_observation(store, final_key), "final input wakes the idle Session")
                 assert fixture.read_result(store, final_key) == b"final delivered"
-                delivered = json.loads(endpoint.requests[2])
+                delivered = json.loads(endpoint.requests[3])
                 messages = [item for item in delivered["input"] if item.get("role") == "user"]
                 final_message = messages[-1]["content"]
                 assert final_message[0]["text"].startswith(f"[Rui: background Action {identity} reached its final Resolution."), final_message
@@ -226,8 +222,8 @@ def prove_native_background(state, *, deadline=None):
             dispose_all(
                 gate.release,
                 lambda: fixture.command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host.poll() is None else None,
-                lambda: fixture.wait_for(lambda: not process_exists(pid), "owned producer disposal", timeout=5) if pid is not None else None,
-                lambda: dispose_owner_case(host, endpoint),
+                lambda: fixture.wait_for(lambda: not bash.process_exists(pid), "owned producer disposal", timeout=5) if pid is not None else None,
+                lambda: bash.dispose_owner_case(host, endpoint),
                 lambda: (case / "witness.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"),
                 lambda: (case / "host.stderr").write_bytes(diagnostics.tail()) if failed and diagnostics is not None else None,
                 lambda: print("Native background Host diagnostics: " + diagnostics.tail()[-4096:].decode(errors="replace"), file=sys.stderr) if failed and diagnostics is not None else None,
@@ -238,8 +234,6 @@ def prove_native_background(state, *, deadline=None):
 
 
 def prove_model_transcript_read(state, *, deadline=None):
-    from bash_fixture import dispose_owner_case
-
     deadline = time.monotonic() + 180 if deadline is None else deadline
     case = state / "model-transcript-read"
     case.mkdir(mode=0o700)
@@ -249,7 +243,7 @@ def prove_model_transcript_read(state, *, deadline=None):
     gate = ReleaseGate(workspace / "producer-gate")
     producer = recorded_producer(gate, "model-read-", separator=" ", pairs=1)
     responses = []
-    add_exchange(responses, "read-target", producer, answer="producer accepted", timeout_ms=30000)
+    bash.add_exchange(responses, "read-target", producer, directory=workspace, answer="producer accepted", timeout_ms=30000)
     endpoint = fixture.SuccessEndpoint(responses)
     host = session = pid = None
     evidence = {}
@@ -284,26 +278,26 @@ def prove_model_transcript_read(state, *, deadline=None):
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         configured = command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash,read_transcript", "--permission-mode", "ask",
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "read_transcript,shell", "--permission-mode", "ask",
         )
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["context"]["session"]
         fixture.message(case, store, "target", session, "Start the ordinary gated Bash target")
-        target = wait_for(lambda: action_for(store, session), "ordinary Bash awaiting approval")
+        target = bash.allow_open(case, store, "read-target", session, deadline=deadline)
         identity = target["action"]
         pending = command("action", "read", "--store", store, "--session", session, "--action", identity)
         assert pending["state"] == "waiting_approval" and pending["final"] is None, pending
         promoted = command("action", "background", "--store", store, "--session", session, "--action", identity, "--key", "promote", "--record", case / "promote.json")
         assert promoted["answer"]["status"] == "accepted", promoted
         wait_for(lambda: fixture.completed_observation(store, "target"), "original receipt continuation")
-        assert len(endpoint.requests) == 2 and not (workspace / "launches").exists()
+        assert len(endpoint.requests) == 3 and not (workspace / "launches").exists()
         first = json.loads(endpoint.requests[0])
         offered = [tool["name"] for item in first["input"] if item.get("type") == "additional_tools" for tool in item["tools"]]
         assert "read_transcript" in offered and "read_action" not in offered, first
-        allow(case, store, "allow", session, identity)
+        bash.allow(case, store, "allow", session, identity)
         pid = wait_for_producer_pid(workspace, wait_for, "fsynced single producer launch")
-        assert process_exists(pid)
+        assert bash.process_exists(pid)
         running = command("action", "read", "--store", store, "--session", session, "--action", identity)
         assert running["state"] == "attempted" and running["final"] is None, running
         with endpoint.lock:
@@ -316,20 +310,20 @@ def prove_model_transcript_read(state, *, deadline=None):
         assert final["final"]["code"] == "succeeded", final
         assert final["final"]["window"]["text"].encode() == b"Bash succeeded. Exit code: 0.\nstdout:\n" + (workspace / "expected-final").read_bytes()
         wait_for(lambda: fixture.completed_observation(store, f"rui.core/action-final/{identity}"), "final input before explicit model read")
-        assert len(endpoint.requests) == 3
+        assert len(endpoint.requests) == 4
         model_read("final-read", "Bash succeeded. Exit code: 0.")
-        assert len(endpoint.requests) == 5
+        assert len(endpoint.requests) == 6
         assert (workspace / "launches").read_text() == f"{pid}\n"
-        wait_for(lambda: not process_exists(pid), "exact producer retirement")
-        wait_for(lambda: execution_custody_idle(store, session), "model read and producer custody retirement")
+        wait_for(lambda: not bash.process_exists(pid), "exact producer retirement")
+        wait_for(lambda: bash.execution_custody_idle(store, session), "model read and producer custody retirement")
         evidence.update(action=identity, pid=pid, launches=1, requests=len(endpoint.requests))
     finally:
         failed = sys.exception() is not None
         dispose_all(
             gate.release,
             lambda: command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host is not None and host.poll() is None else None,
-            lambda: fixture.wait_for(lambda: not process_exists(pid), "owned model-read producer disposal", timeout=5) if pid is not None else None,
-            lambda: dispose_owner_case(host, endpoint),
+            lambda: fixture.wait_for(lambda: not bash.process_exists(pid), "owned model-read producer disposal", timeout=5) if pid is not None else None,
+            lambda: bash.dispose_owner_case(host, endpoint),
             lambda: (case / "witness.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"),
             lambda: (case / "provider-requests.json").write_text(json.dumps([json.loads(body) for body in endpoint.requests], ensure_ascii=False, indent=2) + "\n"),
         )
@@ -337,8 +331,6 @@ def prove_model_transcript_read(state, *, deadline=None):
 
 
 def prove_automatic_background(state, *, deadline=None):
-    from bash_fixture import dispose_owner_case
-
     deadline = time.monotonic() + 150 if deadline is None else deadline
     outcomes = []
     for name in ("threshold", "deadline"):
@@ -350,7 +342,7 @@ def prove_automatic_background(state, *, deadline=None):
         producer = gated_producer(gate, prepare="import time; time.sleep(0.25)", finish="print('automatic final')")
         timeout = 1200 if name == "deadline" else 600_000
         responses = []
-        add_exchange(responses, name, producer, answer="model continued", timeout_ms=timeout)
+        bash.add_exchange(responses, name, producer, directory=workspace, answer="model continued", timeout_ms=timeout)
         responses.append(fixture.sse_answer(name + "-delivered", name + "-reason", name + "-message", "final woke model")[0])
         endpoint = fixture.SuccessEndpoint(responses)
         host = session = pid = None
@@ -366,11 +358,11 @@ def prove_automatic_background(state, *, deadline=None):
             endpoint.start()
             host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", "--set", "execution.backgroundAfterMs=100", call_ceiling=2)
             store = case / "store"
-            session = configure(case, store, "configure", workspace=workspace)
+            session = bash.configure(case, store, "configure")
             fixture.message(case, store, "message", session, "Sleep past the Host threshold")
-            action = wait_for(lambda: action_for(store, session), "foreground Bash Action")
+            action = bash.allow_open(case, store, name, session, deadline=deadline)
             identity = action["action"]
-            allow(case, store, "allow", session, identity)
+            bash.allow(case, store, "allow", session, identity)
             pid = wait_for_producer_pid(workspace, wait_for, "Bash slept past the threshold")
             gate.assert_held()
             threshold_key = f"rui.core/action-threshold/{identity}"
@@ -378,9 +370,10 @@ def prove_automatic_background(state, *, deadline=None):
             wait_for(lambda: fixture.completed_observation(store, "message"), "model continues while Action runs")
             assert fixture.read_result(store, "message") == b"model continued"
             if name != "deadline":
-                assert process_exists(pid) and len(endpoint.requests) == 2
-            outputs = [item for item in json.loads(endpoint.requests[1])["input"] if item.get("type") == "function_call_output"]
-            assert len(outputs) == 1 and json.loads(outputs[0]["output"]) == {"action": identity, "execution": "background", "accepted": True, "note": fixture.BACKGROUND_RECEIPT_NOTE}, outputs
+                assert bash.process_exists(pid) and len(endpoint.requests) == 3
+            setup, output = [item for item in json.loads(endpoint.requests[2])["input"] if item.get("type") == "function_call_output"]
+            assert setup["call_id"] == f"{name}-open" and output["call_id"] == f"{name}-call", output
+            assert json.loads(output["output"]) == {"action": identity, "execution": "background", "accepted": True, "note": fixture.BACKGROUND_RECEIPT_NOTE}, output
             if name != "deadline":
                 gate.release()
             final = wait_for(lambda: value if (value := command("action", "read", "--store", store, "--session", session, "--action", identity))["state"] == "resolved" else None, "sole final Resolution")
@@ -390,21 +383,19 @@ def prove_automatic_background(state, *, deadline=None):
             final_key = f"rui.core/action-final/{identity}"
             wait_for(lambda: fixture.completed_observation(store, final_key), "final Resolution wakes idle model")
             assert fixture.read_result(store, final_key) == b"final woke model"
-            delivered = [item for item in json.loads(endpoint.requests[2])["input"] if item.get("role") == "user"][-1]
+            delivered = [item for item in json.loads(endpoint.requests[3])["input"] if item.get("role") == "user"][-1]
             assert delivered["content"][1]["text"] == final["final"]["window"]["text"], delivered
-            wait_for(lambda: not process_exists(pid), "producer retirement")
-            wait_for(lambda: execution_custody_idle(store, session), "all Action and model custody released")
-            assert len(endpoint.requests) == 3
+            wait_for(lambda: not bash.process_exists(pid), "producer retirement")
+            wait_for(lambda: bash.execution_custody_idle(store, session), "all Action and model custody released")
+            assert len(endpoint.requests) == 4
             evidence.update(action=identity, requests=len(endpoint.requests), final=final["final"])
             outcomes.append(evidence)
         finally:
-            dispose_all(gate.release, lambda: dispose_owner_case(host, endpoint), lambda: (case / "witness.json").write_text(json.dumps(evidence, indent=2) + "\n"))
+            dispose_all(gate.release, lambda: bash.dispose_owner_case(host, endpoint), lambda: (case / "witness.json").write_text(json.dumps(evidence, indent=2) + "\n"))
     return outcomes
 
 
 def prove_message_background_and_stop(state, *, deadline=None):
-    from bash_fixture import dispose_owner_case
-
     deadline = time.monotonic() + 180 if deadline is None else deadline
     case = state / "message-background-stop"
     case.mkdir(mode=0o700)
@@ -412,12 +403,10 @@ def prove_message_background_and_stop(state, *, deadline=None):
     workspace.mkdir()
     store = case / "store"
     gate = ReleaseGate(workspace / "producer-gate")
-    args = json.dumps({"cmd": gated_producer(gate),
-                       "description": "Wait for a new message", "timeout_ms": 60000})
-    endpoint = fixture.SuccessEndpoint([
-        fixture.sse_tool_calls("message-target-calls", [("bash", "message-target-call", args)]),
-        fixture.sse_answer("message-answer", "message-reason", "message-output", "message acknowledged")[0],
-    ])
+    responses = []
+    bash.add_exchange(responses, "message-target", gated_producer(gate), directory=workspace,
+                      answer="message acknowledged", timeout_ms=60000)
+    endpoint = fixture.SuccessEndpoint(responses)
     host = session = pid = None
     evidence = {}
 
@@ -429,24 +418,24 @@ def prove_message_background_and_stop(state, *, deadline=None):
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         configured = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash,stop_action", "--permission-mode", "ask",
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell,stop_action", "--permission-mode", "ask",
         )
         session = configured["context"]["session"]
         fixture.message(case, store, "target", session, "Start a long running command")
-        identity = wait_for(lambda: action_for(store, session), "target awaiting approval")["action"]
-        allow(case, store, "allow", session, identity)
+        identity = bash.allow_open(case, store, "message-target", session, deadline=deadline)["action"]
+        bash.allow(case, store, "allow", session, identity)
         pid = wait_for_producer_pid(workspace, wait_for, "target process running")
-        assert process_exists(pid)
+        assert bash.process_exists(pid)
         gate.assert_held()
         fixture.message(case, store, "interrupt", session, "Please answer this message")
         wait_for(lambda: fixture.completed_observation(store, "interrupt"), "new message answered")
         assert fixture.read_result(store, "interrupt") == b"message acknowledged"
-        continuation = json.loads(endpoint.requests[1])
+        continuation = json.loads(endpoint.requests[2])
         outputs = [item for item in continuation["input"] if item.get("type") == "function_call_output" and item.get("call_id") == "message-target-call"]
         assert len(outputs) == 1 and json.loads(outputs[0]["output"]) == {"action": identity, "execution": "background", "accepted": True, "note": fixture.BACKGROUND_RECEIPT_NOTE}, outputs
         assert any("Please answer this message" in json.dumps(item) for item in continuation["input"] if item.get("role") == "user"), continuation
-        assert process_exists(pid)
+        assert bash.process_exists(pid)
         with endpoint.lock:
             endpoint.responses.extend([
                 fixture.sse_tool_calls("stop-calls", [("stop_action", "stop-call", json.dumps({"action": identity}))]),
@@ -460,7 +449,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
             "stopped Action resolution",
         )
         assert final["final"]["code"] == "cancelled", final
-        wait_for(lambda: not process_exists(pid), "stopped process retired")
+        wait_for(lambda: not bash.process_exists(pid), "stopped process retired")
         assert fixture.completed_observation(store, f"rui.core/action-final/{identity}") is None
         stop_input = json.loads(endpoint.requests[-1])
         stop_outputs = [item for item in stop_input["input"] if item.get("type") == "function_call_output" and item.get("call_id") == "stop-call"]
@@ -473,8 +462,8 @@ def prove_message_background_and_stop(state, *, deadline=None):
         dispose_all(
             gate.release,
             lambda: fixture.command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host is not None and host.poll() is None else None,
-            lambda: fixture.wait_for(lambda: not process_exists(pid), "owned producer disposal", timeout=5) if pid is not None else None,
-            lambda: dispose_owner_case(host, endpoint),
+            lambda: fixture.wait_for(lambda: not bash.process_exists(pid), "owned producer disposal", timeout=5) if pid is not None else None,
+            lambda: bash.dispose_owner_case(host, endpoint),
             lambda: (case / "witness.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"),
             lambda: (case / "provider-requests.json").write_text(json.dumps([json.loads(body) for body in endpoint.requests], ensure_ascii=False, indent=2) + "\n"),
             lambda: retain_failure_state("message background and stop failure state", case) if failed else None,
@@ -482,7 +471,6 @@ def prove_message_background_and_stop(state, *, deadline=None):
     return evidence
 
 def prove_client_action_stop(state, *, deadline=None):
-    from bash_fixture import dispose_owner_case
     from canonical_fixture import announced
 
     deadline = time.monotonic() + 120 if deadline is None else deadline
@@ -501,21 +489,20 @@ def prove_client_action_stop(state, *, deadline=None):
         workspace.mkdir()
         gate = ReleaseGate(workspace / "gate")
         producer = "import pathlib; pathlib.Path('ready').write_text('ready'); open('gate','rb').read(); print('late result')"
-        arguments = json.dumps({"cmd": "exec " + shlex.join([sys.executable, "-c", producer]), "description": "Held Action", "timeout_ms": 30000})
-        endpoint = fixture.SuccessEndpoint([
-            fixture.sse_tool_calls("stop-calls", [("bash", "held", arguments)]),
-            fixture.sse_answer("stop-answer", "stop-reason", "stop-message", "original answer")[0],
-        ])
+        responses = []
+        bash.add_exchange(responses, "stop", "exec " + shlex.join([sys.executable, "-c", producer]),
+                          directory=workspace, answer="original answer", timeout_ms=30000)
+        endpoint = fixture.SuccessEndpoint(responses)
         host = session = None
         try:
             endpoint.start()
             store = case / "store"
             host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
-            session = configure(case, store, "configure", workspace=workspace)
+            session = bash.configure(case, store, "configure")
             fixture.message(case, store, "message", session, "run")
-            action = wait_for(lambda: action_for(store, session), "Action awaiting permission")["action"]
+            action = bash.allow_open(case, store, "stop", session, deadline=deadline)["action"]
             if mode == "running":
-                allow(case, store, "allow", session, action)
+                bash.allow(case, store, "allow", session, action)
                 wait_for(lambda: (workspace / "ready").exists(), "running Action before stop")
             command("action", "background", "--store", store, "--session", session, "--action", action,
                     "--key", "background", "--record", case / "background.json")
@@ -537,16 +524,16 @@ def prove_client_action_stop(state, *, deadline=None):
             observed = command("request", "inspect", handle)
             assert observed["observation"]["kind"] == "action_stop", observed
             assert observed["observation"]["resolution_position"] is None, observed
-            foreign = configure(case, store, "foreign", workspace=workspace)
+            foreign = bash.configure(case, store, "foreign")
             refused = command("action", "stop", "--store", store, "--session", foreign, "--action", action,
                               "--key", "foreign-stop", "--record", case / "foreign-stop.json", expect=3)
             assert refused["answer"]["code"] == "target_mismatch", refused
             unknown = command("action", "stop", "--store", store, "--session", session, "--action", "9223372036854775807",
                               "--key", "unknown", "--record", case / "unknown.json", expect=3)
             assert unknown["answer"]["code"] == "unknown_action", unknown
-            wait_for(lambda: execution_custody_idle(store, session), "stop cleanup")
+            wait_for(lambda: bash.execution_custody_idle(store, session), "stop cleanup")
             assert command("request", "inspect", "--store", store, "--key", f"rui.core/action-final/{action}")["observation"]["status"] == "absent"
-            assert len(endpoint.requests) == 2 and fixture.read_result(store, "message") == b"original answer"
+            assert len(endpoint.requests) == 3 and fixture.read_result(store, "message") == b"original answer"
             if mode == "waiting":
                 assert not (workspace / "ready").exists()
             outcomes.append({"mode": mode, "action": action, "handle": handle, "final": final["final"]["position"]})
@@ -555,15 +542,13 @@ def prove_client_action_stop(state, *, deadline=None):
             dispose_all(
                 gate.release,
                 lambda: fixture.command("session", "stop", "--store", case / "store", "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host.poll() is None else None,
-                lambda: dispose_owner_case(host, endpoint),
+                lambda: bash.dispose_owner_case(host, endpoint),
                 lambda: retain_failure_state("client Action stop failure state", case) if failed else None,
             )
     return outcomes
 
 
 def prove_background_action_values(state, *, deadline=None):
-    from bash_fixture import dispose_owner_case
-
     deadline = time.monotonic() + 150 if deadline is None else deadline
     case = state / "background-action-values"
     case.mkdir(mode=0o700)
@@ -593,11 +578,10 @@ printf '%%s' %s | "$rui" action publish --key second >second-receipt
 gate 2
 printf 'ordinary stdout final\\n'
 """ % (shlex.quote(value_one), shlex.quote(value_one), shlex.quote(value_two)))
-    arguments = json.dumps({"cmd": shlex.join(["bash", str(producer), str(fixture.RUI)]),
-                            "description": "Publish values while running", "timeout_ms": 90000})
-    endpoint = fixture.SuccessEndpoint([
-        fixture.sse_tool_calls("value-calls", [("bash", "value-call", arguments)]),
-        fixture.sse_answer("initial", "initial-reason", "initial-message", "initial complete")[0],
+    responses = []
+    bash.add_exchange(responses, "value", shlex.join(["bash", str(producer), str(fixture.RUI)]),
+                      directory=workspace, answer="initial complete", timeout_ms=90000)
+    endpoint = fixture.SuccessEndpoint([*responses,
         fixture.sse_answer("value-one", "value-one-reason", "value-one-message", "first received")[0],
         fixture.sse_answer("value-two", "value-two-reason", "value-two-message", "second received")[0],
         fixture.sse_answer("final", "final-reason", "final-message", "final received")[0],
@@ -613,10 +597,10 @@ printf 'ordinary stdout final\\n'
         endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         diagnostics = HostDiagnostics(host)
-        session = configure(case, store, "configure", workspace=workspace)
+        session = bash.configure(case, store, "configure")
         fixture.message(case, store, "message", session, "run value publisher")
-        identity = wait_for(lambda: action_for(store, session), "publisher awaiting permission")["action"]
-        allow(case, store, "allow", session, identity)
+        identity = bash.allow_open(case, store, "value", session, deadline=deadline)["action"]
+        bash.allow(case, store, "allow", session, identity)
         wait_for(lambda: (workspace / "ready").exists(), "publisher running")
         pid = int((workspace / "ready").read_text())
         fixture.command("action", "background", "--store", store, "--session", session, "--action", identity,
@@ -624,20 +608,20 @@ printf 'ordinary stdout final\\n'
         wait_for(lambda: fixture.completed_observation(store, "message"), "background continuation")
         original_result = fixture.read_result(store, "message")
         assert original_result == b"initial complete", original_result
-        assert process_exists(pid)
+        assert bash.process_exists(pid)
         wait_for(lambda: (workspace / "waiting-0").exists(), "publisher waiting at first gate")
         gates[0].assert_held()
         gates[0].release()
         wait_for(lambda: (workspace / "first-receipt").exists(), "first publication receipt")
         wait_for(lambda: fixture.completed_observation(store, f"rui.core/action-value/{identity}/1"), "first value delivered")
-        assert process_exists(pid)
+        assert bash.process_exists(pid)
         wait_for(lambda: (workspace / "waiting-1").exists(), "publisher waiting at second gate")
         gates[1].assert_held()
         assert fixture.command("action", "read", "--store", store, "--session", session, "--action", identity)["state"] != "resolved"
         first_receipt = json.loads((workspace / "first-receipt").read_text())
         assert str(first_receipt["action_id"]) == str(identity) and str(first_receipt["ordinal"]) == "1", first_receipt
         assert first_receipt["admission_id"] is not None and first_receipt["replayed"] is False, first_receipt
-        first = json.loads(endpoint.requests[2])
+        first = json.loads(endpoint.requests[3])
         first_user = [item for item in first["input"] if item.get("role") == "user"][-1]["content"]
         assert fixture.read_result(store, "message") == original_result
         assert first_user[1]["text"] == value_one, first_user
@@ -646,7 +630,7 @@ printf 'ordinary stdout final\\n'
         gates[1].release()
         wait_for(lambda: (workspace / "second-receipt").exists(), "second publication receipt")
         wait_for(lambda: fixture.completed_observation(store, f"rui.core/action-value/{identity}/2"), "second value delivered")
-        assert process_exists(pid)
+        assert bash.process_exists(pid)
         wait_for(lambda: (workspace / "waiting-2").exists(), "publisher waiting at final gate")
         gates[2].assert_held()
         assert fixture.command("action", "read", "--store", store, "--session", session, "--action", identity)["state"] != "resolved"
@@ -655,22 +639,22 @@ printf 'ordinary stdout final\\n'
         assert replay_receipt == {**first_receipt, "replayed": True}, replay_receipt
         assert str(second_receipt["action_id"]) == str(identity) and str(second_receipt["ordinal"]) == "2", second_receipt
         assert second_receipt["admission_id"] is not None and second_receipt["replayed"] is False, second_receipt
-        second = json.loads(endpoint.requests[3])
+        second = json.loads(endpoint.requests[4])
         users = [item["content"] for item in second["input"] if item.get("role") == "user"]
         assert fixture.read_result(store, "message") == original_result
         assert users[-1][0]["text"] == f"[Rui: background Action {identity} published value 2. The value follows.]\n", users[-1]
         assert users[-1][1]["text"] == value_two, users[-1]
         assert sum(part.get("text") == value_one for item in users for part in item) == 1, users
         assert "ordinary stdout" not in json.dumps(users), users
-        assert len(endpoint.requests) == 4, endpoint.requests
+        assert len(endpoint.requests) == 5, endpoint.requests
         gates[2].release()
         wait_for(lambda: fixture.completed_observation(store, f"rui.core/action-final/{identity}"), "final delivered")
-        wait_for(lambda: not process_exists(pid), "publisher exited")
-        final = json.loads(endpoint.requests[4])
+        wait_for(lambda: not bash.process_exists(pid), "publisher exited")
+        final = json.loads(endpoint.requests[5])
         final_user = [item for item in final["input"] if item.get("role") == "user"][-1]["content"]
         assert f"background Action {identity} reached its final Resolution" in final_user[0]["text"], final_user
         assert "ordinary stdout before values" in final_user[1]["text"] and "ordinary stdout final" in final_user[1]["text"], final_user
-        assert len(endpoint.requests) == 5, endpoint.requests
+        assert len(endpoint.requests) == 6, endpoint.requests
         final_label = f"[Rui: background Action {identity} reached its final Resolution."
         assert sum(json.dumps(json.loads(body)).count(final_label) for body in endpoint.requests) == 1, endpoint.requests
         assert fixture.read_result(store, "message") == original_result
@@ -680,7 +664,7 @@ printf 'ordinary stdout final\\n'
         dispose_all(
             *(gate.release for gate in gates),
             lambda: fixture.command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host is not None and host.poll() is None else None,
-            lambda: dispose_owner_case(host, endpoint),
+            lambda: bash.dispose_owner_case(host, endpoint),
             lambda: (case / "provider-requests.json").write_text(json.dumps([json.loads(body) for body in endpoint.requests], ensure_ascii=False, indent=2) + "\n"),
             lambda: (case / "host.stderr").write_bytes(diagnostics.tail()) if failed and diagnostics is not None else None,
             lambda: retain_failure_state("background action values failure state", case) if failed else None,

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import json
 import pathlib
+import shlex
 import shutil
-import sqlite3
 import tempfile
 
 import bash_fixture
@@ -14,38 +14,78 @@ from host_process import canonical_fixture_root, dispose_all, retain_failure_sta
 from bash_fixture import dispose_owner_case, execution_idle, stage_action
 
 
-def continuation_endpoint(names):
-    specs = [
-        fixture.ResponseSpec(
-            fixture.sse_answer(
-                f"{name}-continuation",
-                f"{name}-continuation-reasoning",
-                f"{name}-continuation-message",
-                "continued",
-            )[0],
-            {},
-        )
-        for name in names
-    ]
-    endpoint = fixture.SuccessEndpoint(specs)
+def pending_endpoint(state, cases):
+    proposals = []
+    continuations = []
+    for name, command, stdin in cases:
+        bash_fixture.add_proposal(proposals, name, command, directory=state, stdin=stdin)
+        answer = fixture.sse_answer(f"{name}-answer", f"{name}-reasoning", f"{name}-message", "continued")[0]
+        continuations.append(fixture.ResponseSpec(answer, {}))
+    endpoint = fixture.SuccessEndpoint(proposals + continuations)
     try:
         endpoint.start()
     except BaseException:
         dispose_owner_case(None, endpoint)
         raise
-    return endpoint, specs
+    return endpoint, continuations
+
+
+def propose(state, store, name):
+    session = bash_fixture.configure(state, store, f"{name}-config")
+    fixture.message(state, store, f"{name}-message", session, "execute")
+    action = bash_fixture.allow_open(state, store, name, session)
+    fixture.wait_for(lambda: execution_idle(store, session), f"{name} Action creation cleanup")
+    return session, action
 
 
 def resolution_after_stop(store, session):
-    database = sqlite3.connect(store / "rui.sqlite3")
+    setup, run = bash_fixture.rows(
+        store, "SELECT resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id", (session,),
+    )
+    assert setup == ("succeeded",), setup
+    return run[0]
+
+
+def prove_stale_approval(state):
+    store = state / "lost-shell-store"
+    marker = state / "lost-shell-effect"
+    command = f"cat >> {shlex.quote(str(marker))}"
+    stdin = "x" * 122880
+    session, action = stage_action(state, store, "lost-shell", command, stdin=stdin)
+    responses = [fixture.sse_answer("lost-reply", "lost-reason", "lost-message", "done")[0]]
+    bash_fixture.add_exchange(responses, "reopen", command, directory=state, stdin="x")
+    endpoint = fixture.SuccessEndpoint(responses)
+    host = None
     try:
-        row = database.execute(
-            "SELECT resolution_code FROM action_operation WHERE session_ref=?",
-            (session,),
-        ).fetchone()
-        return None if row is None else row[0]
+        endpoint.start()
+        url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+        host = fixture.start_host(store, url, call_ceiling=0)
+        descriptor = json.loads(fixture.read_action(store, session, action["action"], "arguments"))
+        assert descriptor["stdin"] == stdin and descriptor["cmd"] == command, descriptor.keys()
+        bash_fixture.allow(state, store, "lost-shell-allow", session, action["action"])
+        fixture.stop_host(host)
+        host = None
+        assert bash_fixture.rows(
+            store, "SELECT authorized,attempt_ordinal FROM action_operation WHERE action_id=?", (action["action"],),
+        ) == [(1, 0)]
+        assert not marker.exists() and not endpoint.requests
+        host = fixture.start_host(store, url)
+        fixture.wait_for(lambda: fixture.completed_observation(store, "lost-shell-message"), "stale shell continuation")
+        assert bash_fixture.resolution(store, session) == "spawn_failed"
+        assert bash_fixture.result_text(store, session) == "Shell unavailable. Open a new shell."
+        assert not marker.exists(), "approval recreated a lost shell"
+        request, = endpoint.requests
+        outputs = [item["output"] for item in json.loads(request)["input"] if item.get("type") == "function_call_output"]
+        assert len(outputs) == 2 and outputs[1] == bash_fixture.result_text(store, session), outputs
+        assert json.loads(outputs[0])["id"] == descriptor["id"], outputs
+        fixture.message(state, store, "reopen-message", session, "open again")
+        fresh = bash_fixture.allow_open(state, store, "reopen", session)
+        assert fixture.shell_id(json.loads(endpoint.requests[-1]), "reopen-open") != descriptor["id"]
+        bash_fixture.allow(state, store, "reopen-allow", session, fresh["action"])
+        fixture.wait_for(lambda: fixture.completed_observation(store, "reopen-message"), "fresh shell continuation")
+        assert marker.read_bytes() == b"x" and len(endpoint.requests) == 4
     finally:
-        database.close()
+        dispose_owner_case(host, endpoint)
 
 
 def prove_timeout_feedback(state):
@@ -57,25 +97,27 @@ def prove_timeout_feedback(state):
     cases = (("default", None, 500), ("override", 800, 800), ("success", None, None))
     for name, override, effective in cases:
         command = 'printf "%s" "$PWD"' if effective is None else f"printf before; printf x >> '{marker}'; sleep 30"
-        bash_fixture.add_exchange(responses, name, command, timeout_ms=override)
+        bash_fixture.add_exchange(responses, name, command, directory=workspace, timeout_ms=override)
     endpoint = fixture.SuccessEndpoint(responses)
     host = None
     try:
         endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", "--set", 'tools.bash.timeoutMs=500')
         for index, (name, _, effective) in enumerate(cases):
-            session = bash_fixture.configure(state, store, f"{name}-config", workspace=workspace)
+            session = bash_fixture.configure(state, store, f"{name}-config")
             fixture.message(state, store, f"{name}-message", session, "execute")
-            action = fixture.wait_for(lambda: bash_fixture.action_for(store, session), f"{name} Action")
+            action = bash_fixture.allow_open(state, store, name, session)
             bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
             fixture.wait_for(lambda: fixture.completed_observation(store, f"{name}-message"), f"{name} continuation")
             result = bash_fixture.result_text(store, session)
-            replay = json.loads(endpoint.requests[index * 2 + 1])
+            replay = json.loads(endpoint.requests[index * 3 + 2])
             outputs = [item["output"] for item in replay["input"] if item.get("type") == "function_call_output"]
-            assert outputs == [result], replay
+            setup, saved = outputs
+            assert json.loads(setup)["directory"] == str(workspace), replay
+            assert saved == result, replay
             instructions = fixture.request_system_prompt(replay)
-            assert instructions == fixture.model_instructions(workspace, store=store, session=session, model="gpt-6-sol"), instructions
-            assert fixture.instructions_workspace(instructions) == str(workspace), instructions
+            assert instructions == fixture.model_instructions(store=store, session=session, model="gpt-6-sol"), instructions
+            assert str(workspace) not in instructions, instructions
             if effective is None:
                 assert result == f"Bash succeeded. Exit code: 0.\nstdout:\n{workspace}", result
             else:
@@ -91,7 +133,7 @@ def prove_timeout_feedback(state):
                 assert marker.read_text() == "x" * (index + 1)
                 assert bash_fixture.result_text(store, session) == result
         print("Bash timeout feedback: default 500 ms, override 800 ms, saved/model result identity and success control passed")
-        print("Workspace framing: quoted path round-trip, one instruction section and exact native Bash cwd passed")
+        print("Explicit directory round-trip and exact Bash cwd passed with a neutral model prompt")
     finally:
         dispose_owner_case(host, endpoint)
 
@@ -106,19 +148,19 @@ def main():
     completed = False
     try:
         prove_timeout_feedback(state)
-        preparation_session, preparation_action = stage_action(
-            state, store, "preparation-failure", ":" + " " * (120 * 1024)
-        )
-        reuse_session, reuse_action = stage_action(state, store, "slot-reuse", "true")
-        endpoint, continuations = continuation_endpoint(
-            ("preparation-failure", "slot-reuse")
-        )
+        prove_stale_approval(state)
+        endpoint, continuations = pending_endpoint(state, [
+            ("preparation-failure", ":" + " " * (120 * 1024), None),
+            ("slot-reuse", "true", None),
+        ])
         host = fixture.start_host(
             store,
             f"http://127.0.0.1:{endpoint.server_port}/responses",
             "--test-bash-scratch-limit-bytes",
             "12",
         )
+        preparation_session, preparation_action = propose(state, store, "preparation-failure")
+        reuse_session, reuse_action = propose(state, store, "slot-reuse")
         bash_fixture.allow(
             state,
             store,
@@ -156,14 +198,14 @@ def main():
             ("input-budget", f"touch {root / 'forbidden-input-budget'}", "123456", "storage_failed"),
         ):
             isolated_store = root / f"{name}-store"
-            session, action = stage_action(state, isolated_store, name, command, stdin=stdin)
-            endpoint, continuations = continuation_endpoint((name,))
+            endpoint, continuations = pending_endpoint(state, [(name, command, stdin)])
             host = fixture.start_host(
                 isolated_store,
                 f"http://127.0.0.1:{endpoint.server_port}/responses",
                 "--test-bash-scratch-limit-bytes",
                 "5",
             )
+            session, action = propose(state, isolated_store, name)
             bash_fixture.allow(
                 state,
                 isolated_store,
@@ -184,17 +226,10 @@ def main():
             assert not (root / "forbidden-input-budget").exists(), "uncharged stdin launched"
 
         retention_store = root / "retention-store"
-        first_session, first_action = stage_action(
-            state, retention_store, "retention-first",
-            "head -c 20001 /dev/zero | tr '\\0' o; head -c 20001 /dev/zero | tr '\\0' e >&2",
-        )
-        second_session, second_action = stage_action(
-            state, retention_store, "retention-second",
-            "head -c 20001 /dev/zero | tr '\\0' c; printf current",
-        )
-        endpoint, continuations = continuation_endpoint(
-            ("retention-first", "retention-second")
-        )
+        endpoint, continuations = pending_endpoint(state, [
+            ("retention-first", "head -c 20001 /dev/zero | tr '\\0' o; head -c 20001 /dev/zero | tr '\\0' e >&2", None),
+            ("retention-second", "head -c 20001 /dev/zero | tr '\\0' c; printf current", None),
+        ])
         host, fields = start_ready_process(
             fixture.host_arguments(
                 retention_store,
@@ -205,6 +240,8 @@ def main():
             ),
             required_fields={"execution": "enabled"},
         )
+        first_session, first_action = propose(state, retention_store, "retention-first")
+        second_session, second_action = propose(state, retention_store, "retention-second")
         bash_fixture.allow(
             state,
             retention_store,
@@ -257,8 +294,8 @@ def main():
             == second_result
         )
         session = second_session
-        result_item = next(row for row in conversation_rows(fields["socket"], retention_store, session)
-                           if row_kind(row) == "tool_result")
+        _, result_item = [row for row in conversation_rows(fields["socket"], retention_store, session)
+                          if row_kind(row) == "tool_result"]
         content_request = {"version": host_process.WIRE_VERSION, "kind": "activity_content",
                            "store": str(retention_store), "session": session,
                            "position": result_item["position"], "ordinal": result_item["ordinal"]}

@@ -71,17 +71,6 @@ def permission_row(frame, mode):
     return f"Permissions {value} Allowed tools" in " ".join((composer_text(frame) or frame).split())
 
 
-def home_path(home, path):
-    text, home = str(path), str(home)
-    if len(home) > 1 and (text == home or text.startswith(home + "/")):
-        text = "~" + text[len(home):]
-    return text
-
-
-def folder_row(home, path):
-    return "Folder          " + home_path(home, path)
-
-
 def invoke(home, *args, expect=0, environment=None, input=None):
     env = {**os.environ, "HOME": str(home), **(environment or {})}
     result = subprocess.run([str(fixture.RUI), *map(str, args)], env=env, capture_output=True, text=True, timeout=20, input=input)
@@ -140,6 +129,12 @@ def help_case():
         )
         assert result.returncode == 0 and "rui [--store PATH]" in result.stdout, result
         assert not result.stderr and list(home.iterdir()) == [], result.stderr
+
+        for operation, arguments in (("configure", ["--workspace", home]), ("start", ["--workspace", home]),
+                                     ("configure", ["--reload-skills"]), ("list", ["--all"])):
+            refusal = invoke(home, "session", operation, *arguments, expect=2, input="")
+            assert not refusal.stdout and "[option_unknown]" in refusal.stderr and arguments[0] in refusal.stderr, refusal
+            assert not list(home.iterdir()), "retired CLI option created state"
 
         input_read, input_write = os.pipe()
         try:
@@ -237,7 +232,7 @@ def compiled_model_cases():
         sessions = []
         for index, model in enumerate(models + ("retired-model",)):
             admitted = subprocess.run([str(fixture.RUI), "session", "configure", "--store", str(store),
-                "--workspace", str(root), "--connection", "codex", "--model", model,
+                "--connection", "codex", "--model", model,
                 "--compaction-trigger", "1"], env=env, capture_output=True, text=True, timeout=10)
             if windows.get(model) == 0:
                 assert admitted.returncode == 3, admitted
@@ -543,7 +538,7 @@ def clipboard_paste_case(*, protocol_only=False):
 
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-        session = create_session(home, "--store", store, "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol", "--label", "Clipboard fixture")
+        session = create_session(home, "--store", store, "--connection", "codex", "--model", "gpt-6-sol", "--label", "Clipboard fixture")
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), session],
                 env={**os.environ, "HOME": str(home), "SSH_CONNECTION": "clipboard-fixture"}, cwd=state) as (caller, master):
             capture = terminal_capture(master)
@@ -673,7 +668,7 @@ def persistent_copy_case():
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         session = create_session(home, "--store", store,
-            "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), session],
                 env={**os.environ, "HOME": str(home)}, cwd=here) as (caller, master):
             read_terminal(master)
@@ -768,7 +763,7 @@ def persistent_copy_case():
 def check_overview_launch(home, store, workspace):
     records = home / ".config/rui/requests"
     before_records = set(records.glob("*.json"))
-    sessions_before = run(home, "session", "list", "--store", store, "--all")
+    sessions_before = run(home, "session", "list", "--store", store)
     with terminal_process([str(fixture.RUI)], cwd=workspace,
             env={**os.environ, "HOME": str(home)}) as (caller, master):
         welcome = overview_frame(master, overview_title)
@@ -777,7 +772,7 @@ def check_overview_launch(home, store, workspace):
         assert overview_store(leave_overview(master)) == str(store.resolve())
         assert caller.wait(timeout=5) == 0
     assert set(records.glob("*.json")) == before_records, "the overview captured a request"
-    sessions_after = run(home, "session", "list", "--store", store, "--all")
+    sessions_after = run(home, "session", "list", "--store", store)
     assert sessions_after == sessions_before, (sessions_before, sessions_after)
 
 
@@ -862,12 +857,47 @@ def terminal_bulk(master, command, marker=None, *, submit=True, draft=None, care
     return output
 
 
-def saved_capture_cases(state, store, workspace):
+def approve_open(home, store, session, call_id, directory):
+    def pending_setup():
+        report = fixture.command("session", "inspect", "--store", store, "--session", session)
+        if report["actionable_permissions"]:
+            pending, = report["actionable_permissions"]
+            return pending["action"]
+
+    action = fixture.wait_for(pending_setup, call_id)
+    setup = json.loads(run(home, "action", "inspect", "--store", store, "--session", session, "--action", action))
+    assert setup["call_id"] == call_id, setup
+    assert json.loads(setup["arguments"]) == {"operation": "open", "directory": str(directory)}, setup
+    run(home, "action", "allow", "--store", store, "--session", session, "--action", action)
+
+
+def incompatible_capture(home, store, records, route):
+    a1_wire = "b1d9f6ac"
+    assert a1_wire != host_process.WIRE_VERSION
+    handle = "01234567-89ab-4cde-8012-3456789abcdd"
+    record = records / f"{handle}.json"
+    saved = {"version": a1_wire, "kind": "configure", "store": str(store.resolve()), "key": handle, "session": "",
+             "configuration": {"connection": "codex", "model": "gpt-6-sol", "workspace": "/old", "tools": ["bash"]}}
+    original = json.dumps(saved, separators=(",", ":")).encode()
+    record.write_bytes(original)
+    record.chmod(0o600)
+    routing = records / f"{handle}.json.routing"
+    routing.write_bytes(route)
+    routing.chmod(0o600)
+    before = json.loads(run(home, "request", "inspect", handle))
+    assert before["key"] == handle and before["observation"]["status"] == "absent", before
+    refused = invoke(home, "request", "recover", handle, expect=4)
+    assert not refused.stdout and "[request_wire_incompatible]" in refused.stderr, refused
+    assert json.loads(run(home, "request", "inspect", handle))["observation"] == before["observation"]
+    assert record.read_bytes() == original and routing.read_bytes() == route
+
+
+def saved_capture_cases(state, store):
     home = state / "capture-home"
     home.mkdir()
     records = home / ".config/rui/requests"
     args = ["session", "configure", "--store", store,
-        "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol"]
+        "--connection", "codex", "--model", "gpt-6-sol"]
     gate = state / "capture-original-reader"
     caller = subprocess.Popen([str(fixture.RUI), *map(str, args)],
         env={**os.environ, "HOME": str(home), "RUI_TEST_CAPTURE_GATE": str(gate)},
@@ -910,28 +940,28 @@ def saved_capture_cases(state, store, workspace):
     assert json.loads(run(home, "request", "recover", handle))["answer"]["replayed"] is True
     preferences.write_bytes(saved_preferences)
 
-    sessions_before = run(home, "session", "list", "--store", store, "--all")
+    sessions_before = run(home, "session", "list", "--store", store)
     rejected_handles = []
     for operation, kind in (("configure", "configure"), ("start", "message")):
         rejected = admit(home, "session", operation, "--store", store,
-            "--workspace", state / "missing-workspace", "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell", "--loaded-tools", "web_search", "--connection", "codex", "--model", "gpt-6-sol",
             input="rejected first Message" if operation == "start" else None, expect=3)
         rejected_handle = rejected["request"]
         rejected_handles.append(rejected_handle)
         rejected_answer = rejected["admission"]["answer"]
         assert rejected_answer == {"status": "rejected", "replayed": False,
-            "session": "", "code": "invalid_workspace"}, rejected
+            "session": "", "code": "loaded_tools_not_in_tools"}, rejected
         rejected_record = records / f"{rejected_handle}.json"
         rejected_bytes = rejected_record.read_bytes()
         observed = json.loads(run(home, "request", "inspect", rejected_handle))["observation"]
-        expected = {"status": "rejected", "kind": kind, "target": "", "code": "invalid_workspace"}
+        expected = {"status": "rejected", "kind": kind, "target": "", "code": "loaded_tools_not_in_tools"}
         if kind == "message":
             expected["state"] = "rejected"
         assert observed == expected, observed
         recovered = json.loads(run(home, "request", "recover", rejected_handle, success=False))
         assert recovered["answer"] == {**rejected_answer, "replayed": True}, recovered
         assert rejected_record.read_bytes() == rejected_bytes
-        after = json.loads(run(home, "session", "list", "--store", store, "--all"))
+        after = json.loads(run(home, "session", "list", "--store", store))
         assert session_values(after) == session_values(json.loads(sessions_before))
 
     args += ["--session", session]
@@ -1008,6 +1038,7 @@ int fsync(int fd) {
         assert invalid not in listing and all(handle not in listing for handle in rejected_handles), listing
         terminal_step(master, "\x03", "Your chats keep working")
         assert entered.wait(timeout=5) == 0
+    incompatible_capture(home, store, records, route.read_bytes())
     print("saved capture owner: pinned original bytes, preference-independent recovery, failed announcement, "
         "sync uncertainty, listing asymmetry", flush=True)
 
@@ -1161,7 +1192,7 @@ def renderer_cases():
             env = {**os.environ, "HOME": str(home), "TERM": "xterm-256color"}
             env.pop("TMUX", None)
             if initial_text is not None:
-                session = json.loads(run(home, "session", "start", "--store", store, "--workspace", workspace,
+                session = json.loads(run(home, "session", "start", "--store", store,
                     "--connection", "codex", "--model", "gpt-6-sol", input=initial_text))["context"]["session"]
                 assert re.fullmatch(r"[0123456789abcdefghjkmnpqrstvwxyz]{6}", session), session
             arguments = ["session", "resume", "--store", str(store), "--", session]
@@ -1193,7 +1224,7 @@ def renderer_cases():
 
     def configure(permission="bypass"):
         return create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol", "--permission-mode", permission)
+            "--connection", "codex", "--model", "gpt-6-sol", "--permission-mode", permission)
 
     def answer(index):
         marker = f"renderer answer {index}"
@@ -1299,10 +1330,15 @@ def renderer_cases():
 
         oversized_session = configure("ask")
         command = "#" + "x" * (256 * 1024) + "\nprintf oversized > renderer-oversized-effect"
-        arguments = json.dumps({"cmd": command, "description": "Oversized proposal", "timeout_ms": None})
-        endpoint.responses.append(fixture.sse_tool_calls("renderer-oversized", [("bash", "renderer-oversized-call", arguments)]))
+        endpoint.responses.extend([
+            fixture.sse_tool_calls("renderer-setup", [fixture.shell_open("renderer-open", workspace)]),
+            lambda request: fixture.sse_tool_calls("renderer-oversized", [fixture.shell_run("renderer-oversized-call",
+                fixture.shell_id(request, "renderer-open"), command, description="Oversized proposal")]),
+        ])
         with terminal(oversized_session) as tty:
             tty.send("propose oversized action\r", CHOICE)
+            approve_open(home, store, oversized_session, "renderer-open", workspace)
+            tty.wait(predicate=lambda: CHOICE in tty.capture.completed and "Oversized proposal" in tty.capture.completed)
             current = fixture.command("session", "inspect", "--store", store, "--session", oversized_session)
             action = current["actionable_permissions"][0]["action"]
             tty.caller.send_signal(signal.SIGINT)
@@ -1524,22 +1560,37 @@ def main(selected="all"):
     workspace = state / "workspace"
     workspace.mkdir()
     counter = workspace / "effect-count"
-    arguments = json.dumps({"cmd": "printf x >> effect-count", "description": "Write first effect", "timeout_ms": None}, separators=(",", ":"))
     control_call = "human-call\x1b[1Ghidden\u202e\u009b\x7f"
-    control_arguments = arguments + "\r  "
     sibling_started = state / "sibling-started"
     sibling_release = state / "sibling-release"
     sibling_effect = workspace / "sibling-effect"
-    sibling_arguments = json.dumps({"cmd": f"touch {shlex.quote(str(sibling_started))}; "
+    sibling_command = (f"touch {shlex.quote(str(sibling_started))}; "
         f"while [ ! -e {shlex.quote(str(sibling_release))} ]; do sleep 0.05; done; "
-        "printf y >> sibling-effect", "description": "Write delayed sibling effect", "timeout_ms": None}, separators=(",", ":"))
+        "printf y >> sibling-effect")
     first_call_release = threading.Event()
+
+    def control_run(request):
+        shell = fixture.shell_id(request, "human-open")
+        tool, call, arguments = fixture.shell_run(control_call, shell, "printf x >> effect-count", description="Write first effect")
+        return fixture.ResponseSpec(fixture.sse_tool_calls("human-calls", [(tool, call, arguments + "\r  ")]), {})
+
+    def sibling_runs(request):
+        running = fixture.shell_id(request, "running-open")
+        pending = fixture.shell_id(request, "pending-open")
+        assert running != pending
+        return fixture.sse_tool_calls("sibling-calls", [
+            fixture.shell_run("running-call", running, sibling_command, description="Write delayed sibling effect"),
+            fixture.shell_run("pending-call", pending, "printf x >> effect-count", description="Write first effect"),
+        ])
+
     endpoint = fixture.SuccessEndpoint([
-        (fixture.ResponseSpec(fixture.sse_tool_calls("human-calls", [("bash", control_call, control_arguments)]), {}), first_call_release),
+        fixture.sse_tool_calls("human-setup", [fixture.shell_open("human-open", workspace)]),
+        (control_run, first_call_release),
         fixture.sse_answer("human-answer", "human-reason", "human-message", "first answer")[0],
         fixture.sse_answer("second-answer", "second-reason", "second-message", "second answer")[0],
-        fixture.sse_tool_calls("sibling-calls", [("bash", "running-call", sibling_arguments),
-            ("bash", "pending-call", arguments)]),
+        fixture.sse_tool_calls("sibling-setup", [fixture.shell_open("running-open", workspace),
+                                                 fixture.shell_open("pending-open", workspace)]),
+        sibling_runs,
         fixture.sse_answer("sibling-answer", "sibling-reason", "sibling-message", "siblings done")[0],
     ] if selected == "all" else [])
     endpoint.start()
@@ -1554,7 +1605,7 @@ def main(selected="all"):
     try:
         host = fixture.start_host(store, url)
         defaults(home, "--store", store)
-        saved_capture_cases(state, store, workspace)
+        saved_capture_cases(state, store)
         preferences_home = state / "preferences-home"
         preferences_home.mkdir()
         fallback = preferences_home / ".local/share/rui/store"
@@ -1767,8 +1818,8 @@ def main(selected="all"):
         defaults(preferences_home, "--model", "bad\nmodel", success=False)
         assert saved_fields(saved, "model") == ("gpt-6-luna",)
         config = admit(home, "session", "configure", "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash", "--permission-mode", "ask")
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell", "--permission-mode", "ask")
         assert config["admission"]["answer"]["status"] == "accepted", config
         session = config["admission"]["answer"]["session"]
         assert json.loads(run(preferences_home, "session", "inspect", "--session", session))["work"]["state"]["kind"] == "idle"
@@ -1932,10 +1983,11 @@ def main(selected="all"):
         fixture.stop_host(host)
         host = fixture.start_host(store, url)
         codex_fixture.credentials(credential)
-        for index, (tools, code) in enumerate((("edit", "unknown_tool"), ("bash,edit", "unknown_tool"),
-                                               ("edit,bash", "unknown_tool"), ("bash,bash", "internal_unexpected"),
-                                               ("Bash", "unknown_tool"), ("none,bash", "unknown_tool"),
-                                               ("bash,", "internal_unexpected"))):
+        for index, (tools, code) in enumerate((("edit", "unknown_tool"), ("shell,edit", "unknown_tool"),
+                                               ("edit,shell", "unknown_tool"), ("shell,shell", "internal_unexpected"),
+                                               ("bash", "unknown_tool"), ("Shell", "unknown_tool"),
+                                               ("none,shell", "unknown_tool"),
+                                               ("shell,", "internal_unexpected"))):
             record = state / f"removed-tools-{index}.json"
             rejected = subprocess.run([str(fixture.RUI), "session", "configure", "--store", str(store),
                 "--session", session, "--record", str(record), "--key", f"removed-tools-{index}",
@@ -1944,20 +1996,21 @@ def main(selected="all"):
             assert rejected.returncode == (3 if code == "unknown_tool" else 1), (tools, rejected)
             assert (code in rejected.stdout if code == "unknown_tool" else f"[{code}]" in rejected.stderr), (tools, rejected)
             assert record.exists() == (code == "unknown_tool"), ("tool selection capture", tools)
-        for tools, mode in (("bash", "bypass"),):
+        for tools, mode in (("shell", "bypass"),):
             warning_ref = create_session(preferences_home, "--store", store,
-                  "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
+                  "--connection", "codex", "--model", "gpt-6-sol",
                   "--tools", tools, "--permission-mode", mode)
-            listing = json.loads(run(preferences_home, "session", "list", "--store", store, "--all"))
+            listing = json.loads(run(preferences_home, "session", "list", "--store", store))
             selected, = [row for row in listing["sessions"] if row["reference"] == warning_ref]
+            assert "workspace" not in selected, selected
             assert selected["permission_mode"] == mode and selected["tools"] == ([] if tools == "none" else tools.split(",")), selected
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), "--", warning_ref],
                 env={**os.environ, "HOME": str(preferences_home)},
             ) as (caller, master):
                 welcome = read_terminal(master)
                 assert "Permission:" not in welcome, welcome
-                assert "Bash runs without" not in welcome, ("bypass is quiet", welcome)
-                assert "Bash commands can run without asking you" not in welcome, welcome
+                assert "runs without asking" not in welcome, ("bypass is quiet", welcome)
+                assert "commands can run without asking you" not in welcome, welcome
                 status = info_frame(master, warning_ref)
                 assert permission_row(status, mode), status
                 assert fixture.command("session", "inspect", "--store", store, "--session", warning_ref)["session"]["permission_mode"] == mode
@@ -1973,7 +2026,7 @@ def main(selected="all"):
         (blocked_config / "preferences").chmod(0o600)
         (blocked_config / "requests").write_text("not a directory")
         codex_fixture.credentials(blocked_config / "codex.json")
-        sessions_before = run(preferences_home, "session", "list", "--store", store, "--all")
+        sessions_before = run(preferences_home, "session", "list", "--store", store)
         master, slave = open_pty()
         original_mode = termios.tcgetattr(slave)
         blocked = None
@@ -1990,7 +2043,7 @@ def main(selected="all"):
             assert b"request: " not in output + errors, (output, errors)
             assert os_semantics.user_termios(termios.tcgetattr(slave)) == os_semantics.user_termios(original_mode)
             assert (blocked_config / "requests").read_text() == "not a directory"
-            assert (sessions_after := run(preferences_home, "session", "list", "--store", store, "--all")) == sessions_before, (sessions_before, sessions_after)
+            assert (sessions_after := run(preferences_home, "session", "list", "--store", store)) == sessions_before, (sessions_before, sessions_after)
         finally:
             dispose_all(lambda: stop_process(blocked, timeout=5) if blocked is not None else None,
                         lambda: close_pty(master), lambda: close_pty(slave))
@@ -2003,7 +2056,7 @@ def main(selected="all"):
         assert config["request"] in json.loads(run(home, "request", "list"))
         assert json.loads(run(home, "request", "recover", config["request"]))["answer"]["replayed"] is True
         creation = {"connection": "codex", "model": "gpt-6-sol", "reasoning_effort": "low",
-                    "workspace": str(workspace.resolve()), "tools": ["bash"], "loaded_tools": ["bash"],
+                    "tools": ["shell"], "loaded_tools": ["shell"],
                     "permission_mode": "ask", "compaction_trigger": str(compaction_trigger("codex", "gpt-6-sol"))}
         assert config["admission"]["answer"]["configuration"] == creation, config
         recovered = json.loads(run(home, "request", "recover", config["request"]))
@@ -2029,6 +2082,11 @@ def main(selected="all"):
         assert record.read_bytes() == captured
         assert len(endpoint.requests) == 1, endpoint.requests
 
+        approve_open(home, store, session, "human-open", workspace)
+        fixture.wait_for(lambda: len(endpoint.requests) == 2, "held first run proposal")
+        shell = fixture.shell_id(json.loads(endpoint.requests[1]), "human-open")
+        control_arguments = json.dumps({"operation": "run", "id": shell, "cmd": "printf x >> effect-count",
+                                        "description": "Write first effect"}, separators=(",", ":")) + "\r  "
         queued = admit(home, "session", "send", "--session", session,
             input="queued behind permission")["request"]
         first_call_release.set()
@@ -2111,11 +2169,8 @@ def main(selected="all"):
             assert re.search(r"\n +first input", conversation_text(greeting)) and "\nfirst answer" in conversation_text(greeting), greeting
             binding = chat_info_frame(master)
             bound_session = fixture.command("session", "inspect", "--store", store, "--session", session)["session"]
-            assert bound_session["workspace"] == str(workspace.resolve()) and bound_session["connection"] == "codex", bound_session
-            folder = next(row.split("Folder", 1)[1].strip() for row in composer_text(binding).split("\n")
-                          if row.strip().startswith("Folder"))
-            assert folder.endswith(workspace.resolve().name), binding
-            assert folder.startswith(("…/", "~/", "/")), binding
+            assert "workspace" not in bound_session and bound_session["connection"] == "codex", bound_session
+            assert "shell" in composer_text(binding), binding
             assert "gpt-6-sol" in binding and "asks before Bash/MCP" not in binding and permission_row(binding, "ask"), binding
             resize_live(master, 140, 50)
             wide = keyed_frame(master, b"", lambda screen, x, y: "Settings" in screen and "first answer" in screen)
@@ -2125,12 +2180,12 @@ def main(selected="all"):
             app_settings = keyed_frame(master, gesture, lambda screen, x, y: "Notifications" in screen and "Version" in screen)
             assert "Profiling" in app_settings and "Connections" in app_settings and "Sign-in" not in app_settings, app_settings
             keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
-            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+n   new chat', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
+            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+n   new chat', 'ctrl+r   retry', 'ctrl+c   leave'):
                 assert expected in keys, (expected, keys)
             for key, meaning in (('tab', 'next focus'), ('⇧tab', 'previous focus'),
                                  ('←→', 'open chat · info actions'), ('alt+←→', 'fold / expand tree')):
                 assert any(key in row and meaning in row for row in keys.splitlines()), (key, meaning, keys)
-            assert all(stale not in keys for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "shift+enter or ctrl+j", "‹ Rui · settings", 'ctrl+g', 'ctrl+d', 'ctrl+end', 'ctrl+c/d', 'pgup/pgdn', 'first session', 'latest / last', 'scroll / select')), keys
+            assert all(stale not in keys for stale in ("skills", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "shift+enter or ctrl+j", "‹ Rui · settings", 'ctrl+g', 'ctrl+d', 'ctrl+end', 'ctrl+c/d', 'pgup/pgdn', 'first session', 'latest / last', 'scroll / select')), keys
             settings = keyed_frame(master, b"\x1b", lambda screen, x, y: "Notifications" in screen and "Version" in screen)
             assert "ctrl+n   new chat" not in settings, settings
             keyed_frame(master, b"\x1b", lambda screen, x, y: "first answer" in screen and "Rui · settings" not in screen)
@@ -2239,19 +2294,22 @@ def main(selected="all"):
         fixture.wait_for(lambda: fixture.completed_observation(store, second), "second saved answer")
         assert fixture.read_result(store, first) == b"first answer"
         assert fixture.read_result(store, second) == b"second answer"
-        assert counter.read_text() == "x" and len(endpoint.requests) == 3
+        assert counter.read_text() == "x" and len(endpoint.requests) == 4
 
         fixture.stop_host(host)
         host = fixture.start_host(store, url, call_ceiling=2)
         sibling_config = admit(home, "session", "configure", "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash", "--permission-mode", "ask")["admission"]
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell", "--permission-mode", "ask")["admission"]
         sibling_session = sibling_config["answer"]["session"]
         assert sibling_config["context"] == {"store": str(store), "session": sibling_session,
             "key": sibling_config["context"]["key"], "kind": "configure"}, sibling_config
         assert sibling_config["answer"]["status"] == "accepted" and sibling_config["answer"]["created"] is True, sibling_config
         sibling_key = admit(home, "session", "send", "--session", sibling_session,
             input="two independent Actions")["request"]
+        approve_open(home, store, sibling_session, "running-open", workspace)
+        approve_open(home, store, sibling_session, "pending-open", workspace)
+
         def two_actions():
             candidate = fixture.command("session", "inspect", "--store", store, "--session", sibling_session)
             return candidate if len(candidate["actions"]["unresolved"]) == 2 else None
@@ -2259,6 +2317,9 @@ def main(selected="all"):
         report = fixture.wait_for(two_actions, "two proposed siblings")
         running, pending = [row["action"] for row in report["actions"]["unresolved"]]
         assert [row["action"] for row in report["actionable_permissions"]] == [running], report
+        for target, expected_call in ((running, "running-call"), (pending, "pending-call")):
+            assert json.loads(run(home, "action", "inspect", "--store", store, "--session", sibling_session,
+                                  "--action", target))["call_id"] == expected_call
         assert report["selected_message"] == sibling_key, report
         attention = fixture.observe(store, sibling_key)
         assert attention["state"] == "waiting_for_permission", attention
@@ -2272,7 +2333,7 @@ def main(selected="all"):
         attention = fixture.wait_for(lambda: (value if (value := fixture.observe(store, sibling_key)).get("work", {}).get("first_action")
             == pending else None), "sibling attention while another Action runs")
         assert attention["state"] == "processing", attention
-        assert attention["work"]["state"]["kind"] == "bash" and attention["work"]["first_action"] == pending, attention
+        assert attention["work"]["state"]["kind"] == "tool" and attention["work"]["first_action"] == pending, attention
         assert attention["status"] == "accepted" and "result" not in attention, attention
         run(home, "action", "deny", "--store", store, "--session", sibling_session,
             "--action", pending)
@@ -2287,10 +2348,10 @@ def main(selected="all"):
             fixture.sse_answer("successor-answer", "successor-reason", "successor-message", "successor done")[0],
         ])
         failure_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         failed_key = admit(home, "session", "send", "--session", failure_session,
             input="first failing Turn")["request"]
-        fixture.wait_for(lambda: len(endpoint.requests) == 6, "held first failed Turn")
+        fixture.wait_for(lambda: len(endpoint.requests) == 8, "held first failed Turn")
         queued_key = admit(home, "session", "send", "--session", failure_session,
             input="queued successor")["request"]
         waiting = fixture.observe(store, queued_key)
@@ -2317,10 +2378,10 @@ def main(selected="all"):
         endpoint.responses.append((fixture.sse_answer("stopped-answer", "stopped-reason",
             "stopped-message", "must not appear")[0], stop_release))
         stop_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         stopped_key = admit(home, "session", "send", "--session", stop_session,
             input="running when stopped")["request"]
-        fixture.wait_for(lambda: len(endpoint.requests) == 8, "held stopped Turn")
+        fixture.wait_for(lambda: len(endpoint.requests) == 10, "held stopped Turn")
         excluded_key = admit(home, "session", "send", "--session", stop_session,
             input="queued when stopped")["request"]
         excluded = fixture.observe(store, excluded_key)
@@ -2334,7 +2395,7 @@ def main(selected="all"):
         assert cancelled["status"] == "cancelled", cancelled
         assert fixture.observe(store, excluded_key)["result"] == {"status": "cancelled", "code": "session_stopped"}
 
-        known_sessions = {row["reference"] for row in json.loads(run(home, "session", "list", "--store", store, "--all"))["sessions"]}
+        known_sessions = {row["reference"] for row in json.loads(run(home, "session", "list", "--store", store))["sessions"]}
         absent = next(candidate for candidate in ("000000", "111111", "222222") if candidate not in known_sessions)
         rejected = admit(home, "session", "send", "--session", absent,
             input="unknown session", expect=3)
@@ -2371,7 +2432,7 @@ def main(selected="all"):
         endpoint.responses.append(fixture.sse_answer("large-answer", "large-reason",
             "large-message", large_answer)[0])
         large_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         large_key = admit(home, "session", "send", "--session", large_session,
             input="large output")["request"]
         fixture.wait_for(lambda: fixture.completed_observation(store, large_key), "large saved answer")
@@ -2396,28 +2457,28 @@ def main(selected="all"):
         recovered_session = fixture.command("session", "inspect", "--store", store, "--session", session)
         assert recovered_session["selected_message"] is None
         assert [row["message"] for row in recovered_session["recent_messages"]] == [second, queued, first]
-        assert counter.read_text() == "x" and sibling_effect.read_text() == "y" and len(endpoint.requests) == 9
+        assert counter.read_text() == "x" and sibling_effect.read_text() == "y" and len(endpoint.requests) == 11
 
         endpoint.responses.extend([
             (fixture.sse_answer("race-prior", "race-prior-reason", "race-prior-message", "prior done")[0], race_predecessor_release),
             (fixture.sse_answer("race-a", "race-a-reason", "race-a-message", "A done")[0], race_message_release),
-            fixture.sse_tool_calls("race-b", [("bash", "race-b-call", arguments)]),
+            fixture.sse_tool_calls("race-b", [fixture.shell_open("race-b-call", workspace)]),
             fixture.sse_answer("race-b-done", "race-b-done-reason", "race-b-done-message", "B done")[0],
         ])
         race_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash", "--permission-mode", "ask")
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell", "--permission-mode", "ask")
         prior_receipt = invoke(home, "session", "send", "--session", race_session, input="prior")
         prior = CAPTURE_NOTICE.match(prior_receipt.stderr).group(1)
         prior_answer = json.loads(prior_receipt.stdout)
         assert prior_answer["context"] == {"store": str(store), "session": race_session, "key": prior, "kind": "message"}, prior_answer
         assert prior_receipt.stderr == CAPTURE_NOTICE.match(prior_receipt.stderr).group(0), prior_receipt.stderr
-        fixture.wait_for(lambda: len(endpoint.requests) == 10, "held predecessor request")
+        fixture.wait_for(lambda: len(endpoint.requests) == 12, "held predecessor request")
         message_a = admit(home, "session", "send", "--session", race_session, input="A")["request"]
         queued_a = fixture.observe(store, message_a)
         assert queued_a["state"] == "queued" and "result" not in queued_a, queued_a
         race_predecessor_release.set()
-        fixture.wait_for(lambda: len(endpoint.requests) == 11, "A processing request")
+        fixture.wait_for(lambda: len(endpoint.requests) == 13, "A processing request")
         race_message_release.set()
         fixture.wait_for(lambda: fixture.completed_observation(store, message_a), "A outcome before Current")
         fixture.wait_for(lambda: fixture.completed_observation(store, prior), "predecessor completion")
@@ -2437,22 +2498,29 @@ def main(selected="all"):
             "--action", action_b)
         assert denied["admission"]["answer"]["status"] == "accepted", denied
         fixture.wait_for(lambda: fixture.completed_observation(store, message_b), "B outcome after decision")
-        control_call = "interactive-bash\x1b[1Ghidden\u202e"
-        argument_prefix = '{"cmd":"printf x >> effect-count # '
-        padded_arguments = json.dumps({"cmd": "printf x >> effect-count # " +
-            "A" * (4095 - len(argument_prefix)) + "é", "description": "Write interactive effect", "timeout_ms": None},
-            ensure_ascii=False, separators=(",", ":")) + "\r  "
-        assert padded_arguments.encode()[4095:4097] == "é".encode()
+        interactive_call = "interactive-shell\x1b[1Ghidden\u202e"
+
+        def interactive_arguments(request):
+            shell = fixture.shell_id(request, "interactive-open")
+            argument_prefix = '{"cmd":"printf x >> effect-count # '
+            padded_arguments = json.dumps({"cmd": "printf x >> effect-count # " +
+                "A" * (4095 - len(argument_prefix)) + "é", "description": "Write interactive effect",
+                "operation": "run", "id": shell}, ensure_ascii=False, separators=(",", ":")) + "\r  "
+            assert padded_arguments.encode()[4095:4097] == "é".encode()
+            return padded_arguments
+
         endpoint.responses.extend([
-            fixture.sse_tool_calls("interactive-call", [("bash", control_call, padded_arguments)]),
+            fixture.sse_tool_calls("interactive-setup", [fixture.shell_open("interactive-open", workspace)]),
+            lambda request: fixture.sse_tool_calls("interactive-call", [("shell", interactive_call, interactive_arguments(request))]),
             fixture.sse_answer("interactive-answer", "interactive-reason", "interactive-message",
                 "interactive complete")[0],
         ])
         interactive = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash", "--permission-mode", "ask")
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell", "--permission-mode", "ask")
         interactive_key = admit(home, "session", "send", "--session", interactive,
             input="interactive request")["request"]
+        approve_open(home, store, interactive, "interactive-open", workspace)
         current_action = fixture.wait_for(lambda: (value if (value := fixture.command("session", "inspect",
             "--store", store, "--session", interactive))["actionable_permissions"] else None), "interactive Action")
         action_id = current_action["actionable_permissions"][0]["action"]
@@ -2460,7 +2528,8 @@ def main(selected="all"):
         assert counter.read_text() == "x", "an unanswered Action ran"
         exact = json.loads(run(home, "action", "inspect", "--store", store, "--session", interactive,
             "--action", action_id))
-        assert exact == {"action": action_id, "call_id": control_call, "arguments": padded_arguments}, exact
+        assert exact == {"action": action_id, "call_id": interactive_call,
+                         "arguments": interactive_arguments(json.loads(endpoint.requests[-1]))}, exact
         mismatch = admit(home, "action", "allow", "--store", store, "--session", session,
             "--action", action_id, expect=3)
         assert mismatch["admission"]["answer"]["status"] == "rejected", mismatch
@@ -2474,22 +2543,23 @@ def main(selected="all"):
         assert not rejected_name.stdout and "[invalid_session_reference]" in rejected_name.stderr, rejected_name
         control_workspace = home / "name\n\x1b[2J\u202e"
         control_workspace.mkdir()
-        escaped_workspace = str(control_workspace).replace("\n", "\\n").replace("\x1b", "\\x1b").replace("\u202e", "\\u202e")
-        control_session = create_session(home, "--store", store,
-            "--workspace", control_workspace, "--connection", "codex", "--model", "gpt-6-sol")
+        control_label = 'Résumé "雪"'
+        control_session = admit(home, "session", "configure", "--store", store, "--label", control_label,
+            "--connection", "codex", "--model", "gpt-6-sol", cwd=control_workspace)["admission"]["answer"]["session"]
         current = terminal_safe_json(run(home, "session", "inspect", "--store", store, "--session", control_session))
-        assert str(control_workspace) in json_strings(current), current
-        listed = terminal_safe_json(run(home, "session", "list", "--store", store, "--all"))
-        assert control_session in [entry["reference"] for entry in listed["sessions"]], listed
-        assert str(control_workspace) in json_strings(listed), listed
+        assert current["session"]["label"] == control_label and "workspace" not in current["session"], current
+        listed = terminal_safe_json(run(home, "session", "list", "--store", store))
+        control_row, = [row for row in listed["sessions"] if row["reference"] == control_session]
+        assert control_row["label"] == control_label and all("workspace" not in row for row in listed["sessions"]), listed
+        assert str(control_workspace) not in json_strings(listed) and str(control_workspace) not in json_strings(current)
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
-            "--", control_session], env={**os.environ, "HOME": str(home)},
+            "--", control_session], cwd=control_workspace, env={**os.environ, "HOME": str(home)},
         ) as (entered, master):
             greeting = read_terminal(master)
             assert "Session:" not in greeting, greeting
             assert "\x1b[2J" not in greeting and "\u202e" not in greeting, greeting
             status = chat_info_frame(master)
-            assert shown(folder_row(home, escaped_workspace) + "\n", composer_text(status) + "\n"), status
+            assert "gpt-6-sol" in composer_text(status), status
             assert "\x1b[2J" not in status and "\u202e" not in status, status
             farewell = terminal_step(master, "\x03", "Resume: ")
             assert entered.wait(timeout=5) == 0
@@ -2507,7 +2577,7 @@ def main(selected="all"):
         ) as (entered, master):
             read_terminal(master)
             resumed = chat_info_frame(master)
-            assert shown(folder_row(home, escaped_workspace) + "\n", composer_text(resumed) + "\n"), resumed
+            assert "gpt-6-sol" in composer_text(resumed), resumed
             terminal_step(master, "\x03", "Resume: ")
             assert entered.wait(timeout=5) == 0
             defaults(home, "--store", store)
@@ -2516,7 +2586,7 @@ def main(selected="all"):
         endpoint.responses.append((fixture.sse_answer("unsafe-answer", "unsafe-reason",
             "unsafe-message", "safe result")[0], unsafe_release))
         unsafe_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         unsafe_text = state / "unsafe-input"
         unsafe_text.write_text("report status")
         run(home, "session", "send", "--session", unsafe_session,
@@ -2551,7 +2621,7 @@ def main(selected="all"):
             assert "Your chats keep working" in terminal_step(master, "\x03", "Your chats keep working")
             assert entered.wait(timeout=5) == 0
         empty_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         empty_release = threading.Event()
         endpoint.responses.append((fixture.sse_answer("empty-answer", "empty-reason", "empty-message",
             "empty key answer")[0], empty_release))
@@ -2574,7 +2644,7 @@ def main(selected="all"):
         current = fixture.command("session", "inspect", "--store", store, "--session", empty_session)
         assert current["selected_message"] is None and current["recent_messages"][0]["message"] == "", current
         editor_session = create_session(home, "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         endpoint.responses.append(fixture.sse_answer("editor-paste-answer", "editor-paste-reason",
             "editor-paste-message", "paste accepted")[0])
         master, slave = open_pty()

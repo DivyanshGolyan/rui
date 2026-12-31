@@ -20,6 +20,7 @@ def answer(name):
 
 def profile(w, session, allowed, loaded, permission=None):
     saved = w.inspect(session)["session"]
+    assert "workspace" not in saved, saved
     assert saved["tools"] == sorted(allowed), saved
     assert saved["loaded_tools"] == sorted(loaded), saved
     if permission is not None:
@@ -64,7 +65,7 @@ def first_request(w, session, loaded):
 
 
 def references(w):
-    return {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]}
+    return {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store))["sessions"]}
 
 
 def fresh_callers(world, engine):
@@ -78,7 +79,7 @@ def fresh_callers(world, engine):
         w.run("session", "send", "--session", configured, input="configured")
         first_request(w, configured, loaded)
 
-        started = json.loads(w.run("session", "start", "--workspace", w.workspace, input="started"))
+        started = json.loads(w.run("session", "start", input="started"))
         session = started["context"]["session"]
         profile(w, session, allowed, loaded)
         first_request(w, session, loaded)
@@ -88,7 +89,7 @@ def fresh_callers(world, engine):
 def model_discovery(world, engine):
     with world("list-models") as w:
         def configure(*args):
-            reply = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
+            reply = json.loads(w.run("session", "configure", "--store", w.store,
                                      "--connection", "codex", "--model", "gpt-6.2-sol", *args))
             return reply["answer"]["session"]
 
@@ -118,7 +119,7 @@ def model_discovery(world, engine):
         assert "unknown preset" in outputs["unknown-preset"] and "list_models" in outputs["unknown-preset"], outputs
         for name, tools, loaded in (
             ("saved-default", [tool for tool in DEFAULTS.tools.split(",") if tool != "list_models"], None),
-            ("saved-restricted", ["bash", "find_tools", "start_agent"], ["find_tools", "start_agent"]),
+            ("saved-restricted", ["shell", "find_tools", "start_agent"], ["find_tools", "start_agent"]),
         ):
             initial = tools if loaded is None else loaded
             session = configure("--tools", ",".join(tools), "--loaded-tools", ",".join(initial),
@@ -282,10 +283,16 @@ class ChildChoiceReplies(dict):
         if text == "choice parent":
             self.parent_requests += 1
             if self.parent_requests == 1:
-                args = {"task": "choice child", "attached": False}
+                missing = {"task": "missing model", "attached": False}
+                args = {"task": "selected child", "attached": False}
                 if self.preset:
-                    args["preset"] = "luna"
-                return fixture.sse_tool_calls("choice-start", [("start_agent", "choice", json.dumps(args))])
+                    args["preset"] = "review"
+                else:
+                    args["spec"] = {"model": "gpt-6-sol", "connection": "codex"}
+                return fixture.sse_tool_calls("choice-start", [
+                    ("start_agent", "missing", json.dumps(missing)),
+                    ("start_agent", "selected", json.dumps(args)),
+                ])
             if self.parent_requests == 2:
                 args = {"task": "ambiguous child", "attached": False, "spec": {"model": "gpt-6-luna"}}
                 widening = {"task": "forbidden child", "attached": False,
@@ -297,16 +304,16 @@ class ChildChoiceReplies(dict):
             return answer("choice-parent")
         if text.startswith(PEER_PREFIX):
             return answer("choice-child-ending")
-        assert text == "choice child", text
-        return answer("choice-child")
+        assert text == "selected child", text
+        return answer("selected-child")
 
 
-def child_choice_preserves_ambiguity():
+def inherited_choice_does_not_seed():
     ready = {}
 
     def start_host(store, endpoint, *, call_ceiling):
         host, fields = start_choice_host(store, endpoint,
-                                         "--set", 'presets.luna={"model":"gpt-6-luna","connection":"codex"}',
+                                         "--set", 'presets.review={"model":"gpt-6-luna","connection":"codex"}',
                                          call_ceiling=call_ceiling)
         ready.update(fields)
         return host
@@ -334,35 +341,32 @@ def child_choice_preserves_ambiguity():
                     "models": [{"id": "gpt-6-luna", "known": False, "refused": [],
                                 "context_window": None, "efforts": list(EFFORTS)}],
                 }, sources
-            parent = w.session("--tools", "bash,find_tools,start_agent", "--loaded-tools", "find_tools,start_agent",
-                               "--permission-mode", "bypass")
+            parent = w.session("--tools", "shell,find_tools,start_agent", "--loaded-tools", "find_tools,start_agent",
+                               "--permission-mode", "ask")
             w.run("session", "send", "--store", w.store, "--session", parent, input="choice parent")
             finished(w, parent)
             outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
                        for item in request["input"] if item.get("type") == "function_call_output"}
             assert "Multiple connections" in outputs["ambiguous"] and "ask the user" in outputs["ambiguous"], outputs
+            assert "spec.model is required" in outputs["missing"], outputs
+            assert "Started " in outputs["selected"], outputs
             assert "web_search" in outputs["widening"] and "Nothing was started" in outputs["widening"], outputs
-            listing = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
+            listing = json.loads(w.run("session", "list", "--store", w.store))["sessions"]
             children = [row["reference"] for row in listing if row["creator"] == parent]
-            if not preset:
-                assert "spec.model is required" in outputs["choice"], outputs
-                assert not children, (children, outputs)
-                continue
-            child_id, = children
-            assert outputs["choice"].startswith("Started " + child_id), outputs
-            allowed = ["bash", "find_tools", "start_agent"]
-            child = profile(w, child_id, allowed, allowed, "ask")
-            assert child["connection"] == "codex" and child["model"] == "gpt-6-luna", child
-            first_request(w, child_id, allowed)
-    print("tool profiles (sqlite): a missing model and a preset leave ambiguous model selection unseeded", flush=True)
-
+            assert len(children) == 1 and children[0] in outputs["selected"], (children, outputs)
+            tools = ["shell", "find_tools", "start_agent"]
+            child = profile(w, children[0], tools, tools, "ask")
+            assert child["connection"] == "codex" and child["model"] == ("gpt-6-luna" if preset else "gpt-6-sol"), child
+            first_request(w, children[0], tools)
+            profile(w, parent, tools, ["find_tools", "start_agent"], "ask")
+    print("tool profiles (sqlite): children require their own model and leave unrelated ambiguous choices unseeded", flush=True)
 
 def restrictions(world, engine):
     cases = (
         ("none", None, [], []),
-        ("bash", None, ["bash"], ["bash"]),
-        ("bash,web_search", None, ["bash", "web_search"], ["bash", "web_search"]),
-        ("bash,find_tools", "find_tools", ["bash", "find_tools"], ["find_tools"]),
+        ("shell", None, ["shell"], ["shell"]),
+        ("shell,web_search", None, ["shell", "web_search"], ["shell", "web_search"]),
+        ("shell,find_tools", "find_tools", ["shell", "find_tools"], ["find_tools"]),
         ("none", "none", [], []),
     )
     replies = {f"restricted-{index}": answer(f"restricted-{index}") for index in range(len(cases))}
@@ -370,12 +374,12 @@ def restrictions(world, engine):
     with world("restricted-tool-profile", replies) as w:
         narrowed = w.session()
         original = profile(w, narrowed, DEFAULTS.tools.split(","), DEFAULTS.tools.split(","))
-        w.run("session", "configure", "--session", narrowed, "--tools", "bash,skill,start_agent")
-        next_tools = ["bash", "skill", "start_agent"]
+        w.run("session", "configure", "--session", narrowed, "--tools", "shell,read_transcript,start_agent")
+        next_tools = ["shell", "read_transcript", "start_agent"]
         current = profile(w, narrowed, next_tools, next_tools)
         assert int(current["revision"]) == int(original["revision"]) + 1, current
         rejected = json.loads(w.run("session", "configure", "--session", narrowed,
-                                    "--loaded-tools", "bash,skill", expect=3))
+                                    "--loaded-tools", "shell,read_transcript", expect=3))
         assert rejected["answer"]["code"] == "loaded_tools_unreachable", rejected
         assert profile(w, narrowed, next_tools, next_tools)["revision"] == current["revision"]
         w.run("session", "send", "--session", narrowed, input="narrowed-fresh")
@@ -397,13 +401,13 @@ def restrictions(world, engine):
 
 def discovery(world, engine):
     allowed = DEFAULTS.tools.split(",")
-    loaded = ["bash", "find_tools"]
+    loaded = ["shell", "find_tools"]
     loaded_after_discovery = set(loaded) | {"read_transcript", "search_sessions"}
     with world("tool-profile-discovery") as w:
         w.endpoint.responses_by_input = None
         for name, args, words, initial, final, offered, tools in (
             ("subset", ["--loaded-tools", ",".join(loaded)], "read_transcript", loaded, loaded_after_discovery, loaded_after_discovery, allowed),
-            ("restricted", ["--tools", "find_tools"], "bash", ["find_tools"], ["find_tools"], {"find_tools"}, ["find_tools"]),
+            ("restricted", ["--tools", "find_tools"], "shell", ["find_tools"], ["find_tools"], {"find_tools"}, ["find_tools"]),
         ):
             session = w.session(*args)
             profile(w, session, tools, initial)
@@ -427,8 +431,8 @@ class ChildReplies(dict):
     def __init__(self):
         super().__init__()
         self.parent_requests = 0
-        self.model = "gpt-6-sol"
-        self.connection = "codex"
+        self.model = None
+        self.connection = None
 
     def __bool__(self):
         return True
@@ -439,7 +443,7 @@ class ChildReplies(dict):
             if self.parent_requests == 1:
                 spec = {"model": self.model, "connection": self.connection, "permissionMode": "ask"}
                 calls = []
-                for name, tools in (("narrowed child", ["skill"]), ("forbidden child", ["bash"])):
+                for name, tools in (("narrowed child", ["read_transcript"]), ("forbidden child", ["shell"])):
                     arguments = {"task": name, "attached": True, "spec": {**spec, "tools": tools}}
                     calls.append(("start_agent", name, json.dumps(arguments)))
                 return fixture.sse_tool_calls("restricted-parent-calls", calls)
@@ -453,32 +457,33 @@ class ChildReplies(dict):
 def attached_child(world, engine):
     replies = ChildReplies()
     with world("attached-tool-profile", replies, call_ceiling=2) as w:
-        parent = w.session("--tools", "skill,start_agent", "--permission-mode", "ask")
-        parent_saved = profile(w, parent, ["skill", "start_agent"], ["skill", "start_agent"], "ask")
-        assert parent_saved["model"] != replies.model, parent_saved
+        parent = w.session("--tools", "read_transcript,start_agent", "--permission-mode", "ask")
+        parent_saved = profile(w, parent, ["read_transcript", "start_agent"], ["read_transcript", "start_agent"], "ask")
+        replies.model = parent_saved["model"]
+        replies.connection = parent_saved["connection"]
         w.run("session", "send", "--session", parent, input="restricted parent")
         finished(w, parent)
         children = [session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]
         child, = children
-        saved = profile(w, child, ["skill"], ["skill"], "ask")
-        assert saved["workspace"] == parent_saved["workspace"] and saved["connection"] == replies.connection, saved
-        first = first_request(w, child, ["skill"])
+        saved = profile(w, child, ["read_transcript"], ["read_transcript"], "ask")
+        assert saved["connection"] == replies.connection, saved
+        first = first_request(w, child, ["read_transcript"])
         assert first["model"] == saved["model"] == replies.model, first
         assert first["reasoning"] == {"effort": start_effort(replies.model)}, first
         assert saved["compaction_trigger"] == str(compaction_trigger(replies.connection, replies.model)), saved
         plan_model = "gpt-6.1-sol"
         w.run("session", "configure", "--session", child, "--model", plan_model)
-        switched = profile(w, child, ["skill"], ["skill"], "ask")
+        switched = profile(w, child, ["read_transcript"], ["read_transcript"], "ask")
         assert switched["model"] == plan_model, switched
         assert switched["compaction_trigger"] == str(compaction_trigger(replies.connection, plan_model)), switched
         assert switched["compaction_trigger"] != saved["compaction_trigger"], switched
         requests = requests_for(w, parent)
-        assert all(declarations(request) == {"skill", "start_agent"} for request in requests), requests
+        assert all(declarations(request) == {"read_transcript", "start_agent"} for request in requests), requests
         outputs = {item["call_id"]: item["output"] for request in requests for item in request["input"]
                    if item.get("type") == "function_call_output"}
         assert "narrowed child" in outputs and "forbidden child" in outputs, outputs
-        assert "bash" in outputs["forbidden child"] and "Nothing was started" in outputs["forbidden child"], outputs
-        profile(w, parent, ["skill", "start_agent"], ["skill", "start_agent"], "ask")
+        assert "shell" in outputs["forbidden child"] and "Nothing was started" in outputs["forbidden child"], outputs
+        profile(w, parent, ["read_transcript", "start_agent"], ["read_transcript", "start_agent"], "ask")
     print(f"tool profiles ({engine}): attached children keep narrowed tools and reject widening beyond their parent", flush=True)
 
 
@@ -636,7 +641,7 @@ def refusal_routes(failure):
         def model_lists(**options):
             return h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", **options)
 
-        parent = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
+        parent = json.loads(w.run("session", "configure", "--store", w.store,
                                   "--connection", "codex", "--model", "gpt-6-sol",
                                   "--tools", "start_agent,list_models", "--permission-mode", "ask"))["answer"]["session"]
         w.run("session", "send", "--store", w.store, "--session", parent, input="refusal matrix")
@@ -666,7 +671,7 @@ def refusal_routes(failure):
                 assert sorted(w.endpoint.list_requests) == ["alpha", "beta"], w.endpoint.list_requests
             assert len(requests_for(w, child)) == 1
             assert len([session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]) == 1
-            recovery = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
+            recovery = json.loads(w.run("session", "configure", "--store", w.store,
                                         "--connection", "alpha", "--model", "gpt-6-luna",
                                         "--tools", "none"))["answer"]["session"]
             w.run("session", "send", "--store", w.store, "--session", recovery, input="recovery")
@@ -692,7 +697,7 @@ def refusal_routes(failure):
 def main():
     model_choice_refresh()
     model_choice_refresh(prewarm=True)
-    child_choice_preserves_ambiguity()
+    inherited_choice_does_not_seed()
     refused_child_routes()
     with profile_worlds() as worlds:
         for engine, world in worlds:

@@ -1,6 +1,5 @@
 import base64
 from collections import Counter
-import json
 import os
 import shlex
 import sqlite3
@@ -12,7 +11,7 @@ import model_fixture as fixture
 import os_semantics
 
 
-def assert_cleanup_population(diagnostics, *, actions, models, inspection_limit):
+def assert_cleanup_population(diagnostics, *, actions, models, inspection_limit, setups=()):
     def owners(phase):
         return Counter((r.get("turn"), r.get("operation"), r.get("attempt"), r.get("action"))
                        for r in diagnostics.matching(phase))
@@ -22,7 +21,9 @@ def assert_cleanup_population(diagnostics, *, actions, models, inspection_limit)
     assert Counter(owner[3] for owner in started) == Counter(map(str, actions)), started
     completed = owners("cleanup_completed")
     assert all(count == 1 for count in completed.values()), completed
-    assert Counter({owner: count for owner, count in completed.items() if owner[3] is not None}) == started, diagnostics.records
+    action_completions = Counter(owner for owner in completed if owner[3] is not None)
+    setup_completions = Counter(("1", "1", None, str(action)) for action in setups)
+    assert action_completions == started + setup_completions, diagnostics.records
     assert sum(1 for owner in completed if owner[3] is None) == models, completed
     assert owners("cleanup_release_observed") == started, diagnostics.records
     inspections = diagnostics.matching("inspection_captured")
@@ -55,8 +56,7 @@ def publish_pid(path, value="$$"):
     )
 
 
-def configure(state, store, key, permission="ask", workspace=None):
-    workspace = fixture.fixture_workspace() if workspace is None else workspace
+def configure(state, store, key, permission="ask"):
     result = fixture.command(
         "session", "configure",
         "--store",
@@ -65,14 +65,12 @@ def configure(state, store, key, permission="ask", workspace=None):
         state / f"{key}.json",
         "--key",
         key,
-        "--workspace",
-        workspace,
         "--connection",
         "codex",
         "--model",
         "gpt-6-sol",
         "--tools",
-        "bash",
+        "shell",
         "--permission-mode",
         permission,
     )
@@ -112,6 +110,20 @@ def allow(state, store, key, session, action):
     return result
 
 
+def allow_open(state, store, name, session, *, deadline=None):
+    setup = fixture.wait_for(lambda: action_for(store, session), f"{name} open", deadline=deadline)
+    assert setup["authorization"] == "pending", setup
+    allow(state, store, f"{name}-open-allow", session, setup["action"])
+
+    def next_action():
+        action = action_for(store, session)
+        if action and action["action"] != setup["action"]:
+            assert action["authorization"] == "pending", action
+            return action
+
+    return fixture.wait_for(next_action, f"{name} run", deadline=deadline)
+
+
 def rows(store, sql, parameters=()):
     database = sqlite3.connect(store / "rui.sqlite3")
     try:
@@ -142,33 +154,47 @@ def process_exists(pid):
         return False
 
 
-def resolution(store, session):
+def run_action(store, session):
     report = fixture.command(
         "session", "inspect", "--store", store, "--session", session, "--profile", "full"
     )
     actions = report["full"]["actions"]
-    return actions[0]["resolution"] if len(actions) == 1 else None
+    if len(actions) < 2:
+        return None
+    setup, run = actions
+    assert setup["resolution"] == "succeeded", setup
+    return run
+
+
+def resolution(store, session):
+    action = run_action(store, session)
+    return action["resolution"] if action else None
 
 
 def result_text(store, session):
-    report = fixture.command(
-        "session", "inspect", "--store", store, "--session", session, "--profile", "full"
-    )
-    actions = report["full"]["actions"]
-    assert len(actions) == 1 and actions[0]["resolution"] is not None, report
-    return actions[0]["result"]["text"]
+    action = run_action(store, session)
+    assert action and action["resolution"] is not None, action
+    return action["result"]["text"]
 
 
-def add_exchange(responses, name, command, answer="continued", timeout_ms=None, stdin=None):
-    arguments = {"cmd": command, "timeout_ms": timeout_ms, "description": f"Run {name} command"}
+def add_proposal(responses, name, command, *, directory, timeout_ms=None, stdin=None):
+    options = {"description": f"Run {name} command"}
+    if timeout_ms is not None:
+        options["timeout_ms"] = timeout_ms
     if stdin is not None:
-        arguments["stdin"] = stdin
-    responses.append(
-        fixture.sse_tool_calls(
-            f"{name}-calls",
-            [("bash", f"{name}-call", json.dumps(arguments, separators=(",", ":")))],
-        )
-    )
+        options["stdin"] = stdin
+    setup = fixture.shell_open(f"{name}-open", directory)
+
+    def run(request):
+        call = fixture.shell_run(f"{name}-call", fixture.shell_id(request, setup[1]), command, **options)
+        return fixture.sse_tool_calls(f"{name}-calls", [call])
+
+    responses.append(fixture.sse_tool_calls(f"{name}-setup", [setup]))
+    responses.append(run)
+
+
+def add_exchange(responses, name, command, *, directory, answer="continued", timeout_ms=None, stdin=None):
+    add_proposal(responses, name, command, directory=directory, timeout_ms=timeout_ms, stdin=stdin)
     responses.append(fixture.sse_answer(f"{name}-answer", f"{name}-reasoning", f"{name}-message", answer)[0])
 
 
@@ -201,7 +227,7 @@ def execution_idle(store, session, retained_bytes=0):
 
 def stage_action(state, store, name, command, stdin=None):
     responses = []
-    add_exchange(responses, name, command, stdin=stdin)
+    add_exchange(responses, name, command, directory=state, stdin=stdin)
     endpoint = fixture.SuccessEndpoint(responses)
     host = None
     try:
@@ -209,10 +235,7 @@ def stage_action(state, store, name, command, stdin=None):
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         session = configure(state, store, f"{name}-config")
         fixture.message(state, store, f"{name}-message", session, "execute")
-        action = fixture.wait_for(
-            lambda: action_for(store, session),
-            f"{name} Action",
-        )
+        action = allow_open(state, store, name, session)
         fixture.wait_for(
             lambda: execution_idle(store, session),
             f"{name} Action creation cleanup",
@@ -234,13 +257,13 @@ class RecoveryCase:
     def __enter__(self):
         responses = []
         add_exchange(responses, self._name, f"cat >> {shlex.quote(str(self.marker))}",
-                     answer=f"{self._name} completed", stdin="x")
+                     directory=self._state, answer=f"{self._name} completed", stdin="x")
         self.pause = self._host = None
         self.endpoint = fixture.SuccessEndpoint(responses)
         try:
             self.endpoint.start()
             self._url = f"http://127.0.0.1:{self.endpoint.server_port}/responses"
-            self.pause = PauseGate(self._transition)
+            self.pause = PauseGate(self._transition, action=2)
             self._host = fixture.start_host(
                 self.store, self._url, "--test-phase-trace", observations="recovery", pause=self.pause,
             )

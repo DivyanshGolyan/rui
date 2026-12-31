@@ -141,6 +141,12 @@ def plain_start(binary, store, seed, root):
     print(f"Killed the plain host start process group after the previous Host stopped; log {log}", flush=True)
 
 
+def assert_incompatible(binary, store):
+    result = subprocess.run([binary, "host", "status", "--store", store],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 6 and json.loads(result.stdout)["status"] == "incompatible", result
+
+
 def assert_running_upgrade(dialect, binary, store, seed, ready, previous, version, output):
     state, shown = dialect.host_status(binary, store, 5)
     assert state == "ready", shown
@@ -149,7 +155,7 @@ def assert_running_upgrade(dialect, binary, store, seed, ready, previous, versio
     assert current["instance"] != previous["instance"], "installer left the old Host running"
     assert int(current["active_capacity"]) >= 1, (previous, current)
     assert current["paused"] == previous["paused"], (previous, current)
-    assert current["capabilities"]["bash"] == previous["capabilities"]["bash"], (previous, current)
+    assert "bash" not in current["capabilities"], current
     served = {entry["name"]: entry["route"] for entry in current["capabilities"]["connections"]}
     before = previous["capabilities"]["providers"]
     for name in set(before) | set(served):
@@ -188,11 +194,21 @@ def supported_format(checkout):
     return int(re.search(r"pub const schema_version: u32 = (\d+);", source)[1])
 
 
+def assert_session_origin(database, session, workspace):
+    if workspace is None:
+        assert database.execute("SELECT count(*) FROM session_origin").fetchone() == (0,)
+        return
+    origins = database.execute(
+        "SELECT o.workspace, o.workspace_digest, o.workspace_key = s.created_seq "
+        "FROM session s JOIN session_origin o ON o.birth_id = s.birth_id WHERE s.session_ref = ?",
+        (session,)).fetchall()
+    assert origins == [(str(workspace), hashlib.sha256(bytes(workspace)).digest(), 1)], origins
 
 
 class Dialect(HostServeDialect):
     NEWEST = {"resource_first": True, "host_settings": True, "address_send": False, "send_flag": "--session",
-              "short_ids": True, "stdin_message": True, "pause": ("host", "pause"), "binding_name": "connection"}
+              "short_ids": True, "stdin_message": True, "pause": ("host", "pause"), "binding_name": "connection",
+              "legacy_workspace": False}
 
     def __init__(self, binary, *, newest=False):
         super().__init__(binary, newest=newest)
@@ -206,6 +222,7 @@ class Dialect(HostServeDialect):
         self.pause = ("host", "pause") if help_text(binary, "host", "pause") else ("host", "stop")
         configure_help = help_text(binary, "session", "configure") if self.resource_first else send_help
         self.binding_name = "connection" if "--connection NAME" in (configure_help or "") else "provider"
+        self.legacy_workspace = not self.resource_first or not configure_help or "--workspace" in configure_help
 
     def stale_spellings(self):
         return {name: getattr(self, name) for name, newest in self.NEWEST.items() if getattr(self, name) != newest}
@@ -227,14 +244,24 @@ class Dialect(HostServeDialect):
                 return state, status.stdout
         return None, status.stdout
 
+    def assert_workspace(self, settings, workspace):
+        if self.legacy_workspace:
+            assert settings["workspace"] == str(workspace), settings
+        else:
+            assert "workspace" not in settings, settings
+
     def configure(self, state, store, key, session, model):
         reply = fixture.command(*(("session", "configure") if self.resource_first else ("configure",)),
             "--store", store, "--record", state / f"{key}.json", "--key", key,
             *(("--session", session) if not self.short_ids else ()),
-            "--workspace", fixture.ROOT, f"--{self.binding_name}", "codex", "--model", model,
-            "--tools", "bash", "--permission-mode", "ask")
+            *(("--workspace", state / "workspace") if self.legacy_workspace else ()),
+            f"--{self.binding_name}", "codex", "--model", model,
+            "--tools", "bash" if self.legacy_workspace else "shell", "--permission-mode", "ask")
         assert reply["answer"]["status"] == "accepted", reply
-        return reply["answer"]["session"] if self.short_ids else session
+        if self.short_ids:
+            self.assert_workspace(reply["answer"]["configuration"], state / "workspace")
+            return reply["answer"]["session"]
+        return session
 
     def message(self, state, store, key, session, text):
         text_path = state / f"{key}.txt"
@@ -388,10 +415,8 @@ def main():
         root = canonical_fixture_root(directory)
         home, workspace, store = root / "home", root / "workspace", root / "store"
         home.mkdir()
-        workspace.mkdir()
         os.environ["HOME"] = str(home)
         os.environ["RUI_CODEX_CREDENTIAL_FILE"] = str(root / "absent-credentials.json")
-        fixture.ROOT = workspace
         if args.candidate_release:
             publisher = args.candidate_release.resolve()
         elif args.running_host:
@@ -407,6 +432,8 @@ def main():
         previous_hash = hashlib.sha256(previous_artifact.read_bytes()).digest()
         fixture.RUI = binary
         dialect = previous_cli = Dialect(binary, newest=previous == candidate)
+        if previous_cli.legacy_workspace:
+            workspace.mkdir()
         expected = "Saved before reinstall: café\nsecond line remains intact".encode()
         fresh = b"Fresh work after upgrade uses the retained endpoint."
         endpoint = fixture.SuccessEndpoint([
@@ -453,15 +480,17 @@ def main():
             assert observation["result"]["status"] == "completed" and answer == expected, observation
             original_binding = dialect.binding(observation)
             assert len(endpoint.requests) == 1, "seed work did not use the provider exactly once"
-            configuration = {
-                "workspace": str(workspace), "binding": "codex", "model": "gpt-6-sol",
-                "tools": ["bash"], "permission_mode": "ask",
-            }
+            originals = {path: path.read_bytes() for path in (root / "upgrade-configure.json", root / "upgrade-message.json")}
+            saved_tools = ["bash"] if previous_cli.legacy_workspace else ["shell"]
             before = dialect.inspect_session(store, session)["session"]
-            for field, value in configuration.items():
-                assert before[dialect.binding_name if field == "binding" else field] == value, (field, value, before)
+            dialect.assert_workspace(before, workspace)
+            assert before[dialect.binding_name] == "codex" and before["model"] == "gpt-6-sol", before
+            assert before["tools"] == saved_tools and before["permission_mode"] == "ask", before
             phase = "install"
+            if previous_cli.legacy_workspace and (args.running_host or supported):
+                workspace.rename(root / "removed-workspace")
             if args.running_host:
+                assert_incompatible(publisher, store)
                 state, shown = dialect.host_status(previous_artifact, store, 5)
                 assert state == "ready" and seed.poll() is None, shown
                 previous_status = json.loads(shown)
@@ -560,13 +589,31 @@ def main():
                     dialect.host_arguments(store, f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     required_fields={"execution": "enabled"}, isolate_settings=False,
                 )
+            if args.running_host:
+                assert_incompatible(previous_artifact, store)
             recovered = dialect.observe(store, "upgrade-message")
             assert recovered["result"]["status"] == "completed", recovered
             assert dialect.binding(recovered) == original_binding, "upgrade replayed completed work"
             assert dialect.read_result(store, "upgrade-message") == expected, "saved answer changed"
             after = dialect.inspect_session(store, session)["session"]
-            for field, value in configuration.items():
-                assert after[dialect.binding_name if field == "binding" else field] == value, (field, value, after)
+            dialect.assert_workspace(after, workspace)
+            assert after[dialect.binding_name] == before[previous_cli.binding_name], after
+            assert after["model"] == before["model"] and after["permission_mode"] == before["permission_mode"], after
+            if dialect.legacy_workspace:
+                assert after["tools"] == saved_tools, after
+            else:
+                live_tools = [] if previous_cli.legacy_workspace else saved_tools
+                assert after["tools"] == after["loaded_tools"] == live_tools, after
+                creation = dialect.observe(store, "upgrade-configure")
+                assert creation["status"] == "accepted" and creation["target"] == session, creation
+                listing = fixture.command("session", "list", "--store", store)
+                row, = listing["sessions"]
+                assert row["reference"] == session and "workspace" not in row, listing
+                history = fixture.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")["full"]
+                revision, = history["session_revisions"]
+                operation, = history["model_operations"]
+                assert revision["command_key"] == "upgrade-configure" and "workspace" not in revision, revision
+                assert revision["tools"] == revision["loaded_tools"] == operation["offered_tools"] == saved_tools, revision
             assert len(endpoint.requests) == 1, "upgrade replayed completed work"
             if args.running_host:
                 dialect.message(root, store, "fresh-upgrade-message", session, "Check the retained endpoint.")
@@ -574,8 +621,17 @@ def main():
                     store, "fresh-upgrade-message", session, time.monotonic() + 15)
                 assert observed["result"]["status"] == "completed" and answer == fresh, observed
                 assert len(endpoint.requests) == 2, "new work did not use the retained provider exactly once"
+                request = json.loads(endpoint.requests[1])
+                assert request.get("tools", []) == [], "a legacy Bash grant gave the new turn tools"
+                dialogue = [(item["role"], item["content"][0]["text"]) for item in request["input"]
+                            if item.get("role") in ("user", "assistant")]
+                assert dialogue == [("user", "Save this real work."), ("assistant", expected.decode()),
+                                    ("user", "Check the retained endpoint.")], dialogue
+                assert str(workspace) not in fixture.request_system_prompt(request), "restored the old directory"
                 assert dialect.read_result(store, "upgrade-message") == expected, "new work changed the saved answer"
-                print("Running-release semantics passed: providers, active capacity, Bash, pause and fresh work at the retained endpoint", flush=True)
+                print("Running-release semantics passed: providers, active capacity, pause and fresh work without legacy tools", flush=True)
+            for path, original in originals.items():
+                assert path.read_bytes() == original, f"upgrade changed {path.name}"
         finally:
             stop_first = not args.running_host and attempted_restart
             host_disposals = ((stop_installed_host, reap_seed) if stop_first
@@ -587,6 +643,7 @@ def main():
             )
         if args.running_host or supported:
             with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as database:
+                assert_session_origin(database, session, workspace if previous_cli.legacy_workspace else None)
                 columns = {row[1] for row in database.execute("PRAGMA table_info(session_model_choice)")}
                 indexes = {row[1] for row in database.execute("PRAGMA index_list(session_model_choice)")}
                 assert {"session_ref", "model", "provider", "created_at", "updated_at"} <= columns, columns

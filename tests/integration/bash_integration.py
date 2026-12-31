@@ -12,7 +12,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections import Counter
 
 from background_action_cases import prove_producer_readiness, prove_native_background, prove_model_transcript_read, prove_automatic_background, prove_background_action_values
 from github_pr_watch_integration import prove_watches
@@ -20,7 +19,7 @@ import model_fixture as fixture
 import host_process
 from host_process import HostDiagnostics, assert_caller_error, PauseGate, canonical_fixture_root, dispose_all, retain_failure_state
 import os_semantics
-from bash_fixture import action_for, actions_for, add_exchange, allow, assert_cleanup_population, configure, execution_custody_idle, process_exists, process_resources, publish_pid, resolution, result_text, rows, source_revision, start_detached_shell
+from bash_fixture import action_for, actions_for, add_exchange, add_proposal, allow, allow_open, assert_cleanup_population, configure, execution_custody_idle, process_exists, process_resources, publish_pid, resolution, result_text, rows, source_revision, start_detached_shell
 
 
 def action_rows_by_id(store, session):
@@ -78,11 +77,11 @@ def prove_spill_delivery_outcomes(state):
     for mode in ("normal", "session-stop", "action-stop"):
         name = f"spill-delivery-{mode}"
         store = state / f"{name}-store"
-        gate = PauseGate("action.result_ready")
+        gate = PauseGate("action.result_ready", action=2)
         responses = []
         add_exchange(responses, name,
                      "head -c 24000 /dev/zero | tr '\\0' o; "
-                     "head -c 24000 /dev/zero | tr '\\0' e >&2")
+                     "head -c 24000 /dev/zero | tr '\\0' e >&2", directory=state)
         endpoint = fixture.SuccessEndpoint(responses)
         endpoint.start()
         host = None
@@ -92,8 +91,9 @@ def prove_spill_delivery_outcomes(state):
             HostDiagnostics(host)
             session = configure(state, store, f"{name}-config", permission="bypass")
             fixture.message(state, store, f"{name}-message", session, "run")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Action")["action"]
-            gate.wait(action=action)
+            gate.wait(action=2)
+            action = action_for(store, session)["action"]
+            assert action == "2", action
             paths = set((store / "scratch").glob(f"bash-*-{action}-*.tmp"))
             assert len(paths) == 2, paths
             assert sorted(path.read_bytes() for path in paths) == [b"e" * 24000, b"o" * 24000]
@@ -176,32 +176,35 @@ def prove_stdin(state):
     host = None
     try:
         host = fixture.start_host(store, url, call_ceiling=2)
-        recipient = configure(state, store, "stdin-recipient-config", workspace=workspace)
+        recipient = configure(state, store, "stdin-recipient-config")
         for name, input_text in (("empty-send", ""), ("null-send", None)):
             command = shlex.join([str(fixture.RUI), "session", "send", "--session", recipient,
                                   "--record", str(state / f"{name}.json"), "--key", name])
             cases.append((name, {"cmd": command, "stdin": input_text}, "failed"))
-        descriptors = {}
-        for name, arguments, _ in cases:
+        for name, arguments, expected in cases:
             arguments.setdefault("description", f"Read {name} input")
             arguments.setdefault("timeout_ms", 10000)
-            descriptors[name] = json.dumps(arguments, ensure_ascii=True, separators=(",", ":"))
-            endpoint.responses.append(fixture.sse_tool_calls(f"stdin-{name}", [("bash", f"stdin-{name}", descriptors[name])]))
-            endpoint.responses.append(fixture.sse_answer(f"stdin-{name}-answer", f"stdin-{name}-reason", f"stdin-{name}-message", "input complete")[0])
-        for name, arguments, expected in cases:
-            session = configure(state, store, f"stdin-{name}-config", workspace=workspace)
-            fixture.message(state, store, f"stdin-{name}-request", session, "read the input")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Action")
+            label = f"stdin-{name}"
+
+            def run(request, label=label, arguments=arguments):
+                identity = fixture.shell_id(request, f"{label}-open")
+                return fixture.sse_tool_calls(label, [fixture.shell_run(label, identity, **arguments)])
+
+            endpoint.responses.extend([
+                fixture.sse_tool_calls(f"{label}-setup", [fixture.shell_open(f"{label}-open", workspace)]),
+                run,
+                fixture.sse_answer(f"{label}-answer", f"{label}-reason", f"{label}-message", "input complete")[0],
+            ])
+            session = configure(state, store, f"{label}-config")
+            fixture.message(state, store, f"{label}-request", session, "read the input")
+            action = allow_open(state, store, label, session)
+            identity = fixture.shell_id(json.loads(endpoint.requests[-1]), f"{label}-open")
+            descriptor = json.dumps(dict(operation="run", id=identity, **arguments), separators=(",", ":"))
 
             def saved_arguments():
                 return fixture.read_action(store, session, action["action"], "arguments")
 
-            assert saved_arguments() == descriptors[name].encode(), name
-            if name == "large":
-                fixture.stop_host(host)
-                host = None
-                host = fixture.start_host(store, url, call_ceiling=2)
-                assert saved_arguments() == descriptors[name].encode(), "restarted Action changed input"
+            assert saved_arguments() == descriptor.encode(), name
             fixture.wait_for(lambda: execution_custody_idle(store, session), f"{name} model custody release")
             baseline = int(fixture.command("session", "inspect", "--store", store, "--session", session)
                            ["execution"]["scratch_used_bytes"])
@@ -247,14 +250,20 @@ def prove_stdin(state):
                            if line.startswith(("Full stdout: ", "Full stderr: "))}
             assert actual_paths == named_paths, (name, actual_paths, named_paths)
             continuation = json.loads(endpoint.requests[-1])
-            call = next(item for item in continuation["input"] if item.get("type") == "function_call")
-            assert call["arguments"] == descriptors[name], (name, "continuation changed canonical input")
-            assert [item["output"] for item in continuation["input"] if item.get("type") == "function_call_output"] == [result]
+            setup, call = [item for item in continuation["input"] if item.get("type") == "function_call"]
+            assert setup["call_id"] == f"{label}-open" and call["call_id"] == label, continuation
+            assert call["arguments"] == descriptor, (name, "continuation changed canonical input")
+            opened, output = [item["output"] for item in continuation["input"] if item.get("type") == "function_call_output"]
+            assert json.loads(opened)["id"] == identity and output == result, name
+            if name == "large":
+                fixture.stop_host(host)
+                host = fixture.start_host(store, url, call_ceiling=2)
+                assert saved_arguments() == descriptor.encode(), "restarted Action changed input"
         fixture.stop_host(host)
         host = None
         host = fixture.start_host(store, url, call_ceiling=2)
         assert (workspace / "input.bin").read_bytes() == large.encode()
-        assert len(endpoint.requests) == len(cases) * 2, "recovery replayed a settled command"
+        assert len(endpoint.requests) == len(cases) * 3, "recovery replayed a settled command"
         print("Bash stdin passed: decoded exact-limit bytes including NUL/Unicode, output-before-input pressure, EOF, "
               "durable Action/restart/continuation identity, explicit prelaunch over-limit refusal, null/missing /dev/null, "
               "private unlinked read-only offset-zero file, empty EOF, early close and unread-input timeout; custody released")
@@ -285,24 +294,22 @@ def prove_reused_session(state):
     fast_command = f"printf fast >> {shlex.quote(str(settlement_order))}"
     retry_failure_release = threading.Event()
     first_calls_release = threading.Event()
+
+    def reuse_calls(request):
+        slow = fixture.shell_id(request, "reuse-slow-open")
+        fast = fixture.shell_id(request, "reuse-fast-open")
+        assert slow != fast
+        return fixture.sse_tool_calls("reuse-calls", [
+            fixture.shell_run("reuse-slow-call", slow, slow_command, description="Append slow settlement"),
+            ("missing-tool", "reuse-unknown-call", "{}"),
+            fixture.shell_run("reuse-fast-call", fast, fast_command, description="Append fast settlement"),
+            fixture.shell_run("reuse-invalid-call", fast, 7),
+        ])
+
     responses = [
-        (fixture.ResponseSpec(fixture.sse_tool_calls(
-            "reuse-calls",
-            [
-                (
-                    "bash",
-                    "reuse-slow-call",
-                    json.dumps({"cmd": slow_command, "timeout_ms": None, "description": "Append slow settlement"}, separators=(",", ":")),
-                ),
-                ("missing-tool", "reuse-unknown-call", "{}"),
-                (
-                    "bash",
-                    "reuse-fast-call",
-                    json.dumps({"cmd": fast_command, "timeout_ms": None, "description": "Append fast settlement"}, separators=(",", ":")),
-                ),
-                ("bash", "reuse-invalid-call", '{"cmd":7}'),
-            ],
-        ), {}), first_calls_release),
+        fixture.sse_tool_calls("reuse-setup", [fixture.shell_open("reuse-slow-open", workspace),
+                                               fixture.shell_open("reuse-fast-open", workspace)]),
+        (reuse_calls, first_calls_release),
         fixture.sse_answer(
             "reuse-first-answer",
             "reuse-first-reasoning",
@@ -345,7 +352,16 @@ def prove_reused_session(state):
             state, store, "reuse-first", session, "first work"
         )
         reuse_submitted = True
-        fixture.wait_for(lambda: len(endpoint.requests) == 1, "first streaming model request")
+        opens = fixture.wait_for(lambda: actions_for(store, session, 2), "reused Session shell setup")
+
+        def actionable():
+            current = fixture.command("session", "inspect", "--store", store, "--session", session)
+            return [item["action"] for item in current["actionable_permissions"]]
+
+        for setup in opens:
+            fixture.wait_for(lambda: actionable() == [setup["action"]], "next shell setup approval")
+            allow(state, store, f"reuse-open-{setup['action']}", session, setup["action"])
+        fixture.wait_for(lambda: len(endpoint.requests) == 2, "first streaming run request")
         queued_admission = fixture.message(
             state,
             store,
@@ -382,6 +398,7 @@ def prove_reused_session(state):
             ("3", "invalid_arguments"),
         ], report
 
+        assert actionable() == [actions_by_ordinal["0"]["action"]], report
         slow_decision = allow(
             state,
             store,
@@ -389,15 +406,9 @@ def prove_reused_session(state):
             session,
             actions_by_ordinal["0"]["action"],
         )
-        fixture.wait_for(
-            lambda: int(
-                fixture.command(
-                    "session", "inspect", "--store", store, "--session", session
-                )["execution"]["custody_occupied"]
-            )
-            >= 1,
-            "slow reused-Session Bash launch",
-        )
+        fixture.wait_for(lambda: actionable() == [actions_by_ordinal["2"]["action"]], "second sibling eligible")
+        active = fixture.command("session", "inspect", "--store", store, "--session", session)["execution"]
+        assert int(active["custody_occupied"]) >= 1, active
         allow(
             state,
             store,
@@ -419,7 +430,7 @@ def prove_reused_session(state):
         assert reverse_rows[actions_by_ordinal["2"]["action"]]["resolution"] == "succeeded", reverse_rows
         assert reverse_rows[actions_by_ordinal["0"]["action"]]["resolution"] is None, reverse_rows
         assert settlement_order.read_text() == "fast"
-        assert len(endpoint.requests) == 1, endpoint.requests
+        assert len(endpoint.requests) == 2, endpoint.requests
         milestones.wait(
             "cleanup_started",
             action=str(actions_by_ordinal["2"]["action"]),
@@ -443,14 +454,16 @@ def prove_reused_session(state):
         ) < int(
             settled_rows[actions_by_ordinal["0"]["action"]]["acceptance_position"]
         ), settled_rows
-        first_continuation = json.loads(endpoint.requests[1])
+        first_continuation = json.loads(endpoint.requests[2])
         continuation_outputs = [
             item
             for item in first_continuation["input"]
             if item.get("type") == "function_call_output"
         ]
         output_by_call = {item["call_id"]: item["output"] for item in continuation_outputs}
-        assert list(output_by_call) == [
+        assert [item["call_id"] for item in continuation_outputs] == [
+            "reuse-slow-open",
+            "reuse-fast-open",
             "reuse-slow-call",
             "reuse-unknown-call",
             "reuse-fast-call",
@@ -463,7 +476,7 @@ def prove_reused_session(state):
         assert output_by_call["reuse-fast-call"].startswith(
             "Bash succeeded. Exit code: 0.\n"
         ), output_by_call
-        assert output_by_call["reuse-invalid-call"] == "Invalid arguments for tool 'bash': cmd must be a string of UTF-8 text with no NUL characters."
+        assert output_by_call["reuse-invalid-call"] == "Invalid arguments for tool 'shell': cmd must be a string of UTF-8 text with no NUL characters."
         first_semantic_input = [
             ("user", item["content"][0]["text"])
             if item.get("role") == "user"
@@ -476,6 +489,10 @@ def prove_reused_session(state):
         ]
         assert first_semantic_input == [
             ("user", "first work"),
+            ("call", "reuse-slow-open"),
+            ("call", "reuse-fast-open"),
+            ("output", "reuse-slow-open"),
+            ("output", "reuse-fast-open"),
             ("call", "reuse-slow-call"),
             ("call", "reuse-unknown-call"),
             ("call", "reuse-fast-call"),
@@ -509,7 +526,7 @@ def prove_reused_session(state):
             "second ordinary turn",
         )
         fixture.wait_for(
-            lambda: len(endpoint.requests) == 3,
+            lambda: len(endpoint.requests) == 4,
             "second Turn provider request during delayed cleanup",
         )
         second_live = fixture.command(
@@ -536,15 +553,15 @@ def prove_reused_session(state):
             timeout=15,
         )
         assert fixture.read_result(store, "reuse-second") == b"second-turn-answer"
-        assert len(endpoint.requests) == 4, endpoint.requests
+        assert len(endpoint.requests) == 5, endpoint.requests
         initial_request = json.loads(endpoint.requests[0])
-        prompt = fixture.model_instructions(fixture.fixture_workspace(), store=store, session=session, model="gpt-6-sol")
+        prompt = fixture.model_instructions(store=store, session=session, model="gpt-6-sol")
         assert fixture.request_system_prompt(initial_request) == prompt, initial_request
         assert [item for item in initial_request["input"] if item.get("type") != "additional_tools"] == [
             {"role": "developer", "content": [{"type": "input_text", "text": prompt}]},
             {"role": "user", "content": [{"type": "input_text", "text": "first work"}]},
         ], initial_request
-        second_request = json.loads(endpoint.requests[2])
+        second_request = json.loads(endpoint.requests[3])
         second_semantic_input = [
             ("user", item["content"][0]["text"])
             if item.get("role") == "user"
@@ -561,7 +578,7 @@ def prove_reused_session(state):
             ("assistant", "first-turn-answer"),
             ("user", "second ordinary turn"),
         ], second_semantic_input
-        assert endpoint.requests[2] == endpoint.requests[3]
+        assert endpoint.requests[3] == endpoint.requests[4]
 
         replayed_message = fixture.command(
             "request", "recover",
@@ -600,7 +617,7 @@ def prove_reused_session(state):
         expected_permission_answer = dict(slow_decision["answer"])
         expected_permission_answer["replayed"] = True
         assert replayed_permission["answer"] == expected_permission_answer, replayed_permission
-        assert len(endpoint.requests) == 4, endpoint.requests
+        assert len(endpoint.requests) == 5, endpoint.requests
         assert fixture.read_result(store, "reuse-first") == b"first-turn-answer"
         assert fixture.read_result(store, "reuse-second") == b"second-turn-answer"
         cleanup_gate.unlink()
@@ -650,7 +667,7 @@ def prove_reused_session(state):
         endpoint.retire()
         if host is not None and active_failure is None:
             assert_cleanup_population(milestones, actions=[a["action"] for a in actions_by_ordinal.values()],
-                                      models=4,
+                                      setups=[a["action"] for a in opens], models=5,
                                       inspection_limit=3 * 321 + 601 + 201 + 6)
 
 
@@ -671,21 +688,8 @@ def walkthrough():
     message_key = "walkthrough-message"
     message_record = state / f"{message_key}.json"
     counter = workspace / "effect-count"
-    arguments = json.dumps(
-        {"cmd": "printf x >> effect-count", "timeout_ms": None, "description": "Append effect counter"}, separators=(",", ":")
-    )
-    responses = [
-        fixture.sse_tool_calls(
-            "walkthrough-calls",
-            [("bash", "walkthrough-call", arguments)],
-        ),
-        fixture.sse_answer(
-            "walkthrough-answer",
-            "walkthrough-reasoning",
-            "walkthrough-message-result",
-            "walkthrough complete",
-        )[0],
-    ]
+    responses = []
+    add_exchange(responses, "walkthrough", "printf x >> effect-count", directory=workspace, answer="walkthrough complete")
     endpoint = fixture.SuccessEndpoint(responses)
     endpoint.start()
     endpoint_url = f"http://127.0.0.1:{endpoint.server_port}/responses"
@@ -697,7 +701,7 @@ def walkthrough():
             f"exercise revision: {source_revision()}; platform: {os_semantics.DESCRIPTION}"
         )
         show_observation(f"temporary Store: {store}")
-        show_observation(f"temporary Workspace (working directory, not a sandbox): {workspace}")
+        show_observation(f"explicit shell directory: {workspace}")
         host_args = fixture.host_arguments(store, endpoint_url)
         show_command(*host_args[1:])
         host = fixture.start_host(store, endpoint_url)
@@ -711,14 +715,12 @@ def walkthrough():
             state / "walkthrough-config.json",
             "--key",
             "walkthrough-config",
-            "--workspace",
-            workspace,
             "--connection",
             "codex",
             "--model",
             "gpt-6-sol",
             "--tools",
-            "bash",
+            "shell",
             "--permission-mode",
             "ask",
         )
@@ -755,7 +757,17 @@ def walkthrough():
         }, captured
         show_observation(f"message accepted and exact retry record retained at {message_record}")
 
-        action = fixture.wait_for(lambda: action_for(store, session), "walkthrough Bash Action")
+        setup = fixture.wait_for(lambda: action_for(store, session), "walkthrough shell setup")
+        assert fixture.read_action(store, session, setup["action"], "call-id") == b"walkthrough-open"
+        directory = json.loads(fixture.read_action(store, session, setup["action"], "arguments"))
+        assert directory == {"operation": "open", "directory": str(workspace)}, directory
+        assert len(endpoint.requests) == 1 and not counter.exists()
+        show_command("action", "allow", "--store", store, "--record", state / "walkthrough-open-allow.json",
+                     "--key", "walkthrough-open-allow", "--session", session, "--action", setup["action"])
+        action = allow_open(state, store, "walkthrough", session)
+        identity = fixture.shell_id(json.loads(endpoint.requests[1]), "walkthrough-open")
+        arguments = fixture.shell_run("walkthrough-call", identity, "printf x >> effect-count",
+                                      description="Run walkthrough command")[2]
         inspect_args = ("session", "inspect", "--store", store, "--session", session, "--profile", "full")
         show_command(*inspect_args)
         report = fixture.command(*inspect_args)
@@ -790,7 +802,7 @@ def walkthrough():
         assert fixture.read_action(store, session, action["action"], "arguments") == arguments.encode()
         show_observation(f"exact arguments: {arguments}")
         assert not counter.exists()
-        assert len(endpoint.requests) == 1, endpoint.requests
+        assert len(endpoint.requests) == 2, endpoint.requests
         show_observation("zero file effects and no continuation request before approval")
 
         allow_args = (
@@ -818,7 +830,7 @@ def walkthrough():
         )
         fixture.wait_for(lambda: execution_idle(store, session), "walkthrough owned cleanup")
         assert counter.read_text() == "x"
-        assert len(endpoint.requests) == 2, endpoint.requests
+        assert len(endpoint.requests) == 3, endpoint.requests
         result_args = ("request", "read-result", "--store", store, "--key", message_key)
         show_command(*result_args)
         assert fixture.read_result(store, message_key) == b"walkthrough complete"
@@ -856,8 +868,8 @@ def walkthrough():
         show_observation("recovered saved answer: walkthrough complete")
         recovered_report = fixture.command(*inspect_args)
         recovered_actions = recovered_report["full"]["actions"]
-        assert len(recovered_actions) == 1, recovered_report
-        assert recovered_actions[0] == settled_action, recovered_report
+        assert len(recovered_actions) == 2, recovered_report
+        assert recovered_actions[0]["resolution"] == "succeeded" and recovered_actions[1] == settled_action, recovered_report
         assert fixture.read_action(
             store, session, action["action"], "call-id"
         ) == b"walkthrough-call"
@@ -865,9 +877,9 @@ def walkthrough():
             store, session, action["action"], "arguments"
         ) == arguments.encode()
         assert counter.read_text() == "x"
-        assert len(endpoint.requests) == 2, endpoint.requests
+        assert len(endpoint.requests) == 3, endpoint.requests
         show_observation(
-            "original submission/result binding recovered; Action unchanged; Bash effects=1; provider requests=2"
+            "original submission/result binding recovered; Action unchanged; Bash effects=1; provider requests=3"
         )
         completed = True
     finally:
@@ -876,7 +888,7 @@ def walkthrough():
         endpoint.retire()
         if completed:
             shutil.rmtree(state)
-            show_observation("owned Host, provider, Store, Workspace, and caller records cleaned up")
+            show_observation("owned Host, provider, Store, shell directory, and caller records cleaned up")
         else:
             retain_failure_state("Bash walkthrough failure state", state)
 
@@ -904,19 +916,17 @@ def main():
         "printf x >> launch-counter; "
         "head -c 24000 /dev/zero | tr '\\0' z; printf '\\377'; printf stderr-marker >&2"
     )
-    success_arguments = json.dumps(
-        {"cmd": large_command, "timeout_ms": None, "description": "Write large captured output"}, separators=(",", ":")
-    )
-    responses.append(
-        fixture.sse_tool_calls(
-            "success-calls",
-            [
-                ("bash", "success-call", success_arguments),
-                ("missing-tool", "success-unknown-call", "{}"),
-                ("bash", "success-invalid-call", '{"cmd":7}'),
-            ],
-        )
-    )
+
+    def success_calls(request):
+        identity = fixture.shell_id(request, "success-open")
+        return fixture.sse_tool_calls("success-calls", [
+            fixture.shell_run("success-call", identity, large_command, description="Write large captured output"),
+            ("missing-tool", "success-unknown-call", "{}"),
+            fixture.shell_run("success-invalid-call", identity, 7),
+        ])
+
+    responses.append(fixture.sse_tool_calls("success-setup", [fixture.shell_open("success-open", success_workspace)]))
+    responses.append(success_calls)
     responses.append(
         fixture.sse_answer(
             "success-answer",
@@ -926,109 +936,43 @@ def main():
         )[0]
     )
     rollback_marker = state / "rollback-marker"
-    add_exchange(responses, "rollback", f"printf x >> {rollback_marker}")
+    add_exchange(responses, "rollback", f"printf x >> {rollback_marker}", directory=state)
     command_limit = 120 * 1024
     over_limit_marker = state / "over-limit-marker"
     limit_prefix = f"printf at-limit; printf x >> {over_limit_marker} #"
     limit_padding = command_limit - len(limit_prefix.encode())
     at_limit_command = limit_prefix + "é" * (limit_padding // 2) + "x" * (limit_padding % 2)
     assert len(at_limit_command.encode()) == command_limit
-    add_exchange(responses, "at-limit", at_limit_command)
-    add_exchange(responses, "over-limit", at_limit_command + "x")
+    add_exchange(responses, "at-limit", at_limit_command, directory=state)
+    add_exchange(responses, "over-limit", at_limit_command + "x", directory=state)
     unattempted_marker = state / "unattempted-marker"
-    responses.append(
-        fixture.sse_tool_calls(
-            "unattempted-calls",
-            [("bash", "unattempted-call", json.dumps({"cmd": f"printf x >> {unattempted_marker}", "timeout_ms": None, "description": "Append unattempted marker"}))],
-        )
-    )
+    add_proposal(responses, "unattempted", f"printf x >> {unattempted_marker}", directory=state)
     stop_all_marker = state / "stop-all-marker"
     for name in ("stop-all-a", "stop-all-b", "stop-all-lost", "stop-all-lost-2"):
-        responses.append(
-            fixture.sse_tool_calls(
-                f"{name}-calls",
-                [("bash", f"{name}-call", json.dumps({"cmd": f"printf x >> {stop_all_marker}", "timeout_ms": None, "description": "Append stop-all marker"}))],
-            )
-        )
+        add_proposal(responses, name, f"printf x >> {stop_all_marker}", directory=state)
     prelaunch_stop_marker = state / "prelaunch-stop-marker"
-    responses.append(
-        fixture.sse_tool_calls(
-            "prelaunch-stop-calls",
-            [("bash", "prelaunch-stop-call", json.dumps({"cmd": f"printf x >> {prelaunch_stop_marker}", "stdin": "x" * 122880, "timeout_ms": None, "description": "Append prelaunch stop marker"}))],
-        )
-    )
+    add_proposal(responses, "prelaunch-stop", f"printf x >> {prelaunch_stop_marker}", directory=state, stdin="x" * 122880)
     before_launch_marker = state / "before-launch-marker"
-    add_exchange(responses, "before-launch", f"printf x >> {before_launch_marker}")
+    add_exchange(responses, "before-launch", f"printf x >> {before_launch_marker}", directory=state)
     changed_marker = state / "changed-marker"
-    add_exchange(responses, "changed", f"printf x >> {changed_marker}; sleep 30")
+    add_exchange(responses, "changed", f"printf x >> {changed_marker}; sleep 30", directory=state)
     stop_pid = state / "stop-pid"
-    responses.append(
-        fixture.sse_tool_calls(
-            "stop-calls",
-            [("bash", "stop-call", json.dumps({"cmd": f"{publish_pid(stop_pid)}; trap '' TERM; sleep 30", "stdin": "x" * 122880, "timeout_ms": None, "description": "Wait through termination signal"}, separators=(",", ":")))],
-        )
-    )
-    responses.append(
-        fixture.sse_tool_calls(
-            "settlement-stop-calls",
-            [("bash", "settlement-stop-call", json.dumps({"cmd": "head -c 24000 /dev/zero | tr '\\0' o; head -c 24000 /dev/zero | tr '\\0' e >&2", "timeout_ms": None, "description": "Print output before stop"}))],
-        )
-    )
+    add_proposal(responses, "stop", f"{publish_pid(stop_pid)}; trap '' TERM; sleep 30", directory=state, stdin="x" * 122880)
+    add_proposal(responses, "settlement-stop",
+                 "head -c 24000 /dev/zero | tr '\\0' o; head -c 24000 /dev/zero | tr '\\0' e >&2", directory=state)
     exited_child_pid = state / "exited-child-pid"
     exited_pipes_leader_release = state / "exited-pipes-leader-release"
-    responses.append(
-        fixture.sse_tool_calls(
-            "exited-pipes-calls",
-            [(
-                "bash",
-                "exited-pipes-call",
-                json.dumps(
-                    {
-                        "cmd": (
-                            f"(trap '' TERM; exec >/dev/null 2>&1; sleep 30) & "
-                            f"{publish_pid(exited_child_pid, '$!')}; "
-                            f"while [ ! -e {exited_pipes_leader_release} ]; do sleep 0.01; done"
-                        ),
-                        "timeout_ms": None,
-                        "description": "Start detached pipe-free child",
-                    },
-                    separators=(",", ":"),
-                ),
-            )],
-        )
-    )
-    responses.append(
-        fixture.sse_answer(
-            "exited-pipes-answer",
-            "exited-pipes-reasoning",
-            "exited-pipes-message-result",
-            "continued",
-        )[0]
-    )
+    add_exchange(responses, "exited-pipes",
+                 f"(trap '' TERM; exec >/dev/null 2>&1; sleep 30) & "
+                 f"{publish_pid(exited_child_pid, '$!')}; "
+                 f"while [ ! -e {exited_pipes_leader_release} ]; do sleep 0.01; done", directory=state)
     stopped_pipes_child_pid = state / "stopped-pipes-child-pid"
     stopped_pipes_leader_release = state / "stopped-pipes-leader-release"
-    responses.append(
-        fixture.sse_tool_calls(
-            "stopped-pipes-calls",
-            [(
-                "bash",
-                "stopped-pipes-call",
-                json.dumps(
-                    {
-                        "cmd": (
-                            f"(trap '' TERM; sleep 30) & child=$!; "
-                            f"{publish_pid(stopped_pipes_child_pid, '$child')}; "
-                            f"while [ ! -e {stopped_pipes_leader_release} ]; do sleep 0.01; done"
-                        ),
-                        "timeout_ms": None,
-                        "description": "Hold stopped child output pipes",
-                    },
-                    separators=(",", ":"),
-                ),
-            )],
-        )
-    )
-    add_exchange(responses, "timeout", "sleep 30", timeout_ms=100)
+    add_proposal(responses, "stopped-pipes",
+                 f"(trap '' TERM; sleep 30) & child=$!; "
+                 f"{publish_pid(stopped_pipes_child_pid, '$child')}; "
+                 f"while [ ! -e {stopped_pipes_leader_release} ]; do sleep 0.01; done", directory=state)
+    add_exchange(responses, "timeout", "sleep 30", directory=state, timeout_ms=100)
     detached_pid = state / "detached-pid"
     add_exchange(
         responses,
@@ -1039,6 +983,7 @@ def main():
             detached_pid,
         ),
         timeout_ms=1000,
+        directory=state,
     )
     same_group_pid = state / "same-group-pid"
     add_exchange(
@@ -1047,63 +992,55 @@ def main():
         f"(trap '' TERM; exec >/dev/null 2>&1; sleep 30) & child=$!; "
         f"{publish_pid(same_group_pid, '$child')}; wait \"$child\"",
         timeout_ms=1000,
+        directory=state,
     )
     add_exchange(
         responses,
         "busy-output",
         "head -c 2097152 /dev/zero | tr '\\0' q",
-        timeout_ms=None,
+        directory=state,
     )
     cleanup_cases = []
     for operation, stream, stdin in (("unlink", "stdout", None), ("ftruncate", "stdin", "data")):
         name = f"cleanup-{operation}"
         marker = state / f"{name}-launches"
         cleanup_cases.append((name, marker, operation, stream))
-        add_exchange(responses, name, f"printf x >> {shlex.quote(str(marker))}; printf cleaned", stdin=stdin)
-    add_exchange(responses, "preparation", "printf never")
-    add_exchange(responses, "spawn", "printf never")
-    add_exchange(responses, "arguments", "printf never")
-    add_exchange(responses, "capture-read", "printf captured")
-    add_exchange(responses, "capture", "printf captured")
-    add_exchange(responses, "seal", "printf sealed")
-    add_exchange(responses, "preparation-cleanup", "printf never")
+        add_exchange(responses, name, f"printf x >> {shlex.quote(str(marker))}; printf cleaned", stdin=stdin, directory=state)
+    add_exchange(responses, "preparation", "printf never", directory=state)
+    add_exchange(responses, "spawn", "printf never", directory=state)
+    add_exchange(responses, "arguments", "printf never", directory=state)
+    add_exchange(responses, "capture-read", "printf captured", directory=state)
+    add_exchange(responses, "capture", "printf captured", directory=state)
+    add_exchange(responses, "seal", "printf sealed", directory=state)
+    add_exchange(responses, "preparation-cleanup", "printf never", directory=state)
     service_marker = state / "service-marker"
-    add_exchange(responses, "service", f"printf x >> {service_marker}; sleep 30")
+    add_exchange(responses, "service", f"printf x >> {service_marker}; sleep 30", directory=state)
     import_marker = state / "import-marker"
-    add_exchange(responses, "import", f"printf x >> {import_marker}")
+    add_exchange(responses, "import", f"printf x >> {import_marker}", directory=state)
     commit_marker = state / "commit-marker"
-    add_exchange(responses, "commit", f"printf x >> {commit_marker}")
-    responses.append(
-        fixture.sse_tool_calls(
-            "post-resolution-calls",
-            [("bash", "post-resolution-call", json.dumps({"cmd": "printf complete", "timeout_ms": None, "description": "Print completed output"}))],
-        )
-    )
+    add_exchange(responses, "commit", f"printf x >> {commit_marker}", directory=state)
+    add_proposal(responses, "post-resolution", "printf complete", directory=state)
     sibling_marker = state / "sibling-marker"
     sibling_release = state / "sibling-release"
-    responses.append(
-        fixture.sse_tool_calls(
-            "sibling-calls",
-            [
-                (
-                    "bash",
-                    "sibling-call-0",
-                    json.dumps(
-                        {"cmd": f"while [ ! -e {shlex.quote(str(sibling_release))} ]; do sleep 0.01; done; printf a >> {shlex.quote(str(sibling_marker))}", "timeout_ms": None, "description": "Append first sibling marker"},
-                        separators=(",", ":"),
-                    ),
-                ),
-                (
-                    "bash",
-                    "sibling-call-1",
-                    json.dumps(
-                        {"cmd": f"printf b >> {sibling_marker}", "timeout_ms": None, "description": "Append second sibling marker"},
-                        separators=(",", ":"),
-                    ),
-                ),
-            ],
-        )
-    )
+
+    def sibling_calls(request):
+        first = fixture.shell_id(request, "sibling-open-0")
+        second = fixture.shell_id(request, "sibling-open-1")
+        assert first != second
+        return fixture.sse_tool_calls("sibling-calls", [
+            fixture.shell_run("sibling-call-0", first,
+                              f"while [ ! -e {shlex.quote(str(sibling_release))} ]; do sleep 0.01; done; "
+                              f"printf a >> {shlex.quote(str(sibling_marker))}", description="Append first sibling marker"),
+            fixture.shell_run("sibling-call-1", second, f"printf b >> {sibling_marker}",
+                              description="Append second sibling marker"),
+            fixture.shell_run("sibling-call-2", first, f"printf c >> {sibling_marker}",
+                              description="Append marker on the first shell after its blocked run"),
+        ])
+
+    responses.append(fixture.sse_tool_calls("sibling-setup", [
+        fixture.shell_open("sibling-open-0", state), fixture.shell_open("sibling-open-1", state),
+    ]))
+    responses.append(sibling_calls)
     responses.append(
         fixture.sse_answer(
             "sibling-answer", "sibling-reasoning", "sibling-message", "continued"
@@ -1147,8 +1084,7 @@ def main():
             "success-config",
             None,
             "gpt-6-sol",
-            workspace=success_workspace,
-            tools="bash",
+            tools="shell",
             permission="ask",
         )
         recovered_configuration = fixture.command(
@@ -1179,9 +1115,10 @@ def main():
         )
         assert recovered_message["answer"]["status"] == "accepted", recovered_message
         assert recovered_message["answer"]["replayed"] is True, recovered_message
-        success_action = fixture.wait_for(
-            lambda: action_for(store, session), "successful Bash Action"
-        )
+        success_action = allow_open(state, store, "success", session)
+        identity = fixture.shell_id(json.loads(endpoint.requests[1]), "success-open")
+        success_arguments = fixture.shell_run("success-call", identity, large_command,
+                                              description="Write large captured output")[2]
         proposal = fixture.command(
             "session", "inspect",
             "--store",
@@ -1191,7 +1128,7 @@ def main():
             "--profile",
             "full",
         )
-        assert proposal["actions"]["count"] == "1", proposal
+        assert proposal["actions"]["count"] == "2", proposal
         assert proposal["actions"]["unresolved"] == [success_action], proposal
         assert success_action["call_ordinal"] == "0", proposal
         assert success_action["authorization"] == "pending", proposal
@@ -1216,7 +1153,7 @@ def main():
             ("2", "invalid_arguments"),
         ], proposal
         assert all(int(call["acceptance_position"]) > 0 for call in rejected), proposal
-        assert len(endpoint.requests) == 1, endpoint.requests
+        assert len(endpoint.requests) == 2, endpoint.requests
         decision = allow(state, store, "success-allow", session, success_action["action"])
         assert decision["answer"]["replayed"] is False, decision
         replay = fixture.command(
@@ -1265,17 +1202,19 @@ def main():
         )
         assert recovered_completed_message["answer"]["status"] == "accepted", recovered_completed_message
         assert recovered_completed_message["answer"]["replayed"] is True, recovered_completed_message
-        assert len(endpoint.requests) == 2, endpoint.requests
-        continuation = json.loads(endpoint.requests[1])
+        assert len(endpoint.requests) == 3, endpoint.requests
+        continuation = json.loads(endpoint.requests[2])
         outputs = [item for item in continuation["input"] if item.get("type") == "function_call_output"]
         assert [item["call_id"] for item in outputs] == [
+            "success-open",
             "success-call",
             "success-unknown-call",
             "success-invalid-call",
         ], outputs
-        assert outputs[1]["output"] == "Unknown tool: missing-tool.", outputs
-        assert outputs[2]["output"] == "Invalid arguments for tool 'bash': cmd must be a string of UTF-8 text with no NUL characters.", outputs
-        output = outputs[0]["output"]
+        assert json.loads(outputs[0]["output"])["id"] == identity, outputs
+        assert outputs[2]["output"] == "Unknown tool: missing-tool.", outputs
+        assert outputs[3]["output"] == "Invalid arguments for tool 'shell': cmd must be a string of UTF-8 text with no NUL characters.", outputs
+        output = outputs[1]["output"]
         assert "Bash succeeded." in output and "stderr-mark" in output, output
         assert "�" in output and " bytes left out]" in output, output
         assert "Full stdout:" in output and "Full stderr:" not in output, output
@@ -1330,9 +1269,9 @@ def main():
             "full",
         )
         success_actions = answer_report["full"]["actions"]
-        assert len(success_actions) == 1, answer_report
-        assert success_actions[0]["action"] == success_action["action"], answer_report
-        assert success_actions[0]["resolution"] == "succeeded", answer_report
+        assert len(success_actions) == 2, answer_report
+        assert success_actions[1]["action"] == success_action["action"], answer_report
+        assert [row["resolution"] for row in success_actions] == ["succeeded", "succeeded"], answer_report
         success_resources = answer_report["execution"]
         assert success_resources["custody_occupied"] != "0", success_resources
         assert success_milestones.matching(
@@ -1356,7 +1295,7 @@ def main():
         fixture.stop_host(host)
         host = None
         assert_cleanup_population(success_milestones, actions=[success_action["action"]],
-                                  models=2, inspection_limit=321 + 2)
+                                  setups=[success_actions[0]["action"]], models=3, inspection_limit=321 + 2)
         success_milestones = None
         host = fixture.start_host(store, endpoint_url, "--test-phase-trace", call_ceiling=0)
         HostDiagnostics(host).wait("lifecycle_service_observation", timeout=5)
@@ -1365,9 +1304,7 @@ def main():
         fixture.stop_host(host)
         host = fixture.start_host(store, endpoint_url)
         fixture.message(state, store, "rollback-message", session, "execute")
-        rollback_action = fixture.wait_for(
-            lambda: action_for(store, session), "rollback Bash Action"
-        )
+        rollback_action = allow_open(state, store, "rollback", session)
         fixture.stop_host(host)
         host = fixture.start_host(store, endpoint_url, "--fault", "attempt-before-commit")
         allow(state, store, "rollback-allow", session, rollback_action["action"])
@@ -1377,15 +1314,16 @@ def main():
         fixture.stop_host(host)
         assert rows(
             store,
-            "SELECT attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=?",
+            "SELECT attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
             (session,),
-        ) == [(0, None)]
+        ) == [(1, "succeeded"), (0, None)]
         host = fixture.start_host(store, None)
-        fixture.wait_for(lambda: rollback_marker.exists(), "Bash launch without provider transport")
         fixture.wait_for(
-            lambda: resolution(store, session) == "succeeded",
-            "Bash settlement without provider transport",
+            lambda: resolution(store, session) == "spawn_failed",
+            "lost shell settlement without provider transport",
         )
+        assert result_text(store, session) == "Shell unavailable. Open a new shell."
+        assert not rollback_marker.exists()
         assert host.poll() is None
         fixture.stop_host(host)
         host = fixture.start_host(store, endpoint_url)
@@ -1393,7 +1331,7 @@ def main():
             lambda: fixture.completed_observation(store, "rollback-message"),
             "rolled-back Bash continuation",
         )
-        assert rollback_marker.read_text() == "x"
+        assert not rollback_marker.exists(), "recovery recreated a lost shell"
 
         for name, expected, text in (
             ("at-limit", "succeeded", "at-limit"),
@@ -1401,7 +1339,7 @@ def main():
         ):
             session = configure(state, store, f"{name}-config")
             fixture.message(state, store, f"{name}-message", session, "execute")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Bash Action")
+            action = allow_open(state, store, name, session)
             allow(state, store, f"{name}-allow", session, action["action"])
             fixture.wait_for(lambda: resolution(store, session) == expected, f"{name} result")
             assert text in result_text(store, session)
@@ -1413,9 +1351,7 @@ def main():
 
         session = configure(state, store, "unattempted-config")
         fixture.message(state, store, "unattempted-message", session, "execute")
-        fixture.wait_for(
-            lambda: action_for(store, session), "unattempted stoppable Action"
-        )
+        allow_open(state, store, "unattempted", session)
         stopped = fixture.command(
             "session", "stop",
             "--store",
@@ -1435,7 +1371,7 @@ def main():
         for name in ("stop-all-a", "stop-all-b"):
             waiter = configure(state, store, f"{name}-config")
             fixture.message(state, store, f"{name}-message", waiter, "execute")
-            fixture.wait_for(lambda: action_for(store, waiter), f"{name} stoppable Action")
+            allow_open(state, store, name, waiter)
             waiting.append(waiter)
         idle = configure(state, store, "stop-all-idle-config")
         stop_all_env = {**os.environ, "HOME": str(state / "stop-all-home")}
@@ -1458,7 +1394,7 @@ def main():
         for name in ("stop-all-lost", "stop-all-lost-2"):
             waiter = configure(state, store, f"{name}-config")
             fixture.message(state, store, f"{name}-message", waiter, "execute")
-            fixture.wait_for(lambda: action_for(store, waiter), f"{name} stoppable Action")
+            allow_open(state, store, name, waiter)
             lost.append(waiter)
         dropped = subprocess.run([str(fixture.RUI), "session", "stop", "--all", "--store", str(store), "--test-drop-reply", "after-commit"],
                                  env=stop_all_env, text=True, capture_output=True, timeout=15)
@@ -1475,13 +1411,8 @@ def main():
             assert json.loads(recovered.stdout)["context"]["session"] == waiter, recovered
         assert not stop_all_marker.exists()
 
-        session = configure(state, store, "prelaunch-stop-config")
-        fixture.message(state, store, "prelaunch-stop-message", session, "execute")
-        prelaunch_stop_action = fixture.wait_for(
-            lambda: action_for(store, session), "pre-launch stoppable Action"
-        )
         fixture.stop_host(host)
-        prelaunch_stop_gate = PauseGate("action.before_handoff")
+        prelaunch_stop_gate = PauseGate("action.before_handoff", occurrence=2)
         host = fixture.start_host(
             store,
             endpoint_url,
@@ -1490,6 +1421,9 @@ def main():
             pause=prelaunch_stop_gate,
         )
         milestones = HostDiagnostics(host)
+        session = configure(state, store, "prelaunch-stop-config")
+        fixture.message(state, store, "prelaunch-stop-message", session, "execute")
+        prelaunch_stop_action = allow_open(state, store, "prelaunch-stop", session)
         allow(
             state,
             store,
@@ -1519,23 +1453,9 @@ def main():
         prelaunch_stop_gate.close()
         prelaunch_stop_gate = None
 
-        session = configure(state, store, "before-launch-config")
-        fixture.message(state, store, "before-launch-message", session, "execute")
-        pending = fixture.wait_for(
-            lambda: action_for(store, session), "pre-launch Bash Action"
-        )
-        before_launch_binding = fixture.observe(store, "before-launch-message")["binding"]
         fixture.stop_host(host)
         host, milestones = None, None
-        host = fixture.start_host(store, endpoint_url, call_ceiling=0)
-        allow(state, store, "before-launch-allow", session, pending["action"])
-        fixture.stop_host(host)
-        assert rows(
-            store,
-            "SELECT authorized,attempt_ordinal FROM action_operation WHERE session_ref=?",
-            (session,),
-        ) == [(1, 0)]
-        before_launch_gate = PauseGate("action.before_handoff")
+        before_launch_gate = PauseGate("action.before_handoff", occurrence=2)
         host = fixture.start_host(
             store,
             endpoint_url,
@@ -1544,6 +1464,10 @@ def main():
             pause=before_launch_gate,
         )
         milestones = HostDiagnostics(host)
+        session = configure(state, store, "before-launch-config")
+        fixture.message(state, store, "before-launch-message", session, "execute")
+        pending = allow_open(state, store, "before-launch", session)
+        allow(state, store, "before-launch-allow", session, pending["action"])
         before_launch_gate.wait(action=pending["action"])
         assert host.poll() is None
         named_first_acquisition = sorted((store / "scratch").glob("bash-*-*.tmp"))
@@ -1574,7 +1498,7 @@ def main():
         assert recovery["more"] is False and len(recovery["unknown_outcomes"]) == 1, recovered
         unknown = recovery["unknown_outcomes"][0]
         assert unknown == {
-            "action": pending["action"], "operation": before_launch_binding["operation"],
+            "action": pending["action"], "operation": pending["parent_operation"],
             "call": pending["call_ordinal"], "description": "Run before-launch command", "at": unknown["at"],
         }, recovered
         assert str(int(unknown["at"])) == unknown["at"] and before_recovery <= int(unknown["at"]) <= int(time.time()), recovered
@@ -1583,9 +1507,7 @@ def main():
 
         session = configure(state, store, "changed-config")
         fixture.message(state, store, "changed-message", session, "execute")
-        changed_action = fixture.wait_for(
-            lambda: action_for(store, session), "changed Bash Action"
-        )
+        changed_action = allow_open(state, store, "changed", session)
         allow(state, store, "changed-allow", session, changed_action["action"])
         fixture.wait_for(lambda: changed_marker.exists(), "Bash side effect")
         crash = fixture.crash_host(host, state, "changed-crash")
@@ -1604,7 +1526,7 @@ def main():
 
         session = configure(state, store, "stop-config")
         fixture.message(state, store, "stop-message", session, "execute")
-        stop_action = fixture.wait_for(lambda: action_for(store, session), "stoppable Bash Action")
+        stop_action = allow_open(state, store, "stop", session)
         fixture.wait_for(lambda: execution_custody_idle(store, session), "stop proposal custody release")
         stop_baseline = int(fixture.command("session", "inspect", "--store", store, "--session", session)
                             ["execution"]["scratch_used_bytes"])
@@ -1674,10 +1596,7 @@ def main():
             session,
             "execute",
         )
-        settlement_stop_action = fixture.wait_for(
-            lambda: action_for(store, session),
-            "settlement-stop Bash Action",
-        )
+        settlement_stop_action = allow_open(state, store, "settlement-stop", session)
         allow(
             state,
             store,
@@ -1728,9 +1647,7 @@ def main():
 
         session = configure(state, store, "exited-pipes-config")
         fixture.message(state, store, "exited-pipes-message", session, "execute")
-        exited_action = fixture.wait_for(
-            lambda: action_for(store, session), "exited-with-open-pipes Action"
-        )
+        exited_action = allow_open(state, store, "exited-pipes", session)
         allow(state, store, "exited-pipes-allow", session, exited_action["action"])
         fixture.wait_for(
             exited_child_pid.exists,
@@ -1760,24 +1677,16 @@ def main():
             pause=observed_exit_gate,
         )
         milestones = HostDiagnostics(host)
-        session = configure(state, store, "stopped-pipes-config")
+        session = configure(state, store, "stopped-pipes-config", permission="bypass")
         fixture.message(state, store, "stopped-pipes-message", session, "execute")
-        stopped_pipes_action = fixture.wait_for(
-            lambda: action_for(store, session), "stopped-with-open-pipes Action"
-        )
-        allow(
-            state,
-            store,
-            "stopped-pipes-allow",
-            session,
-            stopped_pipes_action["action"],
-        )
         fixture.wait_for(
             stopped_pipes_child_pid.exists,
             "stopped descendant identity",
         )
         stopped_child = int(stopped_pipes_child_pid.read_text())
         assert process_exists(stopped_child)
+        stopped_pipes_action = action_for(store, session)
+        assert stopped_pipes_action["authorization"] == "bypass", stopped_pipes_action
         stopped_pipes_leader_release.touch()
         observed_exit_gate.wait(action=stopped_pipes_action["action"])
         stopped_pipes_stop = fixture.start_command(
@@ -1811,16 +1720,13 @@ def main():
         fixture.stop_host(host)
         host = None
         assert len(milestones.matching("bash_leader_observed_with_open_pipes")) == 1, milestones.records
-        assert Counter(r["subject"] for r in milestones.matching("control_store_complete")) == Counter(
-            ("stopped-pipes-allow", "stopped-pipes-stop")), milestones.records
-        assert len(milestones.records) == 3, milestones.records
+        assert [r["subject"] for r in milestones.matching("control_store_complete")] == ["stopped-pipes-stop"], milestones.records
+        assert len(milestones.records) == 2, milestones.records
         milestones = None
         host = fixture.start_host(store, endpoint_url, "--set", 'tools.bash.timeoutMs=30000')
         session = configure(state, store, "timeout-config")
         fixture.message(state, store, "timeout-message", session, "execute")
-        timeout_action = fixture.wait_for(
-            lambda: action_for(store, session), "timeout Bash Action"
-        )
+        timeout_action = allow_open(state, store, "timeout", session)
         allow(state, store, "timeout-allow", session, timeout_action["action"])
         fixture.wait_for(
             lambda: resolution(store, session) == "timed_out",
@@ -1835,9 +1741,7 @@ def main():
         fixture.message(
             state, store, "detached-timeout-message", session, "execute"
         )
-        detached_action = fixture.wait_for(
-            lambda: action_for(store, session), "detached timeout Action"
-        )
+        detached_action = allow_open(state, store, "detached-timeout", session)
         allow(
             state,
             store,
@@ -1884,9 +1788,7 @@ def main():
         fixture.message(
             state, store, "same-group-timeout-message", session, "execute"
         )
-        same_group_action = fixture.wait_for(
-            lambda: action_for(store, session), "same-group timeout Action"
-        )
+        same_group_action = allow_open(state, store, "same-group-timeout", session)
         allow(
             state,
             store,
@@ -1912,9 +1814,7 @@ def main():
 
         session = configure(state, store, "busy-output-config")
         fixture.message(state, store, "busy-output-message", session, "execute")
-        busy_output_action = fixture.wait_for(
-            lambda: action_for(store, session), "busy-output Bash Action"
-        )
+        busy_output_action = allow_open(state, store, "busy-output", session)
         allow(
             state,
             store,
@@ -1939,7 +1839,7 @@ def main():
             gate.write_text("blocked")
             session = configure(state, store, f"{name}-config")
             fixture.message(state, store, f"{name}-message", session, "execute")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Action")["action"]
+            action = allow_open(state, store, name, session)["action"]
             allow(state, store, f"{name}-allow", session, action)
             fixture.wait_for(lambda: resolution(store, session) == "succeeded", "saved result")
 
@@ -1985,10 +1885,14 @@ def main():
             ("seal", "bash-seal", "storage_failed"),
         ):
             fixture.stop_host(host)
-            host = fixture.start_host(store, endpoint_url, "--fault", fault)
+            startup = () if name == "preparation" else ("--fault", fault)
+            host = fixture.start_host(store, endpoint_url, *startup)
             session = configure(state, store, f"{name}-config")
             fixture.message(state, store, f"{name}-message", session, "execute")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Bash Action")
+            action = allow_open(state, store, name, session)
+            if name == "preparation":
+                fixture.stop_host(host)
+                host = fixture.start_host(store, endpoint_url, "--fault", fault)
             allow(state, store, f"{name}-allow", session, action["action"])
             fixture.wait_for(lambda: resolution(store, session) == expected, f"{name} result")
             if name == "arguments":
@@ -2021,10 +1925,7 @@ def main():
             session,
             "execute",
         )
-        action = fixture.wait_for(
-            lambda: action_for(store, session),
-            "preparation-cleanup Bash Action",
-        )
+        action = allow_open(state, store, "preparation-cleanup", session)
         allow(
             state,
             store,
@@ -2076,16 +1977,16 @@ def main():
         host = fixture.start_host(store, endpoint_url, "--fault", "bash-service")
         session = configure(state, store, "service-config")
         fixture.message(state, store, "service-message", session, "execute")
-        action = fixture.wait_for(lambda: action_for(store, session), "service Bash Action")
+        action = allow_open(state, store, "service", session)
         allow(state, store, "service-allow", session, action["action"])
         fixture.wait_for(lambda: host.poll() is not None, "persistent Bash service failure shutdown")
         host.communicate(timeout=5)
         host = None
         assert rows(
             store,
-            "SELECT attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=?",
+            "SELECT attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
             (session,),
-        ) == [(1, None)]
+        ) == [(1, "succeeded"), (1, None)]
         host = fixture.start_host(store, endpoint_url)
         fixture.wait_for(
             lambda: resolution(store, session) == "indeterminate",
@@ -2101,17 +2002,15 @@ def main():
         fixture.stop_host(host)
         host = None
         for name, fault, marker in (
-            ("import", "content-import", import_marker),
-            ("commit", "result-before-commit", commit_marker),
+            ("import", "bash-content-import", import_marker),
+            ("commit", "bash-result-before-commit", commit_marker),
         ):
             host = fixture.start_host(store, endpoint_url, call_ceiling=0)
             session = configure(state, store, f"{name}-config")
             fixture.stop_host(host)
-            host = fixture.start_host(store, endpoint_url)
-            fixture.message(state, store, f"{name}-message", session, "execute")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Bash Action")
-            fixture.stop_host(host)
             host = fixture.start_host(store, endpoint_url, "--fault", fault)
+            fixture.message(state, store, f"{name}-message", session, "execute")
+            action = allow_open(state, store, name, session)
             allow(state, store, f"{name}-allow", session, action["action"])
             fixture.wait_for(lambda: marker.exists(), f"{name} side effect")
             fixture.wait_for(lambda: host.poll() is not None, f"{name} canonical shutdown")
@@ -2119,9 +2018,9 @@ def main():
             host = None
             assert rows(
                 store,
-                "SELECT attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=?",
+                "SELECT attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
                 (session,),
-            ) == [(1, None)]
+            ) == [(1, "succeeded"), (1, None)]
             host = fixture.start_host(store, endpoint_url)
             fixture.wait_for(
                 lambda: resolution(store, session) == "indeterminate",
@@ -2183,11 +2082,12 @@ def main():
         host = fixture.start_host(store, endpoint_url, call_ceiling=2)
         session = configure(state, store, "sibling-config", "bypass")
         fixture.message(state, store, "sibling-message", session, "execute")
+
         def second_sibling_settled():
             actions = list(action_rows_by_id(store, session).values())
-            return len(actions) == 2 and {
-                row["call_ordinal"]: row["resolution"] for row in actions
-            } == {"0": None, "1": "succeeded"}
+            return len(actions) == 5 and {
+                row["call_ordinal"]: row["resolution"] for row in actions[2:]
+            } == {"0": None, "1": "succeeded", "2": None}
 
         fixture.wait_for(second_sibling_settled, "second sibling accepted while first is held")
         assert sibling_marker.read_text() == "b"
@@ -2208,25 +2108,31 @@ def main():
         assert [(row["call_ordinal"], row["resolution"]) for row in sibling_rows] == [
             ("0", "succeeded"),
             ("1", "succeeded"),
+            ("0", "succeeded"),
+            ("1", "succeeded"),
+            ("2", "succeeded"),
         ], sibling_rows
-        assert int(sibling_rows[1]["acceptance_position"]) < int(
-            sibling_rows[0]["acceptance_position"]
+        assert int(sibling_rows[3]["acceptance_position"]) < int(
+            sibling_rows[2]["acceptance_position"]
         ), sibling_rows
-        assert sibling_marker.read_text() == "ba"
+        assert sibling_marker.read_text() == "bac"
         sibling_request = json.loads(endpoint.requests[-1])
         sibling_outputs = [
             item for item in sibling_request["input"] if item.get("type") == "function_call_output"
         ]
         assert [item["call_id"] for item in sibling_outputs] == [
+            "sibling-open-0",
+            "sibling-open-1",
             "sibling-call-0",
             "sibling-call-1",
+            "sibling-call-2",
         ], sibling_outputs
         sibling_resources = fixture.command(
             "session", "inspect", "--store", store, "--session", session
         )["execution"]
         resource_samples.append(
             {
-                "phase": "two-sibling-retained-idle",
+                "phase": "two-shell-retained-idle",
                 **process_resources(host),
                 **scratch_resources(store),
                 "accounted_scratch_bytes": int(sibling_resources["scratch_used_bytes"]),
@@ -2244,7 +2150,7 @@ def main():
             "SELECT count(*),count(acceptance_position),min(acceptance_position) FROM action_operation "
             "WHERE resolution_code IS NOT NULL AND resolution_content_id IS NOT NULL",
         )[0]
-        assert settled[0] == settled[1] == 35 and settled[2] > 0, settled
+        assert settled[0] == settled[1] == 35 + 36 and settled[2] > 0, settled
         print(json.dumps({"bash_resource_samples": resource_samples}, sort_keys=True))
         completed = True
     finally:

@@ -374,9 +374,10 @@ def info_click(screen):
 def chat_info_open(master, timeout=15):
     live = settled_frame(master, timeout=timeout)
     screen = panel_frame(master, lambda screen: "unavailable" not in screen and all(word in screen for word in
-                         ("Effort", "Permissions", "Allowed tools", "Folder", "Model", "Rename", "Archive", "Copy last answer")),
+                         ("Effort", "Permissions", "Allowed tools", "Model", "Rename", "Archive", "Copy last answer")),
                          info_click(live), timeout)
     assert_chat_info_layout(screen)
+    assert not any(row.strip().startswith("Folder ") for row in composer_box(screen).rows), screen
     return screen
 
 

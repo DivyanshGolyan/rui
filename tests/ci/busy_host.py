@@ -22,8 +22,8 @@ WORKERS = 4
 SENDERS = 60
 SESSIONS = HELD + WORKERS + SENDERS + WORKERS
 TOOLS = (
-    "bash",
-    "skill",
+    "shell",
+    "list_mcp_servers",
     "find_tools",
     "read_transcript",
     "list_models",
@@ -135,14 +135,6 @@ def prepare(root, families):
     work.mkdir()
     if families:
         (work / "pixel.png").write_bytes(PIXEL.read_bytes())
-    (work / ".git").mkdir()
-    for i in range(72):
-        name = f"demo-{i}"
-        folder = work / ".agents" / "skills" / name
-        folder.mkdir(parents=True)
-        (folder / "SKILL.md").write_text(
-            f"---\nname: {name}\ndescription: Synthetic fact {i} " + "p" * 280 + "\n---\nA small reply\n"
-        )
     with (root / "roots.pem").open("wb") as roots:
         roots.write((root / "cert.pem").read_bytes())
         for i in range(112):
@@ -244,8 +236,7 @@ def exercise(binary, root, host_env, mode):
         return subprocess.check_output([binary, *cmd, "--store", store], timeout=30, stderr=subprocess.PIPE, cwd=work)
 
     def send(i, key, text):
-        env = f"DEMO={i}-".encode().ljust(8191, b"e") + b"\0"
-        reply = ask("message", session=sessions[i], key=key, text={"state": "value", "value": text}, environment=env)
+        reply = ask("message", session=sessions[i], key=key, text={"state": "value", "value": text})
         assert reply["answer"]["status"] == "accepted"
 
     def result(key, expected):
@@ -311,7 +302,7 @@ def exercise(binary, root, host_env, mode):
     def read(i):
         session = sessions[HELD + i % WORKERS]
         assert json.loads(cli("session", "inspect", "--session", session))["session"]
-        assert len(json.loads(cli("session", "list", "--all"))["sessions"]) == SESSIONS + WORKERS
+        assert len(json.loads(cli("session", "list"))["sessions"]) == SESSIONS + WORKERS
 
     def clients():
         with ThreadPoolExecutor(3) as pool:
@@ -347,7 +338,7 @@ def exercise(binary, root, host_env, mode):
     ) as (host, ready):
         limit, capacity = host_capacity(ready, ceiling)
         config = dict(
-            fixture.codex_wait_configuration(work),
+            fixture.codex_wait_configuration(),
             permissionMode="bypass",
             tools=TOOLS + families,
             loadedTools=[t for t in TOOLS + families if t != "read_transcript"],
@@ -373,7 +364,7 @@ def exercise(binary, root, host_env, mode):
             "mode": mode,
             "version": VERSIONS[mode],
         }
-        turns = Turns(endpoint, sessions, send, result)
+        turns = Turns(endpoint, sessions, send, result, work)
 
         def local_tools():
             for tool in FAMILIES:
@@ -401,8 +392,9 @@ def exercise(binary, root, host_env, mode):
             endpoint.catalog_etag = '"version-2"'
         rows["transfer"] = transfer(host.pid, lambda: refresh(True))
         rows["refreshed"] = steady()
-        repeat = ("bash", "skill", "read_transcript", "list_models", "search_sessions")
-        for first in range(HELD + WORKERS, HELD + WORKERS + SENDERS, WORKERS * len(repeat)):
+        repeat = ("shell", "list_mcp_servers", "read_transcript", "list_models", "search_sessions")
+        rotations = range(HELD + WORKERS, HELD + WORKERS + SENDERS, WORKERS * len(repeat))
+        for first in rotations:
             turns.batch(repeat, first=first)
         rows["rotated"] = steady()
         for i in range(3):
@@ -421,8 +413,9 @@ def exercise(binary, root, host_env, mode):
         check_validations()
         echoed = [h[b"x-codex-turn-state"] for h in endpoint.request_headers if b"x-codex-turn-state" in h]
         assert turns.count == WORKERS * len(TOOLS) + 2 * SENDERS + 2 * len(families)
-        assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
-        assert len(endpoint.streams) == HELD + 2 * turns.count + 2 * WORKERS
+        opens = WORKERS * (1 + len(rotations) + 3)
+        assert echoed == [STATE.encode()] * (turns.count + opens) and not endpoint.resets
+        assert len(endpoint.streams) == HELD + 2 * turns.count + opens + 2 * WORKERS
     if pressure() != start_pressure:
         raise ValueError("memory pressure or system paging during trial")
     with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
@@ -442,7 +435,8 @@ def exercise(binary, root, host_env, mode):
 
 
 class Turns:
-    def __init__(self, endpoint, sessions, send, result):
+    def __init__(self, endpoint, sessions, send, result, work):
+        self.work = work
         self.endpoint = endpoint
         endpoint.script = self.script
         self.sessions = sessions
@@ -464,7 +458,7 @@ class Turns:
         assert text == (key + " ").ljust(2048, "u") and key in self.answers
         tag = "job-" + key
         options, indicator = {
-            "read_image": ({"path": "pixel.png"}, None),
+            "read_image": ({"path": str(self.work / "pixel.png")}, None),
             "watch_github": (
                 {"describe": {"target": "pull_request", "event": "check_run"}},
                 None,
@@ -473,9 +467,9 @@ class Turns:
                 {"interval_minutes": 10, "message": "local fixture reminder"},
                 None,
             ),
-            "bash": ({"cmd": "printf '%032768d' 0"}, "0" * 32),
+            "shell": (None, "0" * 32),
             "read_transcript": ({"kinds": ["user"], "limit": 2}, key),
-            "skill": ({"operation": "invoke", "name": "demo-0"}, "A small reply"),
+            "list_mcp_servers": ({}, None),
             "list_models": ({}, "codex"),
             "find_tools": ({"words": "transcript"}, "read_transcript"),
             "search_sessions": ({"query": "synthetic", "limit": 3}, "synthetic"),
@@ -483,7 +477,7 @@ class Turns:
                 {
                     "task": "childtask-" + key,
                     "attached": False,
-                    "spec": {"tools": ["skill"]},
+                    "spec": {"connection": "codex", "model": "gpt-6-sol", "tools": ["list_mcp_servers"]},
                 },
                 "started ",
             ),
@@ -504,11 +498,20 @@ class Turns:
             None,
         )
         if output is None:
+            if self.tool == "shell":
+                setup = "open-" + key
+                if not any(x.get("type") == "function_call_output" and x["call_id"] == setup for x in items):
+                    return model.sse_tool_calls("setup-" + key, [model.shell_open(setup, self.work)])
+                run = model.shell_run(tag, model.shell_id(request, setup), "printf '%032768d' 0")
+                return model.sse_tool_calls("task-" + key, [run])
             return model.sse_tool_calls("task-" + key, [(self.tool, tag, json.dumps(options))])
         if self.tool == "read_image":
             (image,) = [part for part in output if part["type"] == "input_image"]
             assert image["detail"] == "auto"
             assert image["image_url"] == "data:image/png;base64," + base64.b64encode(PIXEL.read_bytes()).decode()
+        elif self.tool == "list_mcp_servers":
+            listing = json.loads(output)
+            assert "error" not in listing and listing["servers"] == [], listing
         elif self.tool == "watch_github":
             fact = json.loads(output)
             assert fact["event"] == "check_run"

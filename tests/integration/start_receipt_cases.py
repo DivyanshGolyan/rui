@@ -47,7 +47,7 @@ def main():
             proxy = canonical_fixture.ReplyProxy(host, "/v1/message", hold_create_response)
             record = root / "original.json"
             args = ["session", "start", "--store", store, "--connection", "codex",
-                    "--model", DEFAULTS.recommended_model, "--workspace", workspace,
+                    "--model", DEFAULTS.recommended_model,
                     "--record", record, "--key", "receipt-original"]
             task = "retain the original creation receipt"
             caller = subprocess.Popen([str(fixture.RUI), *map(str, args)], env=environment,
@@ -61,6 +61,7 @@ def main():
                             "--model", "gpt-5.5", "--reasoning-effort", "high")
             assert changed["answer"]["revision"] == "2", changed
             current = value("session", "inspect", "--store", store, "--session", session)["session"]
+            assert "workspace" not in requested["configuration"] and "workspace" not in current, current
             assert current["model"] == "gpt-5.5" and current["reasoning_effort"] == "high", current
             release.set()
             stdout, stderr = caller.communicate(timeout=20)
@@ -73,7 +74,7 @@ def main():
             assert admitted["context"]["session"] == session and not admitted["answer"]["replayed"], admitted
             original = record.read_bytes()
             saved = json.loads(original)
-            assert set(saved["configuration"]) == {"connection", "model", "workspace"}, saved
+            assert set(saved["configuration"]) == {"connection", "model"}, saved
             replay_args = args[:-4] + ["--record", root / "replay.json", "--key", "receipt-original"]
             replayed = json.loads(invoke(*replay_args, input=task).stdout)
             assert replayed["configuration"] == expected and replayed["context"] == admitted["context"], replayed
@@ -99,7 +100,7 @@ def main():
             lost_configure = subprocess.run(
                 [str(fixture.RUI), "session", "configure", "--store", str(store),
                  "--connection", "codex", "--model", DEFAULTS.recommended_model,
-                 "--workspace", str(workspace), "--record", str(configure_record),
+                 "--record", str(configure_record),
                  "--key", "receipt-configure-lost", "--test-drop-reply", "after-commit"],
                 env=environment, cwd=workspace, text=True, capture_output=True, timeout=20)
             assert lost_configure.returncode != 0, lost_configure

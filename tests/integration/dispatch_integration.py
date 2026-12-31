@@ -19,7 +19,8 @@ from http import HTTPStatus
 
 import bash_fixture
 import host_process
-from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, fixture_workspace, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
+import model_fixture
+from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 from model_fixture import (
     ROOT, RUI, BACKGROUND_RECEIPT_NOTE, MODEL_CONTEXT_PARTS, FailureEndpoint, ResponseSpec, SuccessEndpoint,
@@ -36,8 +37,8 @@ from model_fixture import dispose_dispatch, stop_endpoint
 def start_retry_message(state, store, name, text=None):
     key = f"{name}-message"
     receipt = command(
-        "session", "start", "--store", store, "--workspace", fixture_workspace(),
-        "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash",
+        "session", "start", "--store", store,
+        "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell",
         "--record", state / f"{key}.json", "--key", key, input=text or name,
     )
     assert receipt["answer"]["status"] == "accepted", receipt
@@ -46,7 +47,8 @@ def start_retry_message(state, store, name, text=None):
 
 def future_retries(store, sessions, attempt):
     calls = {}
-    for row in command("session", "list", "--store", store, "--all")["sessions"]:
+    for row in command("session", "list", "--store", store)["sessions"]:
+        assert "workspace" not in row, row
         session = row["reference"]
         work = row["work"]
         retry = work["state"]
@@ -429,6 +431,18 @@ def decode_model_evidence(value):
     return tuple(fields)
 
 
+def unexecuted_run(call_id, command_text, description):
+    return model_fixture.shell_run(call_id, "0" * 32, command_text, description=description)
+
+
+def pending_actions(report, *ordinals):
+    actions = report["actions"]["unresolved"]
+    assert [action["call_ordinal"] for action in actions] == [str(index) for index in ordinals], actions
+    assert all(action["authorization"] == "pending" for action in actions), actions
+    assert [row["action"] for row in report["actionable_permissions"]] == [actions[0]["action"]], report
+    return actions
+
+
 def compaction_cases(state, processes, endpoints, releases):
     def compact_response(label, *, extra=None):
         items = [
@@ -479,13 +493,14 @@ def compaction_cases(state, processes, endpoints, releases):
         processes.append(host)
         session = configure(state, store, f"{route}-config", None, "gpt-6-sol", instructions="baseline")
         settings = command("session", "inspect", "--store", store, "--session", session)["session"]
+        assert "workspace" not in settings, settings
         assert settings["compaction_trigger"] == str(compaction_trigger("codex", "gpt-6-sol")), settings
         assert settings["output_reservation"] == str(DEFAULTS.output_reservation), settings
         message(state, store, f"{route}-first", session, "covered user input")
         wait_for(lambda: len(endpoint.requests) == 2, "overflow followed by explicit compaction")
         compaction = json.loads(endpoint.requests[1])
         assert history(compaction["input"])[-1] == {"type": "compaction_trigger"}, compaction
-        address = model_instructions(fixture_workspace(), "baseline", store=store, session=session, model="gpt-6-sol")
+        address = model_instructions("baseline", store=store, session=session, model="gpt-6-sol")
         assert [request_system_prompt(json.loads(request)) for request in endpoint.requests[:2]] == [address, address], endpoint.requests[:2]
         assert compaction["store"] is False and compaction["stream"] is True, compaction
         assert compaction["include"] == ["reasoning.encrypted_content"], compaction
@@ -578,7 +593,7 @@ def compaction_cases(state, processes, endpoints, releases):
     assert len(endpoint.requests) == 3, endpoint.requests
     assert user_texts(json.loads(endpoint.requests[1])) == ["first"]
     assert user_texts(json.loads(endpoint.requests[2])) == ["first", "apply only after compaction"]
-    address = model_instructions(fixture_workspace(), store=store, session=session, model="gpt-6-sol")
+    address = model_instructions(store=store, session=session, model="gpt-6-sol")
     assert str(store) not in address and "雪" not in address, address
     assert [request_system_prompt(json.loads(request)) for request in endpoint.requests] == [address] * 3, endpoint.requests
     stop_host(host)
@@ -595,17 +610,16 @@ def compaction_cases(state, processes, endpoints, releases):
     outcome = wait_for(lambda: (value := observe(store, "irreducible")).get("result") and value, "irreducible overflow settlement")
     assert outcome["state"] == "failed" and outcome["result"]["code"] == "ResourceExceeded", outcome
     assert len(endpoint.requests) == 3, endpoint.requests
-    address = model_instructions(fixture_workspace(), store=store, session=session, model="gpt-6-sol")
+    address = model_instructions(store=store, session=session, model="gpt-6-sol")
     assert [request_system_prompt(json.loads(request)) for request in endpoint.requests] == [address] * 3, endpoint.requests
     stop_host(host)
     processes.remove(host)
     stop_endpoint(endpoint, endpoints)
 
     forbidden_effect = state / "compaction-forbidden-effect"
+    name, call_id, arguments = unexecuted_run("forbidden-call", f"touch {forbidden_effect}", "Create forbidden marker")
     compact, _ = compact_response("unexpected-action", extra={
-        "type": "function_call", "id": "forbidden", "name": "bash", "call_id": "forbidden-call",
-        "arguments": json.dumps({"cmd": f"touch {forbidden_effect}", "timeout_ms": None,
-            "description": "Create forbidden marker"}, separators=(",", ":")),
+        "type": "function_call", "id": "forbidden", "name": name, "call_id": call_id, "arguments": arguments,
     })
     endpoint, url = endpoint_for([overflow_sse, compact])
     store = state / "compaction-invalid"
@@ -618,7 +632,7 @@ def compaction_cases(state, processes, endpoints, releases):
     report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
     assert report["actions"]["count"] == "0" and not forbidden_effect.exists(), report
     assert len(endpoint.requests) == 2, endpoint.requests
-    address = model_instructions(fixture_workspace(), store=store, session=session, model="gpt-6-sol")
+    address = model_instructions(store=store, session=session, model="gpt-6-sol")
     assert [request_system_prompt(json.loads(request)) for request in endpoint.requests] == [address] * 2, endpoint.requests
     stop_host(host)
     processes.remove(host)
@@ -649,26 +663,60 @@ def chat_answer():
                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": "answered on Chat"}, "finish_reason": "stop"}]}])
 
 
-def assert_bash_continuation(endpoint, name, path, args, background_action):
-    assert endpoint.paths == ["/responses", path], endpoint.paths
-    request = json.loads(endpoint.requests[1])
+def ledger_responses(directory, args):
+    setup = model_fixture.shell_open("ledger-open", directory)
+
+    def run(request):
+        identity = model_fixture.shell_id(request, "ledger-open")
+        call = model_fixture.shell_run("ledger-call", identity, **args)
+        return sse_tool_calls("ledger", [call])
+
+    return sse_tool_calls("ledger-setup", [setup]), run
+
+
+def ledger_history(request, directory, args):
+    opened, = [item for item in request["input"] if item.get("type") == "function_call_output"]
+    assert json.loads(opened["output"])["directory"] == str(directory), opened
+    identity = model_fixture.shell_id(request, "ledger-open")
+    calls = [("ledger-open", {"operation": "open", "directory": str(directory)}),
+             ("ledger-call", {"operation": "run", "id": identity, **args})]
+    return calls, opened
+
+
+def assert_chat_calls(rows, expected):
+    assistants = [row for row in rows if row.get("tool_calls")]
+    assert len(assistants) == len(expected), assistants
+    for assistant, (call_id, args) in zip(assistants, expected):
+        assert assistant["role"] == "assistant", assistant
+        call, = assistant["tool_calls"]
+        assert call["type"] == "function" and call["id"] == call_id, call
+        assert call["function"]["name"] == "shell" and json.loads(call["function"]["arguments"]) == args, call
+
+
+def assert_shell_continuation(endpoint, name, path, directory, args, background_action):
+    assert endpoint.paths == ["/responses", "/responses", path], endpoint.paths
+    calls, opened = ledger_history(json.loads(endpoint.requests[1]), directory, args)
+    request = json.loads(endpoint.requests[2])
     assert request["model"] == f"{name}-model" and "input" not in request, request
     rows = [row for row in request["messages"] if row["role"] != "system"]
-    first, assistant, response, *later = rows
+    first, setup, receipt, assistant, response, *later = rows
     original = history(json.loads(endpoint.requests[0])["input"])
     texts = [part["text"] for item in original if item.get("role") in ("developer", "user") for part in item["content"]]
     assert texts[-1] == "check the ledger", texts
     assert first == {"role": "user", "content": [{"type": "text", "text": text} for text in texts]}, first
-    assert assistant["role"] == "assistant", assistant
     if name == "messages":
-        assert assistant["content"] == [{"type": "tool_use", "id": "ledger-call", "name": "bash", "input": args}], assistant
+        assert [setup, assistant] == [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "shell", "input": arguments}]}
+            for call_id, arguments in calls
+        ], rows
+        assert receipt == {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "ledger-open", "content": opened["output"]}]}, receipt
         assert response["role"] == "user" and not later, rows
         output, *followup = response["content"]
         assert output["type"] == "tool_result" and output["tool_use_id"] == "ledger-call", output
     else:
-        call, = assistant["tool_calls"]
-        assert call["type"] == "function" and call["id"] == "ledger-call", call
-        assert call["function"]["name"] == "bash" and json.loads(call["function"]["arguments"]) == args, call
+        assert_chat_calls([setup, assistant], calls)
+        assert receipt == {"role": "tool", "tool_call_id": "ledger-open", "content": opened["output"]}, receipt
         output = response
         assert output["role"] == "tool" and output["tool_call_id"] == "ledger-call", output
         assert [row["role"] for row in later] == ([] if background_action is None else ["user"]), later
@@ -709,9 +757,8 @@ def tool_continuation_cases(state, processes, endpoints, releases):
             releases.append(gate.release)
             started = case / "started"
             cmd = f'{{ : > {shlex.quote(str(started))}; IFS= read -r result && printf %s "$result"; }} < {shlex.quote(str(gate.path))}'
-            args = {"cmd": cmd, "timeout_ms": None, "description": "Read the ledger result"}
-            calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
-            host, endpoint = start_switch_host(store, [calls, answer], processes, endpoints)
+            args = {"cmd": cmd, "description": "Read the ledger result"}
+            host, endpoint = start_switch_host(store, [*ledger_responses(case, args), answer], processes, endpoints)
             session = bash_fixture.configure(case, store, "configure", permission="bypass")
             message(case, store, "running", session, "check the ledger")
             wait_for(started.exists, "Bash waiting for the ledger result")
@@ -723,12 +770,12 @@ def tool_continuation_cases(state, processes, endpoints, releases):
             result = command("session", "configure", "--store", store, "--record", case / "switch.json",
                              "--session", session, "--key", "switch", "--connection", name, "--model", f"{name}-model")
             assert result["answer"]["status"] == "accepted", result
-            assert endpoint.paths == ["/responses"], endpoint.paths
+            assert endpoint.paths == ["/responses", "/responses"], endpoint.paths
             gate.assert_held()
             os.write(gate.fd, b"ledger-result\n")
             gate.release()
-            wait_for(lambda: len(endpoint.requests) >= 2, f"Bash continuation on {name}, queued={queued}")
-            assert_bash_continuation(endpoint, name, path, args, background_action)
+            wait_for(lambda: len(endpoint.requests) >= 3, f"shell continuation on {name}, queued={queued}")
+            assert_shell_continuation(endpoint, name, path, case, args, background_action)
             for key in (["running", "queued"] if queued else ["running"]):
                 wait_for(lambda: completed_observation(store, key), key)
                 assert read_result(store, key) == expected
@@ -754,12 +801,12 @@ def host_compaction_case(state, processes, endpoints, releases):
     switched, _, _ = sse_answer("host-switched", "host-r2", "host-m2", "answer on the new model")
     release = threading.Event()
     releases.append(release.set)
-    args = {"cmd": "printf ledger-result", "timeout_ms": None, "description": "Print the ledger result"}
-    calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
+    args = {"cmd": "printf ledger-result", "description": "Print the ledger result"}
     running = sse_answer("running", "running-r", "running-m", "finished on Responses")[0]
     back = sse_answer("back", "back-r", "back-m", "back on Responses")[0]
     store = state / "compaction-host-written"
-    responses = [covered, overflow, summary, recovered, switched, calls, (running, release), chat_answer(), back]
+    responses = [covered, overflow, summary, recovered, switched, *ledger_responses(state, args),
+                 (running, release), chat_answer(), back]
     host, endpoint = start_switch_host(store, responses, processes, endpoints)
     session = configure(state, store, "host-config", None, "gpt-6-sol")
     instructions = state / "host-compaction-instructions.txt"
@@ -800,11 +847,13 @@ def host_compaction_case(state, processes, endpoints, releases):
                          "--session", session, "--key", key, *args)
         assert result["answer"]["status"] == "accepted", result
 
-    change("allow-bash", "--permission-mode", "bypass")
+    change("allow-shell", "--permission-mode", "bypass")
     message(state, store, "running", session, "check the ledger")
-    wait_for(lambda: len(endpoint.requests) == 7, "Responses continuation after Bash")
-    continuation = history(json.loads(endpoint.requests[6])["input"])
-    output, = [item for item in continuation if item.get("type") == "function_call_output"]
+    wait_for(lambda: len(endpoint.requests) == 8, "Responses continuation after shell run")
+    calls, opened = ledger_history(json.loads(endpoint.requests[6]), state, args)
+    continuation = history(json.loads(endpoint.requests[7])["input"])
+    setup, output = [item for item in continuation if item.get("type") == "function_call_output"]
+    assert setup == opened, setup
     assert output["call_id"] == "ledger-call" and "ledger-result" in output["output"], output
     message(state, store, "queued", session, "next question")
     assert observe(store, "queued")["state"] == "queued"
@@ -813,24 +862,25 @@ def host_compaction_case(state, processes, endpoints, releases):
     for key in ("running", "queued"):
         wait_for(lambda: completed_observation(store, key), key)
         assert read_result(store, key) == b"answered on Chat"
-    assert endpoint.paths[6:] == ["/responses", "/v1/chat/completions"], endpoint.paths
-    request = json.loads(endpoint.requests[7])
+    assert endpoint.paths == ["/responses"] * 8 + ["/v1/chat/completions"], endpoint.paths
+    request = json.loads(endpoint.requests[8])
     assert request["model"] == "chat-model" and "input" not in request, request
     rows = request["messages"]
     answers = [part["text"] for row in rows if row["role"] == "assistant" for part in row.get("content") or []]
     assert summary_text in answers and "covered answer" not in answers, rows
     assert "finished on Responses" in answers, rows
     assert [part["text"] for row in rows if row["role"] == "user" for part in row["content"]][-2:] == ["check the ledger", "next question"], rows
-    call, = [call for row in rows for call in row.get("tool_calls", [])]
-    assert call["function"]["name"] == "bash" and json.loads(call["function"]["arguments"]) == args, call
-    assert [row for row in rows if row["role"] == "tool"] == [{"role": "tool", "tool_call_id": call["id"], "content": output["output"]}], rows
+    assert_chat_calls(rows, calls)
+    assert [row for row in rows if row["role"] == "tool"] == [
+        {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]} for item in (opened, output)
+    ], rows
 
     change("back-to-responses", "--connection", "codex", "--model", "gpt-6.1-sol")
     message(state, store, "back", session, "one more")
     wait_for(lambda: completed_observation(store, "back"), "answer after switching back")
     assert read_result(store, "back") == b"back on Responses"
-    assert endpoint.paths[8:] == ["/responses"], endpoint.paths
-    returned = json.loads(endpoint.requests[8])
+    assert endpoint.paths[9:] == ["/responses"], endpoint.paths
+    returned = json.loads(endpoint.requests[9])
     assert returned["model"] == "gpt-6.1-sol" and "answered on Chat" in texts(returned, "assistant"), returned
     assert summary_text in texts(returned, "assistant") and user_texts(returned)[-1] == "one more", returned
     stop_host(host)
@@ -839,11 +889,11 @@ def host_compaction_case(state, processes, endpoints, releases):
         outcomes = database.execute("SELECT purpose,resolution_code FROM model_call ORDER BY operation_id").fetchall()
         assert outcomes == [
             (0, "answer"), (0, "context_overflow"), (1, "compacted"), (0, "answer"), (0, "answer"),
-            (0, "tool_proposals"), (0, "answer"), (0, "answer"), (0, "answer")], outcomes
+            (0, "tool_proposals"), (0, "tool_proposals"), (0, "answer"), (0, "answer"), (0, "answer")], outcomes
         assert database.execute(
             "SELECT r.codec FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref "
             "AND r.revision=c.settings_revision ORDER BY c.operation_id"
-        ).fetchall() == [("openai-responses/2",)] * 7 + [("openai-chat-completions/1",), ("openai-responses/2",)]
+        ).fetchall() == [("openai-responses/2",)] * 8 + [("openai-chat-completions/1",), ("openai-responses/2",)]
     stop_endpoint(endpoint, endpoints)
 
 
@@ -1276,10 +1326,9 @@ def phased_message_cases(state, processes, endpoints):
     label, nonfinal, final = "phased", "commentary", "final_answer"
     store = state / f"{label}-store"
     forbidden = state / f"{label}-must-not-launch"
+    name, call_id, arguments = unexecuted_run("first-call", f"touch {forbidden}", "Create forbidden marker")
     calls = [
-        {"type": "function_call", "id": f"{label}-bash", "call_id": "first-call", "name": "bash",
-         "arguments": json.dumps({"cmd": f"touch {forbidden}", "timeout_ms": None,
-                                  "description": "Create forbidden marker"}, separators=(",", ":"))},
+        {"type": "function_call", "id": f"{label}-shell", "call_id": call_id, "name": name, "arguments": arguments},
         {"type": "function_call", "id": f"{label}-unknown", "call_id": "second-call",
          "name": "missing-tool", "arguments": "{}"},
     ]
@@ -1300,11 +1349,12 @@ def phased_message_cases(state, processes, endpoints):
     processes.append(host)
     session = configure(state, store, f"{label}-config", None, "gpt-6-luna")
     key = f"{label}-request"
-    message(state, store, key, session, "Inspect the workspace")
+    message(state, store, key, session, "Inspect the files")
     report = wait_for(lambda: (value := command("session", "inspect", "--store", store,
                       "--session", session, "--profile", "full"))["actions"]["unresolved"] and value,
-                      "interleaved Bash permission")
+                      "interleaved shell permission")
     action = report["full"]["actions"][0]["action"]
+    assert action == pending_actions(report, 0)[0]["action"], report
     command("action", "deny", "--store", store, "--session", session, "--action", action,
             "--record", state / f"{label}-deny.json", "--key", f"{label}-deny")
     deadline = time.monotonic() + 10
@@ -1315,7 +1365,7 @@ def phased_message_cases(state, processes, endpoints):
                                "--session", session, timeout=remaining)["execution"], deadline)
     assert not forbidden.exists(), "denied Bash was launched"
     replay = history(json.loads(endpoint.requests[1])["input"])
-    replayed_items = [first_items[0], {**calls[0], "namespace": "bash"},
+    replayed_items = [first_items[0], {**calls[0], "namespace": "shell"},
                       first_items[2], {**calls[1], "namespace": "missing-tool"}, first_items[4]]
     assert replay[1:6] == replayed_items, replay
     assert replay[6:] == [
@@ -1396,17 +1446,12 @@ def phased_message_cases(state, processes, endpoints):
 
 
 def held_message_denial_cases(state, processes, endpoints):
-    def bash_call(label, ordinal, command_text):
-        return ("bash", f"{label}-call-{ordinal}", json.dumps(
-            {"cmd": command_text, "timeout_ms": None, "description": f"Run {label} command {ordinal}"},
-            separators=(",", ":")))
-
     for label, siblings in (("single", 1), ("siblings", 2)):
         store = state / f"{label}-held-store"
         forbidden = state / f"{label}-held-must-not-launch"
-        calls = [bash_call(label, 0, f"touch {forbidden}")]
+        calls = [unexecuted_run(f"{label}-call-0", f"touch {forbidden}", "Create forbidden marker")]
         if siblings == 2:
-            calls.append(bash_call(label, 1, "printf sibling-ran"))
+            calls.append(unexecuted_run(f"{label}-call-1", "printf sibling-ran", "Print sibling output"))
         endpoint = SuccessEndpoint([
             sse_tool_calls(f"{label}-tools", calls),
             sse_answer(f"{label}-answer", f"{label}-reasoning", f"{label}-message", "Understood")[0],
@@ -1417,11 +1462,10 @@ def held_message_denial_cases(state, processes, endpoints):
         processes.append(host)
         session = configure(state, store, f"{label}-held-config", None, "gpt-6-sol")
         message(state, store, f"{label}-start", session, "Run the command")
-        actions = wait_for(lambda: len(unresolved := command("session", "inspect", "--store", store, "--session", session)
-                                       ["actions"]["unresolved"]) == siblings and unresolved,
-                           "Bash Actions waiting for permission")
-        assert all(action["authorization"] == "pending" for action in actions), actions
-        actions.sort(key=lambda action: int(action["call_ordinal"]))
+        report = wait_for(lambda: command("session", "inspect", "--store", store, "--session", session),
+                          "shell Actions waiting for permission",
+                          ready=lambda value: len(value["actions"]["unresolved"]) == siblings)
+        pending_actions(report, *range(siblings))
 
         message(state, store, f"{label}-reason", session, "Don't run that; use the cached copy instead")
 
@@ -1455,27 +1499,27 @@ def read_image_cases(state, processes, endpoints):
         ("baseline-jpeg", fixtures / "testing/fixtures/input-baseline.jpg", "image/jpeg"),
         ("progressive-jpeg", fixtures / "testing/fixtures/input-progressive.jpg", "image/jpeg"),
     ):
-        workspace = state / ("read-image-" + label)
-        workspace.mkdir()
-        image = workspace / 'image "quoted" 雪.bin'
+        case = state / ("read-image-" + label)
+        case.mkdir()
+        image = case / 'image "quoted" 雪.bin'
         original = source.read_bytes()
         image.write_bytes(original)
         call_id = 'read-image-"' + label
         endpoint = SuccessEndpoint([
             sse_tool_calls("read-image-" + label, [
-                ("read_image", call_id, json.dumps({"path": image.name}, ensure_ascii=False)),
+                ("read_image", call_id, json.dumps({"path": str(image)}, ensure_ascii=False)),
             ]),
             sse_answer("image-answer", "image-reasoning", "image-message", "Image received")[0],
             sse_answer("replay-answer", "replay-reasoning", "replay-message", "Image replayed")[0],
         ])
         endpoints.append(endpoint)
         endpoint.start()
-        store = workspace / "store"
+        store = case / "store"
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"
         host = start_host(store, url)
         processes.append(host)
         configured = command(
-            "session", "configure", "--store", store, "--workspace", workspace,
+            "session", "configure", "--store", store,
             "--record", state / f"image-{label}-config.json", "--key", f"image-{label}-config",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "read_image",
             "--permission-mode", "bypass",
@@ -1483,7 +1527,7 @@ def read_image_cases(state, processes, endpoints):
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["context"]["session"]
         key = "image-" + label
-        message(state, store, key, session, "Read the image in this workspace")
+        message(state, store, key, session, "Read the image")
         result, _, _ = wait_for_result_release(store, key, session, time.monotonic() + 15)
         assert result["result"]["status"] == "completed", result
         assert read_result(store, key) == b"Image received"
@@ -1504,7 +1548,7 @@ def read_image_cases(state, processes, endpoints):
         assert part["image_url"].startswith(prefix), part
         assert base64.b64decode(part["image_url"][len(prefix):], validate=True) == original, label
         assert [item for item in continuation["input"] if item.get("role") == "user"] == [
-            {"role": "user", "content": [{"type": "input_text", "text": "Read the image in this workspace"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Read the image"}]},
         ], continuation
 
         image.unlink()
@@ -1532,9 +1576,14 @@ def read_image_cases(state, processes, endpoints):
 
 
 def builtin_instruction_cases(state, processes, endpoints, releases):
-    workspace = state / 'workspace{} "quoted"\\雪\nSession instructions:'
-    workspace.mkdir()
+    state = state / 'store-root{} "quoted"\\雪'
+    state.mkdir()
     baseline = 'Caller baseline {} "quoted"\n雪'
+
+    def tool_free_prompt(request):
+        assert not request.get("tools"), request
+        assert not any(item.get("type") == "additional_tools" for item in request["input"]), request
+        return request_system_prompt(request)
 
     def endpoint_for(responses):
         endpoint = SuccessEndpoint(responses)
@@ -1544,7 +1593,7 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
 
     def config(store, key, model, provider="codex", session=None, instructions=baseline):
         args = ["session", "configure", "--store", store, "--record", state / (key + ".json"),
-                "--key", key, "--workspace", workspace, "--connection", provider, "--model", model,
+                "--key", key, "--connection", provider, "--model", model,
                 "--tools", "none", "--permission-mode", "bypass", "--reasoning-effort", "low",
                 "--instructions", "-"]
         if session is not None:
@@ -1570,8 +1619,8 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
             wait_for_result_release(store, key, session, time.monotonic() + 15)
             request = json.loads(endpoint.requests[index])
             assert request["model"] == model, request
-            assert request_system_prompt(request) == model_instructions(
-                workspace, baseline, store=store, session=session, model=model), request
+            assert tool_free_prompt(request) == model_instructions(
+                baseline, store=store, session=session, model=model), request
         assert len(endpoint.requests) == len(selected), endpoint.requests
         stop_host(host)
         processes.remove(host)
@@ -1599,11 +1648,11 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
     assert endpoint.requests[0] == endpoint.requests[1], "replacement Attempt changed its frozen request"
     original, _, fresh = map(json.loads, endpoint.requests)
     assert original["model"] == "gpt-6-luna", original
-    assert request_system_prompt(original) == model_instructions(
-        workspace, baseline, store=store, session=session, model="gpt-6-luna"), original
+    assert tool_free_prompt(original) == model_instructions(
+        baseline, store=store, session=session, model="gpt-6-luna"), original
     assert fresh["model"] == "gpt-6.1-sol", fresh
-    assert request_system_prompt(fresh) == model_instructions(
-        workspace, baseline, store=store, session=session, model="gpt-6.1-sol"), fresh
+    assert tool_free_prompt(fresh) == model_instructions(
+        baseline, store=store, session=session, model="gpt-6.1-sol"), fresh
     updates = [item for item in history(fresh["input"]) if item.get("role") == "developer"]
     assert updates == initial_developers + [
         {"role": "developer", "content": [{"type": "input_text", "text": text}]}
@@ -1647,12 +1696,12 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
     wait_for_result_release(store, "builtin-compaction-pending", session, time.monotonic() + 15)
     assert len(endpoint.requests) == 3, endpoint.requests
     requests = list(map(json.loads, endpoint.requests))
-    expected = model_instructions(workspace, baseline, store=store, session=session, model="gpt-6.1-sol")
-    assert all(request["model"] == "gpt-6.1-sol" and request_system_prompt(request) == expected for request in requests[:2])
+    expected = model_instructions(baseline, store=store, session=session, model="gpt-6.1-sol")
+    assert all(request["model"] == "gpt-6.1-sol" and tool_free_prompt(request) == expected for request in requests[:2])
     assert any(item.get("type") == "compaction_trigger" for item in requests[1]["input"]), requests[1]
     assert requests[2]["model"] == "gpt-6-luna", requests[2]
-    assert request_system_prompt(requests[2]) == model_instructions(
-        workspace, baseline, store=store, session=session, model="gpt-6-luna"), requests[2]
+    assert tool_free_prompt(requests[2]) == model_instructions(
+        baseline, store=store, session=session, model="gpt-6-luna"), requests[2]
     assert "pending input" in [item["content"][0]["text"] for item in requests[2]["input"] if item.get("role") == "user"]
     updates = [item for item in history(requests[2]["input"]) if item.get("role") == "developer"]
     assert updates == initial_developers + [
@@ -1823,10 +1872,10 @@ def main(mode="all", correlation_case="all"):
         compaction_cases(state, processes, endpoints, releases)
         forbidden_effect = state / "proposal-must-not-launch"
         calls = [
-            ("bash", "call\nA", json.dumps({"cmd": f"touch {forbidden_effect}", "timeout_ms": None, "description": "Create forbidden effect marker"}, separators=(",", ":"))),
+            unexecuted_run("call\nA", f"touch {forbidden_effect}", "Create forbidden effect marker"),
             ("other", "call-unknown", "{}"),
-            ("bash", "call-invalid", "{"),
-            ("bash", "call-B", json.dumps({"cmd": "printf second", "timeout_ms": None, "description": "Print second output"}, separators=(",", ":"))),
+            ("shell", "call-invalid", "{"),
+            unexecuted_run("call-B", "printf second", "Print second output"),
         ]
         race_calls = []
         race_responses = []
@@ -1834,8 +1883,8 @@ def main(mode="all", correlation_case="all"):
             first_effect = state / f"{order}-first-must-not-launch"
             second_effect = state / f"{order}-second-must-not-launch"
             order_calls = [
-                ("bash", f"{order}-call-0", json.dumps({"cmd": f"touch {first_effect}", "timeout_ms": None, "description": "Create first effect marker"}, separators=(",", ":"))),
-                ("bash", f"{order}-call-1", json.dumps({"cmd": f"touch {second_effect}", "timeout_ms": None, "description": "Create second effect marker"}, separators=(",", ":"))),
+                unexecuted_run(f"{order}-call-0", f"touch {first_effect}", "Create first effect marker"),
+                unexecuted_run(f"{order}-call-1", f"touch {second_effect}", "Create second effect marker"),
             ]
             race_calls.append((order_calls, first_effect, second_effect))
             race_responses.append(sse_tool_calls(f"{order}-response", order_calls))
@@ -1856,19 +1905,15 @@ def main(mode="all", correlation_case="all"):
             "complete exact Action collection",
         )
         assert proposal["actions"]["count"] == "2", proposal
-        assert len(proposal["actions"]["unresolved"]) == 2, proposal
+        first_request, second_before_denial = pending_actions(proposal, 0, 3)
         rejected_calls = [
             call for call in proposal["full"]["tool_calls"] if call["rejection"] is not None
         ]
         assert len(rejected_calls) == 2, proposal
         assert rejected_calls[0]["call_ordinal"] == "1", proposal
         assert rejected_calls[0]["rejection"] == "unknown_tool", proposal
-        first_request = proposal["actions"]["unresolved"][0]
-        assert first_request["call_ordinal"] == "0", first_request
         assert read_action(proposal_store, proposal_session, first_request["action"], "call-id") == calls[0][1].encode()
         assert read_action(proposal_store, proposal_session, first_request["action"], "arguments") == calls[0][2].encode()
-        second_before_denial = proposal["actions"]["unresolved"][1]
-        assert second_before_denial["call_ordinal"] == "3", second_before_denial
         denied = subprocess.run(
             [
                 str(RUI), "action", "deny", "--store", str(proposal_store),
@@ -1906,15 +1951,14 @@ def main(mode="all", correlation_case="all"):
         assert len([
             call for call in recovered["full"]["tool_calls"] if call["rejection"] is not None
         ]) == 2, recovered
-        assert len(recovered["actions"]["unresolved"]) == 1, recovered
+        second, = pending_actions(recovered, 3)
         assert read_action(proposal_store, proposal_session, first_request["action"], "call-id") == calls[0][1].encode()
         assert read_action(proposal_store, proposal_session, first_request["action"], "arguments") == calls[0][2].encode()
         expected_action_rows = {}
         assert recovered["work"]["state"]["kind"] == "approval", recovered
         assert len(recovered["full"]["model_operations"]) == 1, recovered
         assert recovered["full"]["model_operations"][0]["resolution"]["code"] == "tool_proposals", recovered
-        second = recovered["actions"]["unresolved"][0]
-        assert second["call_ordinal"] == "3", second
+        assert second["action"] == second_before_denial["action"], second
         assert read_action(proposal_store, proposal_session, second["action"], "call-id") == calls[3][1].encode()
         assert read_action(proposal_store, proposal_session, second["action"], "arguments") == calls[3][2].encode()
         stopped = command(
@@ -1940,7 +1984,7 @@ def main(mode="all", correlation_case="all"):
                 ),
                 f"{order} Actions",
             )
-            actions = before["actions"]["unresolved"]
+            actions = pending_actions(before, 0, 1)
             first_key = f"{order}-deny" if order == "denial-first" else f"{order}-stop"
             second_key = f"{order}-stop" if order == "denial-first" else f"{order}-deny"
             deny_args = (
@@ -2046,17 +2090,17 @@ def main(mode="all", correlation_case="all"):
         proposal_gate_keeper = None
 
         continuation_calls = [
-            ("bash", "continuation-call-0", json.dumps({"cmd": "printf zero", "timeout_ms": None, "description": "Print zero output"}, separators=(",", ":"))),
+            unexecuted_run("continuation-call-0", "printf zero", "Print zero output"),
             ("missing-tool", "continuation-call-1", "{}"),
-            ("bash", "continuation-call-2", "{"),
-            ("bash", "continuation-call-3", json.dumps({"cmd": "printf three", "timeout_ms": None, "description": "Print three output"}, separators=(",", ":"))),
+            ("shell", "continuation-call-2", "{"),
+            unexecuted_run("continuation-call-3", "printf three", "Print three output"),
         ]
         continuation_answer = b"continued after complete tool results"
         continuation_sse, _, _ = sse_answer(
             "continuation-answer", "continuation-reasoning", "continuation-message", continuation_answer.decode()
         )
         queued_calls = [
-            ("bash", "queued-call-0", json.dumps({"cmd": "printf queued", "timeout_ms": None, "description": "Print queued output"}, separators=(",", ":"))),
+            unexecuted_run("queued-call-0", "printf queued", "Print queued output"),
             ("missing-tool", "queued-call-1", "{}"),
         ]
         queued_answer = b"continued with queued input"
@@ -2085,7 +2129,7 @@ def main(mode="all", correlation_case="all"):
             ),
             "continuation Actions",
         )
-        continuation_actions = continuation_report["actions"]["unresolved"]
+        continuation_actions = pending_actions(continuation_report, 0, 3)
         stop_host(continuation_host)
         processes.remove(continuation_host)
         continuation_host = start_host(
@@ -2184,7 +2228,7 @@ def main(mode="all", correlation_case="all"):
         assert [item["output"] for item in output_items] == [
             "Permission denied.",
             "Unknown tool: missing-tool.",
-            "Invalid arguments for tool 'bash': the arguments are not one well-formed JSON object.",
+            "Invalid arguments for tool 'shell': the arguments are not one well-formed JSON object.",
             "Permission denied.",
         ], output_items
         assert [
@@ -2242,7 +2286,7 @@ def main(mode="all", correlation_case="all"):
             queued_continuation_session,
             "make queued calls",
         )
-        wait_for(
+        queued_report = wait_for(
             lambda: command(
                 "session", "inspect",
                 "--store", continuation_store,
@@ -2251,6 +2295,7 @@ def main(mode="all", correlation_case="all"):
             "queued-input continuation Action",
             ready=lambda report: len(report["actions"]["unresolved"]) == 1,
         )
+        pending_actions(queued_report, 0)
         stop_host(continuation_host)
         processes.remove(continuation_host)
         continuation_host = start_host(
@@ -2405,7 +2450,7 @@ def main(mode="all", correlation_case="all"):
             "--model",
             "gpt-6.1-sol",
             "--tools",
-            "bash",
+            "shell",
         )
         model_change = command(*model_change_args, expect=0)
         assert model_change["answer"]["status"] == "accepted", model_change
@@ -2443,9 +2488,9 @@ def main(mode="all", correlation_case="all"):
         second_request = json.loads(success_endpoint.requests[1])
         assert first_request["model"] == "gpt-6-sol", first_request
         assert request_system_prompt(first_request) == model_instructions(
-            fixture_workspace(), store=success_store, session=success_session, model="gpt-6-sol"), first_request
+            store=success_store, session=success_session, model="gpt-6-sol"), first_request
         assert request_system_prompt(second_request) == model_instructions(
-            fixture_workspace(), store=success_store, session=success_session, model="gpt-6.1-sol"), second_request
+            store=success_store, session=success_session, model="gpt-6.1-sol"), second_request
         assert history(first_request["input"]) == [
             {"role": "user", "content": [{"type": "input_text", "text": "first question"}]},
         ]
@@ -2560,7 +2605,7 @@ def main(mode="all", correlation_case="all"):
         assert retry_endpoint.request_times[2] - retry_endpoint.request_times[1] >= 0.90
         assert retry_endpoint.requests[0] == retry_endpoint.requests[1]
         assert retry_endpoint.requests[1] == retry_endpoint.requests[2]
-        assert request_system_prompt(json.loads(retry_endpoint.requests[0])) == model_instructions(fixture_workspace(), store=retry_store, session=retry_session, model="gpt-6-sol")
+        assert request_system_prompt(json.loads(retry_endpoint.requests[0])) == model_instructions(store=retry_store, session=retry_session, model="gpt-6-sol")
         stop_host(retry_host)
         processes.remove(retry_host)
         database = sqlite3.connect(retry_store / "rui.sqlite3")
@@ -2853,7 +2898,7 @@ def main(mode="all", correlation_case="all"):
         assert continued_endpoint.requests[1] == continued_endpoint.requests[2]
         frozen_retry = json.loads(continued_endpoint.requests[2])
         assert request_system_prompt(frozen_retry) == model_instructions(
-            fixture_workspace(), "original instructions", store=continued_store, session=continued_retry_session, model="gpt-6-sol"
+            "original instructions", store=continued_store, session=continued_retry_session, model="gpt-6-sol"
         ), frozen_retry
         expected_private = dict(continued_reasoning)
         expected_private.pop("created_by")
@@ -3020,7 +3065,7 @@ def main(mode="all", correlation_case="all"):
         pending_request = json.loads(pending_endpoint.requests[1])
         expected_pending_reasoning = dict(pending_reasoning)
         expected_pending_reasoning.pop("created_by")
-        assert request_system_prompt(pending_request) == model_instructions(fixture_workspace(), store=pending_store, session=pending_session, model="gpt-6-sol")
+        assert request_system_prompt(pending_request) == model_instructions(store=pending_store, session=pending_session, model="gpt-6-sol")
         assert history(pending_request["input"]) == [
             {"role": "user", "content": [{"type": "input_text", "text": "before cutoff"}]},
             expected_pending_reasoning,
@@ -3157,10 +3202,7 @@ def main(mode="all", correlation_case="all"):
         )
         private_sentinel = "PRIVATE-CONTINUATION-MUST-NOT-APPEAR"
         duplicate_calls = sse_tool_calls("duplicate-calls", [
-            ("bash", "same-call", json.dumps({
-                "description": f"Print duplicate marker {index}",
-                "cmd": "true", "timeout_ms": None,
-            })) for index in range(2)
+            unexecuted_run("same-call", "true", f"Print duplicate marker {index}") for index in range(2)
         ])
         rows = [
             (first_sse[:-1], "malformed_provider_output", {}),
@@ -3737,11 +3779,14 @@ def main(mode="all", correlation_case="all"):
                 {"type": "additional_tools", "role": "developer", "tools": [
                 {
                     "type": "function",
-                    "name": "bash",
+                    "name": "shell",
                     "strict": False,
                     "parameters": {
                         "type": "object",
                         "properties": {
+                            "operation": {"type": "string", "enum": ["open", "configure", "run", "close"]},
+                            "id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                            "directory": {"type": "string"},
                             "cmd": {"type": "string"},
                             "stdin": {"type": "string"},
                             "description": {"type": "string"},
@@ -3751,7 +3796,7 @@ def main(mode="all", correlation_case="all"):
                                 "maximum": 9223372036854775807,
                             },
                         },
-                        "required": ["cmd"],
+                        "required": ["operation"],
                         "additionalProperties": False,
                     },
                 },
@@ -3768,7 +3813,7 @@ def main(mode="all", correlation_case="all"):
                 }
             },
         }
-        assert request_system_prompt(observed) == model_instructions(fixture_workspace(), "A", store=store, session=main_session, model="gpt-6-sol")
+        assert request_system_prompt(observed) == model_instructions("A", store=store, session=main_session, model="gpt-6-sol")
         observed.pop("instructions", None)
         observed["input"] = without_prose(request_history(observed["input"]))
         assert observed == expected, (observed, expected)
@@ -3786,7 +3831,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(offline)
 
         successor = json.loads(endpoint.requests[1])
-        assert request_system_prompt(successor) == model_instructions(fixture_workspace(), "A", store=store, session=main_session, model="gpt-6.1-sol")
+        assert request_system_prompt(successor) == model_instructions("A", store=store, session=main_session, model="gpt-6.1-sol")
         successor["input"] = without_prose(request_history(successor["input"]))
         later_input = expected["input"] + [
             {"role": "user", "content": [{"type": "input_text", "text": "later message"}]}
@@ -3800,7 +3845,7 @@ def main(mode="all", correlation_case="all"):
         processes.append(host)
         wait_for(lambda: len(endpoint.requests) == 3, "post-restart successor request")
         restarted = json.loads(endpoint.requests[2])
-        assert request_system_prompt(restarted) == model_instructions(fixture_workspace(), "A", store=store, session=main_session, model="gpt-6.1-sol")
+        assert request_system_prompt(restarted) == model_instructions("A", store=store, session=main_session, model="gpt-6.1-sol")
         restarted["input"] = without_prose(request_history(restarted["input"]))
         assert restarted["input"] == later_input + [
             {"role": "user", "content": [{"type": "input_text", "text": "after restart"}]}
@@ -4553,7 +4598,7 @@ def main(mode="all", correlation_case="all"):
                   "recovery settled before the first nonterminal observation")
 
         def exhausted_sessions():
-            rows = command("session", "list", "--store", recovery_store, "--all")["sessions"]
+            rows = command("session", "list", "--store", recovery_store)["sessions"]
             return {row["reference"] for row in rows if row["work"]["state"].get("code") == "retry_exhausted"}
 
         wait_for(exhausted_sessions, "every interrupted final Attempt settled", deadline=recovery_deadline,

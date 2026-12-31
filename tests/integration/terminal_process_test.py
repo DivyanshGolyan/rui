@@ -142,11 +142,11 @@ class TerminalProcessTest(unittest.TestCase):
                 finally:
                     answerer.join(timeout=5)
 
-    def test_chat_info_footer_does_not_confuse_folder_suffix_with_escape(self):
+    def test_chat_info_footer_does_not_confuse_model_suffix_with_escape(self):
         from human_cli_fixture import assert_chat_info_layout
         from terminal_screen import composer_drawing
 
-        screen = "\n".join(composer_drawing(46, ["   Effort          low", "   Folder          /home/user/rui-esc",
+        screen = "\n".join(composer_drawing(46, ["   Effort          low", "   Model           rui-esc",
                                                  "", "   Rename     Archive     Copy last answer", "", ""], "Chat", "esc"))
         assert_chat_info_layout(screen)
         with self.assertRaisesRegex(AssertionError, "one plain panel footer"):

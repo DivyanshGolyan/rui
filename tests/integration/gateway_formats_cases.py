@@ -125,7 +125,7 @@ def multi_format_gateway_run():
         return host
 
     def configure(name, model, session=None):
-        target = ["--session", session] if session else ["--workspace", fixture.fixture_workspace(), "--connection", "gateway", "--tools", "none"]
+        target = ["--session", session] if session else ["--connection", "gateway", "--tools", "none"]
         result = fixture.command("session", "configure", "--store", store, "--record", root / f"{name}.json",
                                  "--key", name, "--model", model, *target)
         assert result["answer"]["status"] == "accepted", result
@@ -148,11 +148,14 @@ def multi_format_gateway_run():
         assert posts[-1][b"authorization"] == ("Bearer " + key).encode(), posts[-1]
         body = json.loads(endpoint.streams[-1][3])
         assert body["model"] == model, body
+        prompt = fixture.model_instructions(store=store, session=session, model=model)
         if model == "plain":
             assert posts[-1][b":path"] == b"/v1/responses" and "input" in body, posts[-1]
+            assert fixture.request_system_prompt(body) == prompt
             assert answer == b"Responses answer", answer
         else:
             assert posts[-1][b":path"] == b"/v1/messages" and "messages" in body, posts[-1]
+            assert body["system"] == prompt
             assert answer == b"Messages answer", answer
 
     host = None

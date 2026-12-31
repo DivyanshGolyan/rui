@@ -35,7 +35,7 @@ def prove_archive(root, home):
         references = []
         for index in range(18):
             reply = invoke("session", "configure", "--store", store,
-                "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol",
+                "--connection", "codex", "--model", "gpt-6-sol",
                 "--label", f"Archive proof {index}")
             references.insert(0, reply["answer"]["session"])
         before = listed()["since"]
@@ -158,7 +158,7 @@ def main():
             allocated = []
             for index in range(9):
                 configured = invoke("session", "configure", "--store", store,
-                    "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol")
+                    "--connection", "codex", "--model", "gpt-6-sol")
                 assert configured.returncode == 0, configured
                 allocated.append(json.loads(configured.stdout)["answer"]["session"])
             def rewrite(response):
@@ -167,7 +167,6 @@ def main():
                 if mode == "unknown":
                     page["wire_only"] = {"nested": ["discard-me", None]}
                     page["sessions"][0]["wire_only"] = "discard-me"
-                elif mode == "scope":
                     page["sessions"][0]["workspace"] = str(root) + "-other"
                 elif mode == "version":
                     page["version"] = "zzzzzzzz"
@@ -190,7 +189,7 @@ def main():
                 return (head.split(b"\r\n", 1)[0] + b"\r\nContent-Type: application/json\r\n"
                     b"X-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\nConnection: close\r\nContent-Length: "
                     + str(len(encoded)).encode() + b"\r\n\r\n" + encoded)
-            for mode in ("exhausted", "unknown", "scope", "version", "cursor", "delta", "duplicate", "failure"):
+            for mode in ("exhausted", "unknown", "version", "cursor", "delta", "duplicate", "failure"):
                 proxy = ReplyProxy(host, "/v1/list-sessions", rewrite)
                 try:
                     result = invoke("session", "list", "--store", store)
@@ -202,6 +201,7 @@ def main():
                     assert "discard-me" not in result.stdout, ("unknown list metadata leaked", result)
                     listed = json.loads(result.stdout)
                     assert listed["type"] == "session_list" and listed["next"] is None, result
+                    assert all("workspace" not in row for row in listed["sessions"]), listed
                     references = [row["reference"] for row in listed["sessions"]]
                     assert references == allocated[::-1], result
                 elif mode == "failure":
@@ -251,8 +251,8 @@ def main():
                 assert listed["delta"] == "full" and listed["since"] == full_first["since"], listed
                 assert [row["reference"] for row in listed["sessions"]] == allocated[::-1], listed
                 assert [row["label"] for row in listed["sessions"]] == [f"Watched {index}" for index in reversed(range(len(allocated)))], listed
-            print("Session-list facts: actual producer, all pages, one JSON value, discarded extensions, exact scope/version/canonical cursor/duplicate rejection; synthetic busy diagnostics; "
-                "a failed later page prints nothing; a changed listing restarted as full prints each Session once")
+            print("Session-list facts: actual producer, all pages, one JSON value, discarded extensions, version, canonical cursor and duplicate checks, synthetic busy diagnostics, "
+                "no output on later failure, each Session once after full restart")
         finally:
             fixture.stop_host(host)
         prove_archive(root, home)

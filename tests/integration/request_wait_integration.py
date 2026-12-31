@@ -86,7 +86,7 @@ def completion(state):
     try:
         with running(state, "completion", [(answer("completed answer"), release)]) as (home, store, endpoint, host, diagnostics):
             started = canonical.invoke(home, "session", "start", "--store", store,
-                                       "--workspace", home, "--connection", "codex", "--model", "gpt-6-sol",
+                                       "--connection", "codex", "--model", "gpt-6-sol",
                                        input="complete")
             assert started.returncode == 0, started
             handle = canonical.announced(started)
@@ -104,7 +104,7 @@ def completion(state):
 
 def permission(state):
     responses = []
-    bash.add_exchange(responses, "permission", "true")
+    bash.add_exchange(responses, "permission", "true", directory=state)
     with running(state, "permission", responses) as (home, store, endpoint, host, diagnostics):
         session = bash.configure(home, store, "permission-configure", permission="ask")
         fixture.message(home, store, "permission", session, "ask first")
@@ -112,7 +112,13 @@ def permission(state):
             observation, _ = result(process, 0, "waiting_for_permission")
         assert observation["work"]["state"]["kind"] == "approval", observation
         assert len(endpoint.requests) == 1, endpoint.requests
-        assert bash.resolution(store, session) is None, "wait must not consent to Bash"
+        opening = observation["work"]["first_action"]
+        assert opening and bash.action_for(store, session)["action"] == opening, observation
+        run = bash.allow_open(home, store, "permission", session)
+        with waiter(store, "permission") as process:
+            observation, _ = result(process, 0, "waiting_for_permission")
+        assert observation["work"]["first_action"] == run["action"] != opening, observation
+        assert len(endpoint.requests) == 2 and bash.resolution(store, session) is None, observation
 
 
 def timeout_and_absent(state):
@@ -283,20 +289,20 @@ def line_wake(state):
 
 def restarted_bash(state):
     with bash.RecoveryCase(state, "wait-restart", "action.result_ready") as case:
-        case.pause.wait(action=1)
+        case.pause.wait(action=2)
         assert case.marker.read_text() == "x", "Bash effect must precede the crash"
         case.crash()
         case.restart()
         with waiter(case.store, case.message_key) as process:
             observation, _ = result(process, 0, "completed")
         unknown = observation["recovery"]["unknown_outcomes"]
-        assert len(unknown) == 1 and unknown[0]["action"] == "1", observation
+        assert len(unknown) == 1 and unknown[0]["action"] == "2", observation
         assert unknown[0]["description"] == "Run wait-restart command", unknown
         assert observation["recovery"]["more"] is False, observation
         assert bash.resolution(case.store, case.session) == "indeterminate"
         assert case.marker.read_text() == "x", "wait must not replay the recovered Bash"
         assert fixture.read_result(case.store, case.message_key) == b"wait-restart completed"
-        assert len(case.endpoint.requests) == 2, case.endpoint.requests
+        assert len(case.endpoint.requests) == 3, case.endpoint.requests
 
 
 def saved_capture_routes(state):

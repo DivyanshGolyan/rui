@@ -156,8 +156,6 @@ def configure(state, store, key, session=None):
         state / f"{key}.json",
         "--key",
         key,
-        "--workspace",
-        host_process.fixture_workspace(),
         "--connection",
         "codex",
         "--model",
@@ -256,10 +254,6 @@ def open_partial(socket_path, route, *, complete_headers=True):
     return connection
 
 
-def environment_header(route):
-    return b"X-Rui-Environment-Bytes: 0\r\n" if route == "/v1/message" else b""
-
-
 def raw_request(socket_path, route, body, declared_length=None):
     connection = os_semantics.unix_stream()
     try:
@@ -270,7 +264,6 @@ def raw_request(socket_path, route, body, declared_length=None):
             f"POST {route} HTTP/1.1\r\n".encode()
             + b"Content-Type: application/json\r\n"
             + f"Content-Length: {length}\r\n".encode()
-            + environment_header(route)
             + b"X-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n"
             + body
         )

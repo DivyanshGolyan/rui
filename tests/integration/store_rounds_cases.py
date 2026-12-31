@@ -27,7 +27,7 @@ IDLE_SAMPLE_TIMEOUT = 12
 RELAY_START_TIMEOUT = 10
 
 BUDGET = {
-    "statements": 53,
+    "statements": 50,
     "derived_statements": 14,
     "first_commits": 4,
     "first_write_round_trips": 10,
@@ -341,7 +341,7 @@ def measure(rui, admin, socket, password, label):
         measured["idle_round_trips"] = idle_round_trips(relay.count, time)
 
         configured = post("configure", key="config", session="", preset="rounds",
-                          configuration={"label": None, "workspace": str(root)})
+                          configuration={"label": None})
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["answer"]["session"]
 
@@ -351,9 +351,7 @@ def measure(rui, admin, socket, password, label):
         for index in range(OPERATIONS):
             start = relay.count()
             key = f"message-{index}"
-            sent = frame_host.post(sock, "message", {"version": WIRE, "kind": "message", "store": store, "key": key, "session": session,
-                                                     "text": {"state": "value", "value": f"rounds-{index}"}},
-                                   extra=b"X-Rui-Environment-Bytes: 0\r\n")
+            sent = post("message", key=key, session=session, text={"state": "value", "value": f"rounds-{index}"})
             assert sent["answer"]["status"] == "accepted", sent
             reference = sent["answer"]["admission"]
             host_process.wait_for(lambda: completed(reference), f"operation {index} to finish", timeout=60, interval=0.05)

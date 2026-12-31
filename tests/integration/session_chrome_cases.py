@@ -117,7 +117,7 @@ class Chrome:
     def session(self, permission="bypass", model="gpt-6-sol"):
         flags = ("--reasoning-effort", "high") if model == "gpt-6.1-terra" else ()
         reply = json.loads(private_chrome_command(self, "session", "configure", "--store", self.store,
-            "--workspace", self.workspace, "--connection", "codex", "--model", model, "--permission-mode", permission, *flags))
+            "--connection", "codex", "--model", model, "--permission-mode", permission, *flags))
         return reply["answer"]["session"]
 
     def open(self, session, ready, *, columns=80, height=ROWS):
@@ -157,7 +157,7 @@ def private_chrome_command(chrome, *arguments, input=None):
                    if key not in ("RUI_STORE", "RUI_ADDRESS", "RUI_SENDER_HANDLE")}
     environment["HOME"] = str(chrome.home)
     result = subprocess.run([str(fixture.RUI), *map(str, arguments)], env=environment,
-                            cwd=chrome.workspace, capture_output=True, text=True, input=input, timeout=20)
+                            cwd=chrome.state, capture_output=True, text=True, input=input, timeout=20)
     assert result.returncode == 0, (arguments, result.stdout, result.stderr)
     return result.stdout
 
@@ -169,6 +169,39 @@ def verify_private_chrome(chrome):
     status = json.loads(private_chrome_command(chrome, "host", "status", "--store", chrome.store))
     assert status["store"] == str(chrome.store), status
     assert len(chrome.endpoint.requests) == 0
+
+
+def slash_text_case():
+    answer = fixture.sse_answer("review", "reason", "message", "REVIEW RECEIVED")[0]
+    with Chrome("rui-chrome-slash.", [answer]) as chrome:
+        skill = chrome.home / ".agents/skills/review/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: review\ndescription: Private skill marker\n---\nPrivate skill body\n")
+        (chrome.workspace / "AGENTS.md").write_text("Private project marker")
+        session = chrome.session()
+        master, caller, opened = chrome.open(session, lambda frame: "gpt-6-sol" in frame, columns=120)
+        assert str(chrome.workspace) not in opened, opened
+        directory = chrome.home / ".config/rui/requests"
+        before = set(directory.glob("*.json"))
+        menu = chrome.settled(master, b"/re")
+        assert "/reload-tools" in menu and "/rename" in menu, menu
+        assert "/review" not in menu and "/reload-skills" not in menu and "Private skill" not in menu, menu
+        chrome.frame(master, b"load-skills\r", lambda frame: "/reload-skills is no longer available." in frame)
+        assert set(directory.glob("*.json")) == before and not chrome.endpoint.requests
+        draft = chrome.settled(master, b"\x15/review")
+        assert composing(draft, "/review") and "Private skill" not in draft, draft
+        chrome.frame(master, b"\r", lambda frame: "REVIEW RECEIVED" in frame)
+        chrome.leave(master, caller)
+        record, = set(directory.glob("*.json")) - before
+        captured = json.loads(record.read_text())
+        assert captured["kind"] == "message" and captured["session"] == session, captured
+        assert captured["text"] == {"state": "value", "value": "/review"}, captured
+        body, = chrome.endpoint.requests
+        request = json.loads(body)
+        assert [item["content"] for item in request["input"] if item.get("role") == "user"] == [
+            [{"type": "input_text", "text": "/review"}]], request
+        assert not any(marker in body for marker in (b"Private skill", b"Private project", bytes(chrome.workspace))), request
+    print("session chrome: retired reload stays local and /review sends exactly one plain Message", flush=True)
 
 
 def configure_refresh_case():
@@ -706,6 +739,7 @@ def peer_disclosure_case():
 
 
 def main():
+    slash_text_case()
     peer_disclosure_case()
     sidebar_switch_case()
     search_landing_case()

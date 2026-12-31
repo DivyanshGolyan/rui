@@ -1010,6 +1010,13 @@ def secret_entry_restore_case(state, library):
     print("secret entry restore passed: an unrestored terminal refuses the typed key and saves nothing")
 
 
+def allow_shell_open(read_ready, master, message, description):
+    human.action_ready(read_ready, master, send=message, shows=lambda screen:
+        human.CHOICE in screen and "Tool: shell" in screen and '"operation":"open"' in screen)
+    human.action_ready(read_ready, master, send=human.ALLOW, shows=lambda screen:
+        human.CHOICE in screen and "Tool: shell" in screen and '"operation":"run"' in screen and description in screen)
+
+
 def consent_boundary_cases(state):
     for case in ("cancel", "paste", "allow"):
         root = state / f"consent-{case}"
@@ -1017,8 +1024,10 @@ def consent_boundary_cases(state):
         home, store = root / "home", root / "store"
         home.mkdir(mode=0o700)
         endpoint = fixture.SuccessEndpoint([
-            fixture.sse_tool_calls("consent-call", [("bash", "consent-id",
-                json.dumps({"cmd": "printf forbidden > effect", "timeout_ms": None, "description": "Write consent effect marker"}))]),
+            fixture.sse_tool_calls("consent-setup", [fixture.shell_open("consent-open", root)]),
+            lambda request: fixture.sse_tool_calls("consent-call", [fixture.shell_run(
+                "consent-id", fixture.shell_id(request, "consent-open"), "printf forbidden > effect",
+                description="Write consent effect marker")]),
             fixture.sse_answer("consent-answer", "consent-reason", "consent-message",
                 "Allowed." if case == "allow" else "Denied.")[0],
         ])
@@ -1030,16 +1039,15 @@ def consent_boundary_cases(state):
         try:
             host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
             session = human.admit(home, "session", "configure", "--store", store,
-                "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol", "--permission-mode", "ask")["admission"]["answer"]["session"]
+                "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell", "--permission-mode", "ask")["admission"]["answer"]["session"]
             caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store),
                 "--", session], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
                 env={**os.environ, "HOME": str(home), "NO_COLOR": "1",
                     "RUI_TEST_ACTION_READY_FD": str(write_ready)}, pass_fds=(write_ready,))
             human.read_terminal(master)
             records = home / ".config/rui/requests"
-            os.write(master, b"propose command\r")
-            human.read_terminal(master, human.CHOICE)
-            human.action_ready(read_ready, master)
+            allow_shell_open(read_ready, master, b"propose command\r", "Write consent effect marker")
+            assert len(endpoint.requests) == 2, endpoint.requests
             before = set(records.glob("*.json"))
             if case == "paste":
                 capture = human.terminal_capture(master)
@@ -1053,7 +1061,7 @@ def consent_boundary_cases(state):
                 human.keyed_frame(master, b"pasted\r\ntext\x1b[201~",
                     lambda screen, x, y: composer_text(screen) == "pasted\ntext" and human.CHOICE not in screen)
                 assert set(records.glob("*.json")) == before, "paste at the choice captured a decision"
-                assert not (root / "effect").exists(), "paste at the choice ran Bash"
+                assert not (root / "effect").exists(), "paste at the choice ran the command"
                 human.keyed_frame(master, b"\x1b",
                     lambda screen, x, y: human.highlighted(human.terminal_capture(master)) == "Allow once")
                 human.pick_deny(master)
@@ -1061,7 +1069,14 @@ def consent_boundary_cases(state):
                 os.write(master, b"\x03")
             else:
                 os.write(master, human.ALLOW)
-                human.read_terminal(master, "Allowed." if case == "allow" else "▪ Write consent effect marker · denied")
+                human.read_terminal(master, "Allowed." if case == "allow" else "Denied.")
+                if case == "paste":
+                    row, line = next((row, line) for row, line in enumerate(capture.completed.splitlines())
+                                     if "✓ 2 steps" in line)
+                    col = line.index("✓ 2 steps")
+                    click = capture.mouse("press", col, row) + capture.mouse("release", col, row)
+                    human.keyed_frame(master, click, lambda screen, x, y:
+                        "▪ Write consent effect marker · denied" in screen and composer_text(screen) == "pasted\ntext")
                 assert len(set(records.glob("*.json")) - before) == 1, "the fresh choice was not captured once"
                 os.write(master, b"\x03")
             output, errors = human.terminal_exit(caller, master)
@@ -1071,9 +1086,11 @@ def consent_boundary_cases(state):
             if case == "allow":
                 assert (root / "effect").read_bytes() == b"forbidden", "fresh Allow was swallowed"
             else:
-                assert not (root / "effect").exists(), "cancelled or denied input ran Bash"
+                assert not (root / "effect").exists(), "cancelled or denied input ran the command"
             if case == "cancel":
                 assert set(records.glob("*.json")) == before, "cancel captured permission"
+            else:
+                assert len(endpoint.requests) == 3, endpoint.requests
             print(f"persistent consent card: {case} passed", flush=True)
         finally:
             if sys.exc_info()[0] is not None:
@@ -1124,7 +1141,7 @@ def fatal_reporting_cases(state):
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         session = human.admit(home, "session", "configure", "--store", store,
-            "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol")["admission"]["answer"]["session"]
+            "--connection", "codex", "--model", "gpt-6-sol")["admission"]["answer"]["session"]
         missing_session = "000000" if session != "000000" else "000001"
         exits = {b"[preference_provider_invalid]": 2, b"[selection_provider_unsupported]": 6}
         diagnostics = [
@@ -1190,7 +1207,10 @@ def decision_reporting_cases(state):
     for decision, ending in cases:
         name = f"{decision}-{ending}"
         responses.extend([
-            fixture.sse_tool_calls(name, [("bash", name, json.dumps({"cmd": f"printf once >> effect-{name}", "timeout_ms": 1000, "description": f"Append effect-{name} marker"}))]),
+            fixture.sse_tool_calls(f"setup-{name}", [fixture.shell_open(f"open-{name}", root)]),
+            lambda request, name=name: fixture.sse_tool_calls(name, [fixture.shell_run(
+                name, fixture.shell_id(request, f"open-{name}"), f"printf once >> effect-{name}", timeout_ms=1000,
+                description=f"Append effect-{name} marker")]),
             fixture.sse_answer(f"{name}-a", f"{name}-r", f"{name}-m", f"SETTLED-{name}")[0],
         ])
     endpoint = fixture.SuccessEndpoint(responses)
@@ -1201,7 +1221,7 @@ def decision_reporting_cases(state):
         for decision, ending in cases:
             name = f"{decision}-{ending}"
             session = human.admit(home, "session", "configure", "--store", store,
-                "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol", "--permission-mode", "ask")["admission"]["answer"]["session"]
+                "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell", "--permission-mode", "ask")["admission"]["answer"]["session"]
             before = {path: path.read_bytes() for path in (home / ".config/rui/requests").glob("*.json")}
             master, slave = open_pty()
             read_ready, write_ready = os.pipe()
@@ -1217,10 +1237,14 @@ def decision_reporting_cases(state):
                     received.set()
                     assert reply_release.wait(15)
                     return b""
-                proxy = canonical.ReplyProxy(host, "/v1/control/permission-decision", hold)
-                os.write(master, b"propose exact decision\r")
-                proposal = human.read_terminal(master, human.CHOICE)
-                proposal += human.action_ready(read_ready, master)
+                proxy = canonical.ReplyProxy(host)
+                allow_shell_open(read_ready, master, b"propose exact decision\r", f"Append effect-{name} marker")
+                setup_record, = [path for path in (home / ".config/rui/requests").glob("*.json")
+                    if path not in before and json.loads(path.read_bytes())["kind"] == "permission_decision"]
+                setup_bytes = setup_record.read_bytes()
+                setup = json.loads(setup_bytes)
+                assert setup["session"] == session and setup["decision"] == "allow_once", setup
+                proxy.retarget("/v1/control/permission-decision", hold)
                 if decision != "allow_once":
                     human.pick_deny(master)
                 os.write(master, human.ALLOW)
@@ -1235,16 +1259,18 @@ def decision_reporting_cases(state):
                 assert caller.returncode == 0, (ending, errors)
                 records = [path for path in (home / ".config/rui/requests").glob("*.json")
                     if json.loads(path.read_bytes()).get("session") == session]
-                record, = [path for path in records if json.loads(path.read_bytes())["kind"] == "permission_decision"]
+                record, = [path for path in records if path != setup_record and json.loads(path.read_bytes())["kind"] == "permission_decision"]
                 saved = record.read_bytes()
                 request = json.loads(saved)
                 message_record, = [path for path in records if json.loads(path.read_bytes())["kind"] == "message"]
                 message_bytes = message_record.read_bytes()
                 message = json.loads(message_bytes)
                 after = {path: path.read_bytes() for path in (home / ".config/rui/requests").glob("*.json")}
-                assert set(after) - set(before) == {record, message_record}
-                assert after == {**before, record: saved, message_record: message_bytes}
-                assert proxy.mutations == [("/v1/message", message_bytes), ("/v1/control/permission-decision", saved)]
+                assert set(after) - set(before) == {setup_record, record, message_record}
+                assert after == {**before, setup_record: setup_bytes, record: saved, message_record: message_bytes}
+                assert proxy.mutations == [("/v1/message", message_bytes), ("/v1/control/permission-decision", setup_bytes),
+                                           ("/v1/control/permission-decision", saved)]
+                assert request["action"] != setup["action"] and setup["key"].encode() not in errors, errors
                 assert len(proxy.exchanges) == 1 and proxy.exchanges[0][0] == saved
                 assert request["key"].encode() in errors and message["key"].encode() not in errors, errors
                 assert request["decision"] == decision
@@ -1282,6 +1308,7 @@ def decision_reporting_cases(state):
                     *(lambda fd=fd: close_pty(fd) for fd in (master, slave, read_ready, write_ready) if fd is not None),
                 )
                 proxy = None
+        assert len(endpoint.requests) == 3 * len(cases), endpoint.requests
     finally:
         dispose_all(
             lambda: fixture.stop_host(host) if host is not None else None,

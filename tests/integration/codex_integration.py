@@ -4,7 +4,6 @@ import json
 import os
 import pathlib
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -47,12 +46,14 @@ def lock_available(lock):
     return True
 
 
-def proposal_with_private_reasoning(command):
+def proposal_with_private_reasoning(request, command):
     reasoning = {"type": "reasoning", "id": "managed-reasoning", "summary": [],
                  "encrypted_content": "synthetic-private-reasoning"}
+    name, call_id, arguments = fixture.shell_run(
+        "managed-call", fixture.shell_id(request, "managed-open"), command, description="Run managed provider command",
+    )
     call = {"type": "function_call", "id": "managed-call-item", "status": "completed",
-            "name": "bash", "call_id": "managed-call",
-            "arguments": json.dumps({"cmd": command, "timeout_ms": None, "description": "Run managed provider command"}, separators=(",", ":"))}
+            "name": name, "call_id": call_id, "arguments": arguments}
     return fixture.encode_sse([
         {"type": "response.output_item.added", "output_index": 0,
          "item": {"type": "reasoning", "id": reasoning["id"]}},
@@ -86,9 +87,10 @@ def agent_efforts(state, store, endpoint):
         "preset": ({"preset": "astra"}, (astra, "persistent")),
         "reset": ({"preset": "astra", "spec": {"effort": None}}, (astra, start_effort(astra))),
         "override": ({"preset": "astra", "spec": {"effort": "high"}}, (astra, "high")),
-        "unsupported-sol": ({"spec": {**sol, "effort": "persistent"}}, None),
+        "missing-model": ({"spec": {"effort": "persistent"}}, "spec.model is required"),
+        "unsupported-model": ({"spec": {**sol, "effort": "persistent"}}, "unsupported_reasoning_effort"),
         "fallback": ({"spec": {**sol, "preferences": {"reasoning_effort": "persistent"}}}, (parent_model, start_effort(parent_model))),
-        "unsupported": ({"spec": {"connection": "chatgpt", "model": astra, "effort": "persistent"}}, None),
+        "unsupported": ({"spec": {"connection": "chatgpt", "model": astra, "effort": "persistent"}}, "unsupported_reasoning_effort"),
     }
     calls = [("start_agent", key, json.dumps({"task": key, "attached": False, **args}))
              for key, (args, _) in cases.items()]
@@ -97,7 +99,7 @@ def agent_efforts(state, store, endpoint):
         endpoint.responses.append(fixture.sse_tool_calls("agent-efforts", calls))
         for i in range(len(calls) + 1):
             endpoint.responses.append(fixture.sse_answer(f"reply-{i}", f"r-{i}", f"m-{i}", "done")[0])
-    parent = fixture.command("session", "start", "--store", store, "--workspace", fixture.fixture_workspace(),
+    parent = fixture.command("session", "start", "--store", store,
                              "--connection", "codex", "--model", parent_model, "--tools", "start_agent",
                              "--key", "agent-efforts", "--record", state / "agent-efforts.json", input="start children")["context"]["session"]
     fixture.wait_for(lambda: fixture.completed_observation(store, "agent-efforts"), "agent effort results")
@@ -105,11 +107,11 @@ def agent_efforts(state, store, endpoint):
         requests = [json.loads(raw) for raw in endpoint.requests[first:]]
     outputs = {item["call_id"]: item["output"] for req in requests for item in req["input"]
                if item.get("type") == "function_call_output"}
-    rows = fixture.command("session", "list", "--store", store, "--all")["sessions"]
+    rows = fixture.command("session", "list", "--store", store)["sessions"]
     children = {row["reference"] for row in rows if row["creator"] == parent}
     for key, (_, expected) in cases.items():
-        if expected is None:
-            assert "unsupported_reasoning_effort" in outputs[key] and "Nothing was started" in outputs[key], outputs[key]
+        if isinstance(expected, str):
+            assert expected in outputs[key] and "Nothing was started" in outputs[key], outputs[key]
             continue
         assert outputs[key].startswith("Started "), outputs[key]
         child = outputs[key].split()[1].rstrip(".")
@@ -126,8 +128,9 @@ def run():
     credential_file = credential_dir / "codex.json"
     os.environ["RUI_CODEX_CREDENTIAL_FILE"] = str(credential_file)
     proof = state / "proof"
-    command = f"printf 'once\\n' >> {shlex.quote(str(proof))}; printf tool-witness"
-    responses = [proposal_with_private_reasoning(command),
+    command = "printf 'once\\n' >> proof; printf tool-witness"
+    responses = [fixture.sse_tool_calls("managed-setup", [fixture.shell_open("managed-open", state)]),
+                 lambda request: proposal_with_private_reasoning(request, command),
                  fixture.sse_answer("managed-answer", "reasoning", "message", "managed answer")[0]]
     responses.append(fixture.sse_answer("after-restart", "reasoning", "answer", "later answer")[0])
     endpoint = fixture.SuccessEndpoint(responses)
@@ -155,8 +158,8 @@ def run():
         guard_model = chat_model(listed=("high",), unlisted=("none",))
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", fixture.fixture_workspace(),
-            "--connection", "codex", "--model", reasoning, "--tools", "bash",
+            "--key", "configure",
+            "--connection", "codex", "--model", reasoning, "--tools", "shell",
             "--permission-mode", "ask", "--instructions", "-",
             input="Use the approved tool result.",
         )
@@ -181,9 +184,13 @@ def run():
         host = start(store, url)
         diagnostics = HostDiagnostics(host)
         fixture.message(state, store, "message", session, "run the proof")
-        action = fixture.wait_for(lambda: bash.action_for(store, session), "managed Bash proposal")
+        action = bash.allow_open(state, store, "managed", session, deadline=time.monotonic() + 8)
+        assert len(endpoint.requests) == 2 and not proof.exists()
+        shell = fixture.shell_id(json.loads(endpoint.requests[1]), "managed-open")
         assert fixture.read_action(store, session, action["action"], "call-id") == b"managed-call"
-        assert json.loads(fixture.read_action(store, session, action["action"], "arguments"))["cmd"] == command
+        assert json.loads(fixture.read_action(store, session, action["action"], "arguments")) == {
+            "operation": "run", "id": shell, "cmd": command, "description": "Run managed provider command",
+        }
         assert json.loads(endpoint.requests[0])["reasoning"] == {"effort": start_effort(reasoning)}
         configured = fixture.command(
             "session", "configure", "--store", store, "--session", session,
@@ -201,8 +208,8 @@ def run():
         ))
         assert "synthetic-private-reasoning" not in public_report
         assert ACCESS not in public_report
-        assert len(endpoint.requests) == 2
-        continuation = json.loads(endpoint.requests[1])
+        assert len(endpoint.requests) == 3
+        continuation = json.loads(endpoint.requests[2])
         assert continuation["reasoning"] == {"effort": start_effort(reasoning)}, continuation
         assert [item for item in continuation["input"] if item.get("type") == "configuration_update"] == [
             {"type": "configuration_update", "reasoning": {"effort": "high"}}
@@ -210,7 +217,8 @@ def run():
         assert any(item.get("type") == "function_call_output" and item["call_id"] == "managed-call" and "tool-witness" in item["output"] for item in continuation["input"])
         assert any(item.get("type") == "reasoning" and item.get("encrypted_content") for item in continuation["input"])
         assert all(item.get("role") != "system" for item in continuation["input"])
-        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(fixture.fixture_workspace(), "Use the approved tool result.", store=store, session=session, model=reasoning)
+        prompt = fixture.model_instructions("Use the approved tool result.", store=store, session=session, model=reasoning)
+        assert all(fixture.request_system_prompt(json.loads(body)) == prompt for body in endpoint.requests)
 
         fixture.stop_host(host)
         assert bash.rows(store, "SELECT private FROM content WHERE instr(payload, ?) > 0", (b"synthetic-private-reasoning",)) == [(1,)]
@@ -218,13 +226,13 @@ def run():
         host = start(store, url)
         assert fixture.retry_message(state, store, "message")["answer"]["replayed"] is True
         assert fixture.read_result(store, "message") == b"managed answer"
-        assert len(endpoint.requests) == 2 and proof.read_text() == "once\n"
+        assert len(endpoint.requests) == 3 and proof.read_text() == "once\n"
         settings = fixture.command("session", "inspect", "--store", store, "--session", session)["session"]
         assert settings["reasoning_effort"] == settings["reasoning_effort_override"] == "high", settings
         guard = fixture.command(
             "session", "configure", "--store", store, "--record", state / "effort-guard.json",
-            "--key", "effort-guard", "--workspace", fixture.fixture_workspace(),
-            "--connection", "codex", "--model", guard_model, "--tools", "bash",
+            "--key", "effort-guard",
+            "--connection", "codex", "--model", guard_model, "--tools", "shell",
             "--reasoning-effort", "high", "--permission-mode", "ask",
         )
         assert guard["answer"]["status"] == "accepted", guard
@@ -239,7 +247,7 @@ def run():
             assert rejected["answer"]["status"] == "rejected", rejected
             assert rejected["answer"]["code"] == "unsupported_reasoning_effort", rejected
             unchanged = fixture.command("session", "inspect", "--store", store, "--session", guard_session)["session"]
-            assert unchanged == guard_settings and len(endpoint.requests) == 2, unchanged
+            assert unchanged == guard_settings and len(endpoint.requests) == 3, unchanged
         configured = fixture.command(
             "session", "configure", "--store", store, "--session", session,
             "--record", state / "effort-none.json", "--key", "effort-none",
@@ -261,15 +269,16 @@ def run():
         fixture.message(state, store, "later", session, "new message")
         fixture.wait_for(lambda: fixture.completed_observation(store, "later"), "post-restart answer")
         assert fixture.read_result(store, "later") == b"later answer"
-        assert len(endpoint.requests) == 3 and proof.read_text() == "once\n"
-        later = json.loads(endpoint.requests[2])
+        assert len(endpoint.requests) == 4 and proof.read_text() == "once\n"
+        later = json.loads(endpoint.requests[3])
+        assert fixture.request_system_prompt(later) == prompt
         assert later["reasoning"] == {"effort": start_effort(reasoning)}, later
         assert any(item.get("type") == "function_call_output" and item["call_id"] == "managed-call" for item in later["input"])
         rejected_release = threading.Event()
         with endpoint.lock:
             endpoint.responses.append((fixture.ResponseSpec(b"authentication rejected", {"X-Request-Id": "newer-ready"}, 401), rejected_release))
         fixture.message(state, store, "rejected", session, "no hidden resend")
-        fixture.wait_for(lambda: len(endpoint.requests) == 4, "rejected managed request")
+        fixture.wait_for(lambda: len(endpoint.requests) == 5, "rejected managed request")
         credentials(credential_file, generation=2)
         rejected_release.set()
         failure = fixture.wait_for(
@@ -281,9 +290,9 @@ def run():
                                     "--profile", "full")["full"]["model_operations"][-1]
         assert operation["request_id"] == "newer-ready", operation
         time.sleep(0.4)
-        assert len(endpoint.requests) == 4, "managed authentication rejection resent a model request"
+        assert len(endpoint.requests) == 5, "managed authentication rejection resent a model request"
         assert credential_facts(credential_file) == ("2", "ready"), "an advanced generation was refreshed again"
-        assert len(endpoint.header_observations) == 4
+        assert len(endpoint.header_observations) == 5
         session_ids = {row[3] for row in endpoint.header_observations}
         assert len(session_ids) == 1 and re.fullmatch(r"[0-9a-f]{32}", next(iter(session_ids)))
         assert all(path == "/responses" and bearer == "Bearer " + ACCESS and account == ACCOUNT and originator == "rui"
@@ -299,7 +308,7 @@ def run():
         diagnostics = HostDiagnostics(host)
         configured = fixture.command(
             "session", "configure", "--store", stop_store, "--record", state / "stop-config.json",
-            "--key", "stop-config", "--workspace", fixture.fixture_workspace(),
+            "--key", "stop-config",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted"
@@ -313,10 +322,10 @@ def run():
                 "--key", "stop", "--session", stopped_session,
             )
             assert stopped["answer"]["status"] == "accepted"
-            assert len(endpoint.requests) == 4
+            assert len(endpoint.requests) == 5
         fixture.wait_for(lambda: bash.execution_custody_idle(stop_store, stopped_session),
                          "cancelled authentication custody", timeout=10)
-        assert len(endpoint.requests) == 4, "stopped authentication launched a model request"
+        assert len(endpoint.requests) == 5, "stopped authentication launched a model request"
         fixture.stop_host(host)
         host = None
 
@@ -325,7 +334,7 @@ def run():
         diagnostics = HostDiagnostics(host)
         configured = fixture.command(
             "session", "configure", "--store", stop_store, "--record", state / "handoff-config.json",
-            "--key", "handoff-config", "--workspace", fixture.fixture_workspace(),
+            "--key", "handoff-config",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted"
@@ -342,7 +351,7 @@ def run():
         handoff.release()
         fixture.wait_for(lambda: bash.execution_custody_idle(stop_store, handoff_session),
                          "stopped authenticated handoff custody", timeout=10)
-        assert len(endpoint.requests) == 4, "stopped authenticated handoff launched a model request"
+        assert len(endpoint.requests) == 5, "stopped authenticated handoff launched a model request"
         with open(credential_dir / ".codex.json.lock", "r+b") as lock:
             fixture.wait_for(lambda: lock_available(lock), "credential lease release after stopped handoff")
 
@@ -351,7 +360,7 @@ def run():
         configured = fixture.command(
             "session", "configure", "--store", stop_store,
             "--record", state / "schema-config.json", "--key", "schema-config",
-            "--workspace", fixture.fixture_workspace(), "--connection", "codex",
+            "--connection", "codex",
             "--model", "gpt-6-sol", "--tools", "none", "--output-schema", schema,
         )
         assert configured["answer"]["status"] == "accepted"
@@ -362,7 +371,7 @@ def run():
             "schema rejected before managed dispatch",
         )
         assert rejected["result"]["code"] == "unsupported_output_schema_route", rejected
-        assert len(endpoint.requests) == 4
+        assert len(endpoint.requests) == 5
         fixture.stop_host(host)
         handoff.close()
         host = start(stop_store, url, "--set", f"providers.chatgpt.endpoint={url}",
@@ -379,8 +388,8 @@ def run():
                 endpoint.responses.append(fixture.sse_answer(key, key + "-r", key + "-m", key)[0])
             configured = fixture.command(
                 "session", "configure", "--store", stop_store, "--record", state / f"{key}-config.json",
-                "--key", key + "-config", "--workspace", fixture.fixture_workspace(),
-                "--connection", "codex", "--model", model, "--tools", "bash" if index % 2 else "none",
+                "--key", key + "-config",
+                "--connection", "codex", "--model", model, "--tools", "shell" if index % 2 else "none",
             )
             assert configured["answer"]["status"] == "accepted", configured
             selected = configured["answer"]["session"]
@@ -397,8 +406,9 @@ def run():
             fixture.message(state, stop_store, key, selected, key)
             observation, answer, _ = fixture.wait_for_result_release(stop_store, key, selected, time.monotonic() + 20)
             assert observation["result"]["status"] == "completed" and answer == key.encode(), observation
-            request = json.loads(endpoint.requests[4 + index])
+            request = json.loads(endpoint.requests[5 + index])
             assert request["model"] == model, request
+            assert fixture.request_system_prompt(request) == fixture.model_instructions(store=stop_store, session=selected, model=model)
             if settings["compaction_trigger"] != trigger or settings["output_reservation"] != str(DEFAULTS.output_reservation):
                 mismatches.append((model, "compaction defaults", settings["compaction_trigger"], settings["output_reservation"]))
             if settings["reasoning_effort"] != effort or settings["reasoning_effort_override"] != effort:
@@ -409,9 +419,9 @@ def run():
                 mismatches.append((model, "text", request.get("text")))
             if request.get("parallel_tool_calls") is not True:
                 mismatches.append((model, "parallel_tool_calls", request.get("parallel_tool_calls")))
-            if endpoint.user_agents[4 + index] != expected_agent:
-                mismatches.append((model, "User-Agent", endpoint.user_agents[4 + index], expected_agent))
-        assert len(endpoint.requests) == 13, endpoint.requests
+            if endpoint.user_agents[5 + index] != expected_agent:
+                mismatches.append((model, "User-Agent", endpoint.user_agents[5 + index], expected_agent))
+        assert len(endpoint.requests) == 14, endpoint.requests
         assert not mismatches, mismatches
         for index, effort in enumerate(("none", "low", "medium", "high", "xhigh", "max")):
             key = f"unlisted-effort-{effort}"
@@ -421,7 +431,7 @@ def run():
                 endpoint.responses.append(response)
             configured = fixture.command(
                 "session", "configure", "--store", stop_store, "--record", state / f"{key}-config.json",
-                "--key", key + "-config", "--workspace", fixture.fixture_workspace(), "--connection", "codex",
+                "--key", key + "-config", "--connection", "codex",
                 "--model", "unlisted-effort-model", "--tools", "none", "--reasoning-effort", effort,
             )
             assert configured["answer"]["status"] == "accepted", configured
@@ -436,7 +446,7 @@ def run():
             else:
                 assert observed["result"]["status"] == "completed", observed
                 assert fixture.read_result(stop_store, key) == key.encode()
-            assert len(endpoint.requests) == 14 + index, endpoint.requests
+            assert len(endpoint.requests) == 15 + index, endpoint.requests
             request = json.loads(endpoint.requests[-1])
             assert request["model"] == "unlisted-effort-model" and request["reasoning"] == {"effort": effort}, request
         agent_efforts(state, stop_store, endpoint)
@@ -464,12 +474,13 @@ def run():
             incoming_error.add_note("Codex cleanup failed: " + ", ".join(type(error).__name__ for error in errors))
 
 
-def turn_state_proposal(command, state):
+def turn_state_proposal(directory, state):
     reasoning = {"type": "reasoning", "id": "turn-reasoning", "summary": [{"type": "summary_text", "text": "visible"}],
                  "content": [{"type": "reasoning_text", "text": "private-reasoning-text"}],
                  "encrypted_content": "turn-private-continuation"}
-    call = {"type": "function_call", "id": "turn-call-item", "status": "completed", "name": "bash", "call_id": "turn-call",
-            "arguments": json.dumps({"cmd": command, "timeout_ms": None, "description": "Run turn-state command"}, separators=(",", ":"))}
+    name, call_id, arguments = fixture.shell_open("turn-call", directory)
+    call = {"type": "function_call", "id": "turn-call-item", "status": "completed", "name": name,
+            "call_id": call_id, "arguments": arguments}
     body = fixture.encode_sse([
         {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": reasoning["id"]}},
         {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
@@ -494,11 +505,11 @@ def turn_state_journey():
     credentials(credential_file)
     endpoint = fixture.SuccessEndpoint([
         fixture.ResponseSpec(b"temporary", {"x-codex-turn-state": "error-state"}, 503),
-        turn_state_proposal("printf a-witness", "sticky-a"),
+        turn_state_proposal(state, "sticky-a"),
         fixture.ResponseSpec(b"temporary", {"x-codex-turn-state": "error-later"}, 503),
         turn_state_answer("turn-a-answer", "sticky-a-replaced"),
         turn_state_answer("turn-b-answer", "sticky-b"),
-        turn_state_proposal("printf c-witness", "sticky-c"),
+        turn_state_proposal(state, "sticky-c"),
         turn_state_answer("turn-c-answer", None),
     ])
     endpoint.RequestHandlerClass = ManagedHandler
@@ -516,8 +527,8 @@ def turn_state_journey():
         for key in ("turn-config", "turn-c-config"):
             configured = fixture.command(
                 "session", "configure", "--store", store, "--record", state / f"{key}.json",
-                "--key", key, "--workspace", fixture.fixture_workspace(),
-                "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask",
+                "--key", key,
+                "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell", "--permission-mode", "ask",
             )
             assert configured["answer"]["status"] == "accepted", configured
             sessions.append(configured["answer"]["session"])
@@ -531,7 +542,8 @@ def turn_state_journey():
         fixture.wait_for(lambda: fixture.completed_observation(store, "turn-b"), "turn B answer")
         assert endpoint.turn_states == [[], [], ["sticky-a"], ["sticky-a"], []], endpoint.turn_states
         continuation = json.loads(endpoint.requests[3])
-        assert continuation == json.loads(endpoint.requests[2]), "retry changed the continuation request"
+        fixture.shell_id(continuation, "turn-call")
+        assert endpoint.requests[3] == endpoint.requests[2], "retry changed the continuation request"
         reasoning = [item for item in continuation["input"] if item.get("type") == "reasoning"]
         assert reasoning == [{"type": "reasoning", "id": "turn-reasoning", "summary": [{"type": "summary_text", "text": "visible"}],
                               "encrypted_content": "turn-private-continuation"}], reasoning
@@ -548,6 +560,7 @@ def turn_state_journey():
         fixture.wait_for(lambda: fixture.completed_observation(store, "turn-c"), "turn C answer")
         assert endpoint.turn_states[5:] == [[], []], endpoint.turn_states
         assert len(endpoint.requests) == 7
+        fixture.shell_id(json.loads(endpoint.requests[6]), "turn-call")
         print("codex turn state passed: first successful value per Turn, replayed on retry and continuation, absent across Turns and Hosts; reasoning text never replayed")
         complete = True
     finally:
@@ -592,7 +605,7 @@ def forced_refresh_journey():
         host = start(store, url)
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", fixture.fixture_workspace(),
+            "--key", "configure",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted", configured
@@ -719,7 +732,7 @@ def openai_journey():
         for provider in ("codex", "openai"):
             configured = fixture.command(
                 "session", "configure", "--store", store, "--record", state / f"configure-{provider}.json",
-                "--key", f"configure-{provider}", "--workspace", fixture.fixture_workspace(),
+                "--key", f"configure-{provider}",
                 "--connection", provider, "--model", "gpt-6.1-sol", "--tools", "none",
             )
             assert configured["answer"]["status"] == "accepted", configured
@@ -734,9 +747,8 @@ def openai_journey():
             assert fixture.read_result(store, f"same-{provider}") == b"same answer"
         assert len(endpoint.requests) == 2
         codex_body, openai_body = (json.loads(body) for body in endpoint.requests)
-        codex_instructions = fixture.request_system_prompt(codex_body).replace(sessions["codex"], "SESSION")
-        assert codex_instructions == fixture.request_system_prompt(openai_body).replace(sessions["openai"], "SESSION")
-        for body in (codex_body, openai_body):
+        for provider, body in (("codex", codex_body), ("openai", openai_body)):
+            assert fixture.request_system_prompt(body) == fixture.model_instructions(store=store, session=sessions[provider], model="gpt-6.1-sol")
             if "instructions" in body:
                 del body["instructions"]
             else:

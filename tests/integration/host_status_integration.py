@@ -592,7 +592,7 @@ def main():
             noncanonical = json.dumps({
                 "version": host_process.WIRE_VERSION, "type": "host_info", "store": str(store.resolve()),
                 "instance": "0" * 32, "active_capacity": "01", "started_at": "1792918800", "custody_occupied": "1",
-                "paused": False, "capabilities": {"bash": True, "connections": []},
+                "paused": False, "capabilities": {"connections": []},
             }).encode()
             valid_body = noncanonical.replace(b'"active_capacity": "01"', b'"active_capacity": "1"')
             for response in (
@@ -678,7 +678,7 @@ def main():
                 before = descriptors_after_usage_read(first.pid, credential)
                 before_fd = len(before)
             first_status = exchange("host_info", lambda: status(store))
-            match = re.fullmatch(r"ready ([0-9a-f]{32}) 3 true chatgpt_device ([1-9][0-9]*) 0", first_status)
+            match = re.fullmatch(r"ready ([0-9a-f]{32}) 3 chatgpt_device ([1-9][0-9]*) 0", first_status)
             assert match, first_status
             started_at = match.group(2)
             assert int(started_at) <= time.time(), first_status
@@ -695,7 +695,7 @@ def main():
                 "version": host_process.WIRE_VERSION, "type": "host_status", "status": "ready", "store": str(store.resolve()),
                 "instance": match.group(1), "active_capacity": "3", "intake_capacity": "100",
                 "descriptor_limit": fields["descriptor_limit"], "started_at": started_at, "custody_occupied": "0",
-                "paused": False, "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device"}]},
+                "paused": False, "capabilities": {"connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device"}]},
                 "diagnostics": f"{store.resolve()}/diagnostics",
             }, selected
             assert exchange("host_info", lambda: cli_status(home, "--store", alias)) == selected
@@ -714,7 +714,7 @@ def main():
                 "instance": match.group(1), "active_capacity": "3",
                 "intake_capacity": "100", "descriptor_limit": fields["descriptor_limit"],
                 "started_at": started_at, "custody_occupied": "0", "paused": False,
-                "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device", "account": None, "usage": None}]},
+                "capabilities": {"connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device", "account": None, "usage": None}]},
             }
             assert b'"type":"host_info"' in exchange("host_info", lambda: raw_info(stale, store.resolve(), match.group(1)), 5)
             for paused in (True, False):
@@ -753,13 +753,13 @@ def main():
         completed = False
         try:
             second_status = exchange("host_info", lambda: status(store))
-            match_second = re.fullmatch(r"ready ([0-9a-f]{32}) 7 true unserved ([1-9][0-9]*) 0", second_status)
+            match_second = re.fullmatch(r"ready ([0-9a-f]{32}) 7 unserved ([1-9][0-9]*) 0", second_status)
             assert match_second, second_status
             assert int(match_second.group(2)) >= int(started_at), (first_status, second_status)
             selected = exchange("host_info", lambda: cli_status(home))
             assert selected["status"] == "ready" and selected["store"] == str(store.resolve()), selected
             assert selected["active_capacity"] == "7", selected
-            assert selected["capabilities"] == {"bash": True, "connections": []}, selected
+            assert selected["capabilities"] == {"connections": []}, selected
             assert selected["instance"] == match_second.group(1), selected
             assert match_second.group(1) != match.group(1), "replacement reused instance identity"
             old_instance = exchange("host_info", lambda: raw_info(stale, store.resolve(), match.group(1)), 5)

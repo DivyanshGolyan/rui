@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -148,7 +149,9 @@ class DialectTest(unittest.TestCase):
              True, False, (True, False, True, True)),
             ("settings document only", "rui session send [--to ID]\n",
              True, True, (True, False, True, True)),
-            ("candidate", "rui session send [--to ID]\n",
+            ("workspace connection", "rui session send\nRequires: --session ID\n",
+             True, True, (True, False, True, True)),
+            ("candidate", "rui session send\nRequires: --session ID\n",
              True, True, (True, False, True, True)),
         ):
             for refused in (1, 2):
@@ -160,8 +163,11 @@ class DialectTest(unittest.TestCase):
                                         ("session", "send"): send})
                     if name == "settings document only":
                         replies[("host", "serve")] = "rui host serve [--settings FILE|-]\n"
-                    if name == "candidate":
+                    if name in ("workspace connection", "candidate"):
                         replies[("host", "serve")] = "rui host serve [--set PATH=VALUE]\n"
+                        replies[("session", "configure")] = "rui session configure [--connection NAME]"
+                        if name == "workspace connection":
+                            replies[("session", "configure")] += " [--workspace PATH]"
                     if start:
                         replies[("session", "start")] = "rui session start [--store PATH]\n"
                     if pause:
@@ -179,16 +185,28 @@ class DialectTest(unittest.TestCase):
                         dialect = upgrade.Dialect(binary)
                     self.assertEqual((dialect.resource_first, dialect.address_send,
                                       dialect.short_ids, dialect.stdin_message), expected)
-                    self.assertEqual(dialect.host_settings, name == "candidate")
+                    self.assertEqual(dialect.host_settings, name in ("workspace connection", "candidate"))
+                    if name == "candidate":
+                        dialect.assert_newest()
+                    elif name == "workspace connection":
+                        with self.assertRaisesRegex(AssertionError, "workspace"):
+                            dialect.assert_newest()
                     self.assertEqual(dialect.pause, ("host", "pause" if pause else "stop"))
                     self.assertEqual(dialect.serve(), ("host", "serve") if send else ("serve",))
+                    receipt = {} if name == "candidate" else {"workspace": "/state/workspace"}
                     with patch.object(upgrade.fixture, "command", return_value={
-                        "answer": {"status": "accepted", "session": "k7m2qx"},
+                        "answer": {"status": "accepted", "session": "k7m2qx", "configuration": receipt},
                     }) as command:
                         session = dialect.configure(Path("/state"), Path("/store"), "key",
                                                     "upgrade/session", "model")
                     self.assertEqual(session, "k7m2qx" if dialect.short_ids else "upgrade/session")
-                    self.assertEqual("--session" in command.call_args.args, not dialect.short_ids)
+                    args = command.call_args.args
+                    self.assertEqual("--session" in args, not dialect.short_ids)
+                    self.assertEqual(args[args.index("--tools") + 1], "shell" if name == "candidate" else "bash")
+                    if name == "candidate":
+                        self.assertNotIn("--workspace", args)
+                    else:
+                        self.assertEqual(args[args.index("--workspace") + 1], Path("/state/workspace"))
 
     def test_unexpected_probe_failure_is_not_an_old_dialect(self):
         for status in (-11, 6):
@@ -250,18 +268,38 @@ class SupportedRangeTest(unittest.TestCase):
             self.assertFalse(any(Path(str(argument)).name == "install.sh" for call in calls for argument in call))
 
 
+class SessionOriginTest(unittest.TestCase):
+    def test_only_the_migrated_birth_retains_its_directory(self):
+        workspace = Path("/previous/project")
+        with sqlite3.connect(":memory:") as database:
+            database.execute("CREATE TABLE session(session_ref TEXT, birth_id INTEGER, created_seq INTEGER)")
+            database.execute("CREATE TABLE session_origin(birth_id INTEGER, workspace TEXT, workspace_digest BLOB, workspace_key INTEGER)")
+            database.execute("INSERT INTO session VALUES('k7m2qx', 42, 3)")
+            upgrade.assert_session_origin(database, "k7m2qx", None)
+            with self.assertRaises(AssertionError):
+                upgrade.assert_session_origin(database, "k7m2qx", workspace)
+            database.execute("INSERT INTO session_origin VALUES(42, ?, ?, 3)",
+                             (str(workspace), hashlib.sha256(bytes(workspace)).digest()))
+            upgrade.assert_session_origin(database, "k7m2qx", workspace)
+            with self.assertRaises(AssertionError):
+                upgrade.assert_session_origin(database, "k7m2qx", None)
+            database.execute("UPDATE session_origin SET birth_id=43")
+            with self.assertRaises(AssertionError):
+                upgrade.assert_session_origin(database, "k7m2qx", workspace)
+
+
 class RunningUpgradeTest(unittest.TestCase):
     def check_activation(self, *, status="ready", instance="candidate-instance", store="/store",
                          pid=12, executable=Path("/candidate/bin/rui"), version="0.88.0",
                          output="/store: restarted on 0.88.0\n", retired=True,
-                         capacity="1", paused=False, bash=True, providers=None):
+                         capacity="1", paused=False, bash=None, providers=None):
         binary = Path("/candidate/bin/rui")
         previous = {"store": "/store", "instance": "previous-instance", "paused": False,
                     "capabilities": {"bash": True, "providers": {"codex": "endpoint", "openai": "unserved"}}}
         dialect = Mock()
         dialect.host_status.return_value = status, json.dumps({
             "store": store, "instance": instance, "active_capacity": capacity, "paused": paused,
-            "capabilities": {"bash": bash, "connections": [
+            "capabilities": {**({"bash": bash} if bash is not None else {}), "connections": [
                 {"name": name, "route": route} for name, route in (providers if providers is not None else
                 {"codex": "endpoint", "openai": "unserved", "chatgpt": "unserved"}).items() if route != "unserved"]},
         })
@@ -301,7 +339,7 @@ class RunningUpgradeTest(unittest.TestCase):
 
     def test_rejects_changed_serving_facts(self):
         for changes in (
-            {"capacity": "0"}, {"paused": True}, {"bash": False},
+            {"capacity": "0"}, {"paused": True}, {"bash": False}, {"bash": True},
             {"providers": {"codex": "unserved", "openai": "unserved", "chatgpt": "unserved"}},
             {"providers": {"codex": "endpoint", "openai": "key_file", "chatgpt": "unserved"}},
             {"providers": {"codex": "endpoint", "openai": "unserved", "chatgpt": "endpoint"}},

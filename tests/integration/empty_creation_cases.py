@@ -27,7 +27,7 @@ def empty_creation(binary, root, store_settings, env):
     clean = dict(env, HOME=str(home))
     for name in ("RUI_STORE", "RUI_ADDRESS", "RUI_SENDER_HANDLE", "RUI_RUNTIME_DIR"):
         clean.pop(name, None)
-    binding = {"connection": "openai", "model": DEFAULTS.recommended_model, "workspace": str(workspace)}
+    binding = {"connection": "openai", "model": DEFAULTS.recommended_model}
     expected = {
         "tools": sorted(DEFAULTS.tools.split(",")),
         "loaded_tools": sorted(DEFAULTS.tools.split(",")),
@@ -38,6 +38,7 @@ def empty_creation(binary, root, store_settings, env):
 
     def check_defaults(report):
         saved = report["session"]
+        assert "workspace" not in saved, saved
         assert {name: saved[name] for name in binding} == binding, saved
         assert {name: saved[name] for name in expected} == expected, saved
         return {name: value for name, value in saved.items() if name not in ("reference", "created_at")}
@@ -93,7 +94,7 @@ def empty_creation(binary, root, store_settings, env):
 
             record = root / "cli.json"
             cli = invoke("session", "configure", "--store", store, "--record", record, "--key", "empty-creation:cli",
-                         "--connection", binding["connection"], "--model", binding["model"], "--workspace", workspace)
+                         "--connection", binding["connection"], "--model", binding["model"])
             assert json.loads(record.read_text())["configuration"] == binding
             assert check_empty(inspect(cli["context"]["session"])) == resolved
 

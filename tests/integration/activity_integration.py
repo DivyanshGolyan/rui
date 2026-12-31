@@ -17,7 +17,7 @@ import time
 from control_fixture import command, configure, inspect_execution, message, observe, start_host, stop_session, successful_sse
 from host_process import wait_for
 from host_fixture import host_resources, idle_resources, provider_connections
-from model_fixture import sse_tool_calls
+import model_fixture
 import host_process
 from host_process import TestHTTPServer, canonical_fixture_root, retain_failure_state, stop_host_cleanly, stop_process
 from one_reply import one_reply
@@ -80,7 +80,7 @@ def main():
     global SESSION
     CALL_ACTIVITY_ENTRIES = int(subprocess.run([str(CALLER), "limits"], capture_output=True, check=True, timeout=10).stdout)
     CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, CALL_ACTIVITY_ENTRIES + 2)]
-    CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
+    CALLS.append(model_fixture.shell_run("exact-call", "0" * 32, "exit 0", timeout_ms=None, description="Exit with success"))
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def do_POST(self):
@@ -92,7 +92,7 @@ def main():
             if self.server.calls == 3:
                 self.server.third_arrived.set()
                 assert self.server.third_release.wait(10), "third response was not released"
-            body = successful_sse(1, TEXT) if self.server.calls == 2 else sse_tool_calls("activity", CALLS)
+            body = successful_sse(1, TEXT) if self.server.calls == 2 else model_fixture.sse_tool_calls("activity", CALLS)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
@@ -119,7 +119,7 @@ def main():
         try:
             process, fields = start_host(store, provider)
             configured = command("session", "configure", "--store", store, "--record", state / "config", "--key", "config",
-                "--workspace", host_process.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
+                "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell", "--permission-mode", "ask")
             assert configured["answer"]["status"] == "accepted", configured
             SESSION = configured["answer"]["session"]
             foreign = configure(state, store, "foreign-config")
@@ -156,7 +156,7 @@ def main():
                     assert reference == {"type": "text", "bytes": str(len(data)), "sha256": digest(data).hex()}
             for row in (calls[-1], approval):
                 detail = row["value"][kind(row)]
-                assert (detail["description"], detail["tool"], detail["server"]) == ("Exit with success", "bash", None), detail
+                assert (detail["description"], detail["tool"], detail["server"]) == ("Exit with success", "shell", None), detail
                 assert caller(store, "content", row["position"], row["ordinal"]) == CALLS[-1][2].encode()
             for row in calls[:-1]:
                 detail = row["value"]["call"]
@@ -263,10 +263,19 @@ def main():
                 "aggregates": {"as_of": str(2**63-1), "call_activity": {"total": "0", "entries": []},
                     "queued": json.loads((pathlib.Path(__file__).resolve().parents[2] / "src/codecs/fixtures/activity/empty-queue.json").read_text())},
                 "work": {"creator": None, "read_version": "0"*32 + ".0", "state": {"kind": "idle", "since": "1"}, "turn": None, "operation": None, "first_action": None,
-                    "actions": {"stop": False, "interrupt": None, "decide": None, "retry_offer": None}, "revision": "1", "workspace": "/w"},
+                    "actions": {"stop": False, "interrupt": None, "decide": None, "retry_offer": None}, "revision": "1"},
                 "items": [{"position": str(i+1), "ordinal": "0", "at": str(2**63-1), "value": {"admission": {"admission": str(i+1), "key": "\0"*128,
                     "turn": None, "state": "queued", "admitted_at": str(2**63-1), "origin": {"person": {}}, "content": {"type": "text", "bytes": "0", "sha256": digest(b"").hex()}}}} for i in range(16)]}
             mock_reply(fields["socket"], store, "page", json.dumps(valid).encode(), ok=True)
+            historical = copy.deepcopy(valid)
+            content = {"type": "text", "bytes": "3", "sha256": digest(b"old").hex()}
+            historical["items"] = [
+                {"position": "1", "ordinal": "0", "at": "1", "value": {"agents_md": {"turn": "1", "content": content}}},
+                {"position": "2", "ordinal": "0", "at": "2", "value": {"skill": {
+                    "admission": "1", "turn": "1", "ordinal": "1", "name": "demo", "content": content}}},
+            ]
+            decoded = json.loads(mock_reply(fields["socket"], store, "page", json.dumps(historical).encode(), ok=True))
+            assert decoded["page"]["items"] == historical["items"], decoded
             for version in (None, "missing", "malformed"):
                 wire = copy.deepcopy(valid)
                 if version == "missing": del wire["work"]["read_version"]
@@ -293,7 +302,7 @@ def main():
                              ({"revision": "0"}, False), ({"state": {"kind": "settled", "since": "1"}}, False), (None, False),
                              ({"state": {"kind": "idle", "since": "0"}}, False), ({"state": {"kind": "idle", "since": "1", "cause": "stop"}}, False),
                              ({"state": {"kind": "failed", "since": "1", "code": "provider_http_403", "resets_at": "5"}}, False),
-                             ({"workspace": ""}, False), ({"workspace": "relative/w"}, False)):
+                             ({"workspace": "/legacy"}, False)):
                 wire = copy.deepcopy(valid)
                 if work is None: del wire["work"]
                 else: wire["work"].update(work)
@@ -363,7 +372,6 @@ def main():
 
 def performance_case(item_bytes):
     global SESSION
-    from model_fixture import read_result
     root = tempfile.mkdtemp(prefix="rui-activity-performance-")
     completed = False
     process = None
@@ -377,10 +385,10 @@ def performance_case(item_bytes):
         marker = state / "must-not-execute"
         label = "Create forbidden effect marker"
         command_prefix = f"touch {marker};#"
-        arguments = json.dumps({"cmd": command_prefix + "PADDING", "timeout_ms": None,
-            "description": label}, separators=(",", ":"))
+        name, call_id, arguments = model_fixture.shell_run(
+            "performance-call", "0" * 32, command_prefix + "PADDING", timeout_ms=None, description=label)
         item = json.dumps({"type": "function_call", "id": "performance-item-0", "status": "completed",
-            "name": "bash", "call_id": "performance-call", "arguments": arguments}, separators=(",", ":")).encode()
+            "name": name, "call_id": call_id, "arguments": arguments}, separators=(",", ":")).encode()
         prefix, suffix = item.split(b"PADDING")
         padding = item_bytes - len(prefix) - len(suffix)
         assert padding >= 0
@@ -426,7 +434,7 @@ def performance_case(item_bytes):
         endpoint.start()
         process, fields = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         configured = command("session", "configure", "--store", store, "--record", state / "config", "--key", "config",
-            "--workspace", host_process.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
+            "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell", "--permission-mode", "ask")
         assert configured["answer"]["status"] == "accepted", configured
         SESSION = configured["answer"]["session"]
         independent = configure(state, store, "second-config")
@@ -448,7 +456,7 @@ def performance_case(item_bytes):
         assert calls[0]["value"]["call"]["rejection"] is None, first
         assert calls[0]["value"]["call"]["fields"][2]["bytes"] == str(argument_bytes), first
         for reference, identity in zip(calls[0]["value"]["call"]["fields"][:2],
-                (b"bash", b"performance-call")):
+                (b"shell", b"performance-call")):
             assert reference == {"type": "text", "bytes": str(len(identity)), "sha256": digest(identity).hex()}, reference
         expected = first["page"]["aggregates"]["call_activity"]
         assert expected["total"] == "1" and expected["entries"][0]["presentation"]["line"] == {"before": label, "peer": None, "after": None}, expected
@@ -489,7 +497,7 @@ def performance_case(item_bytes):
             deadline = second_start + 15
             result = wait_for(lambda: observe(store, "independent").get("result", {}).get("status") == "completed",
                 "independent result while polling", deadline=deadline)
-            answer = read_result(store, "independent", deadline=deadline)
+            answer = model_fixture.read_result(store, "independent", deadline=deadline)
             assert answer == b"independent answer 42", answer
             second_end = time.monotonic()
             print(json.dumps({"second_admission_seconds": second_admitted - second_start,

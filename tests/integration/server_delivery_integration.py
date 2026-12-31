@@ -176,7 +176,9 @@ def main():
             assert json.loads(observation)["observation"]["result"]["status"] == "completed"
             discovery_head, discovery_body = read("/v1/host-info", "host_info")
             assert discovery_head.startswith(b"HTTP/1.1 200 "), discovery_head
-            assert json.loads(discovery_body)["store"] == str(store), discovery_body
+            discovery = json.loads(discovery_body)
+            assert discovery["store"] == str(store), discovery
+            assert set(discovery["capabilities"]) == {"connections"}, discovery
             assert peers.call("session_stop", lambda: control.stop_session(
                 state, store, "reply-stop", session))["answer"]["status"] == "accepted"
             deadline = time.monotonic() + 8
@@ -198,7 +200,7 @@ def main():
             stopped = subprocess.run([control.RUI, "host", "pause", "--store", store],
                                      capture_output=True, text=True, timeout=DEFAULTS.host_shutdown_seconds + 5)
             assert stopped.returncode == 0, stopped
-            identity = json.loads(discovery_body)["instance"]
+            identity = discovery["instance"]
             reported = json.loads(stopped.stdout)
             assert {name: reported[name] for name in ("type", "status", "instance", "retirement")} == {
                 "type": "host_pause", "status": "acknowledged", "instance": identity, "retirement": "unconfirmed",

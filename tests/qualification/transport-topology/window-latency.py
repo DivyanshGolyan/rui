@@ -69,6 +69,7 @@ class Handler(socketserver.BaseRequestHandler):
                 elif isinstance(event, h2.events.StreamEnded):
                     assert event.stream_id == stream
                     self.server.request_sha256 = hashlib.sha256(body).hexdigest()
+                    self.server.prompt = dispatch.request_system_prompt(json.loads(body))
                     self.server.ready.set()
                     assert self.server.release.wait(30), "response not released"
                     conn.send_headers(stream, [
@@ -114,6 +115,7 @@ def run(binary, update_delay, iteration):
             session = dispatch.configure(root, store, "config", None, "gpt-6-luna")
             dispatch.message(root, store, "message", session, "latency")
             assert endpoint.ready.wait(30), "H2 request not ready"
+            assert endpoint.prompt == dispatch.model_instructions(store=store, session=session, model="gpt-6-luna")
             started = time.monotonic_ns()
             endpoint.release.set()
             diagnostics.wait("model_settlement_committed", timeout=60)

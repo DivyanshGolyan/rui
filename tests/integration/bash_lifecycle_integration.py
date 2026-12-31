@@ -72,9 +72,9 @@ def prove_pid_publication(root):
     print(json.dumps({"bash_pid_publication": "passed"}, sort_keys=True))
 
 
-def endpoint_for(name, command, stdin=None, timeout_ms=None):
+def endpoint_for(state, name, command, stdin=None, timeout_ms=None):
     responses = []
-    bash_fixture.add_exchange(responses, name, command, stdin=stdin, timeout_ms=timeout_ms)
+    bash_fixture.add_exchange(responses, name, command, directory=state, stdin=stdin, timeout_ms=timeout_ms)
     endpoint = fixture.SuccessEndpoint(responses)
     endpoint.start()
     return endpoint, f"http://127.0.0.1:{endpoint.server_port}/responses"
@@ -90,9 +90,7 @@ def admit(state, store, endpoint_url, name, fault=None, gated=False):
             (store / "scratch" / "bash-fault-gate").write_text("blocked")
         session = bash_fixture.configure(state, store, f"{name}-config")
         fixture.message(state, store, f"{name}-message", session, "execute")
-        action = fixture.wait_for(
-            lambda: bash_fixture.action_for(store, session), f"{name} Action"
-        )
+        action = bash_fixture.allow_open(state, store, name, session)
         bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
         return host, session
     except BaseException:
@@ -105,7 +103,7 @@ def prove_failed_admission(root):
     state.mkdir(mode=0o700)
     record = state / "refused-allow.json"
     record.mkdir()
-    endpoint, url = endpoint_for("refused", "true")
+    endpoint, url = endpoint_for(state, "refused", "true")
     try:
         host, _ = admit(state, state / "store", url, "refused")
     except AssertionError as error:
@@ -232,7 +230,7 @@ else:
                          bash_fixture.start_detached_shell(writer_command, writer_ready),
                          "exec sleep 30"))
     endpoint, endpoint_url = endpoint_for(
-        name, command, timeout_ms=2000 if reason == "timed_out" else None,
+        state, name, command, timeout_ms=2000 if reason == "timed_out" else None,
     )
     host = None
     detached_pid = None
@@ -280,9 +278,9 @@ else:
         host = None
         assert bash_fixture.rows(
             store,
-            "SELECT resolution_code FROM action_operation WHERE session_ref=?",
+            "SELECT resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
             (session,),
-        ) == [(None,)]
+        ) == [("succeeded",), (None,)]
         assert not list((store / "scratch").glob("bash-*.tmp"))
     finally:
         if host is not None:
@@ -297,7 +295,7 @@ def natural_exit_signaling(root, inherited_ignore=False):
     state = root / name
     state.mkdir(mode=0o700)
     store = state / "store"
-    endpoint, endpoint_url = endpoint_for(name, "printf finished")
+    endpoint, endpoint_url = endpoint_for(state, name, "printf finished")
     host = None
     try:
         args = fixture.host_arguments(store, endpoint_url)
@@ -308,7 +306,7 @@ def natural_exit_signaling(root, inherited_ignore=False):
         host, _ = fixture.start_ready_process(args, required_fields={"execution": "enabled"})
         session = bash_fixture.configure(state, store, f"{name}-config")
         fixture.message(state, store, f"{name}-message", session, "execute")
-        action = fixture.wait_for(lambda: bash_fixture.action_for(store, session), f"{name} Action")
+        action = bash_fixture.allow_open(state, store, name, session)
         bash_fixture.allow(state, store, f"{name}-allow", session, action["action"])
         fixture.wait_for(
             lambda: fixture.completed_observation(store, f"{name}-message"),
@@ -318,7 +316,8 @@ def natural_exit_signaling(root, inherited_ignore=False):
         assert result == "Bash succeeded. Exit code: 0.\nstdout:\nfinished", result
         request = json.loads(endpoint.requests[-1])
         outputs = [item["output"] for item in request["input"] if item.get("type") == "function_call_output"]
-        assert outputs == [result], outputs
+        assert len(outputs) == 2 and json.loads(outputs[0])["directory"] == str(state), outputs
+        assert outputs[1] == result, outputs
         fixture.wait_for(lambda: bash_fixture.execution_custody_idle(store, session), "natural exit retirement")
     finally:
         if host is not None:
@@ -343,6 +342,7 @@ def main():
         store = state / "store"
         bash_pid_path = state / "bash-pid"
         endpoint, endpoint_url = endpoint_for(
+            state,
             name,
             f"{bash_fixture.publish_pid(bash_pid_path)} && trap '' TERM && sleep 30",
             stdin="x" * 122880,
@@ -362,9 +362,9 @@ def main():
             assert not bash_fixture.process_exists(bash_pid)
             assert bash_fixture.rows(
                 store,
-                "SELECT resolution_code FROM action_operation WHERE session_ref=?",
+                "SELECT resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
                 (session,),
-            ) == [(None,)]
+            ) == [("succeeded",), (None,)]
             assert not list((store / "scratch").glob("bash-*.tmp"))
             host = fixture.start_host(store, endpoint_url)
             fixture.wait_for(
@@ -388,6 +388,7 @@ def main():
         bash_pid_path = state / "bash-pid"
         command_release = state / "command-release"
         endpoint, endpoint_url = endpoint_for(
+            state,
             name,
             f"{bash_fixture.publish_pid(bash_pid_path)} && "
             f"while [ ! -e {command_release} ]; do sleep 0.01; done",
@@ -471,7 +472,7 @@ def main():
             state.mkdir(mode=0o700)
             store = state / "store"
             launch_counter = state / "launch-counter"
-            endpoint, endpoint_url = endpoint_for(name, f"printf x >> {launch_counter}")
+            endpoint, endpoint_url = endpoint_for(state, name, f"printf x >> {launch_counter}")
             host = None
             try:
                 host, session = admit(state, store, endpoint_url, name, f"bash-{fault}", gated=True)
@@ -493,9 +494,9 @@ def main():
                 assert launch_counter.read_text() == "x"
                 assert bash_fixture.rows(
                     store,
-                    "SELECT resolution_code FROM action_operation WHERE session_ref=?",
+                    "SELECT resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
                     (session,),
-                ) == [(None,)]
+                ) == [("succeeded",), (None,)]
                 assert not list((store / "scratch").glob("bash-*.tmp"))
                 host = fixture.start_host(store, endpoint_url)
                 fixture.wait_for(
@@ -520,7 +521,7 @@ def main():
         state = root / name
         state.mkdir(mode=0o700)
         store = state / "store"
-        endpoint, endpoint_url = endpoint_for(name, "true")
+        endpoint, endpoint_url = endpoint_for(state, name, "true")
         host = None
         try:
             host, session = admit(state, store, endpoint_url, name, "bash-reap")
@@ -534,9 +535,9 @@ def main():
             host = None
             assert bash_fixture.rows(
                 store,
-                "SELECT resolution_code FROM action_operation WHERE session_ref=?",
+                "SELECT resolution_code FROM action_operation WHERE session_ref=? ORDER BY action_id",
                 (session,),
-            ) == [(None,)]
+            ) == [("succeeded",), (None,)]
             assert list((store / "scratch").glob("bash-*.tmp"))
             host = fixture.start_host(store, endpoint_url)
             fixture.wait_for(
@@ -555,6 +556,7 @@ def main():
         store = state / "store"
         detached_pid_path = state / "detached-pid"
         endpoint, endpoint_url = endpoint_for(
+            state,
             name,
             bash_fixture.start_detached_shell(
                 f"{bash_fixture.publish_pid(detached_pid_path)}; sleep 30", detached_pid_path
@@ -594,6 +596,7 @@ def main():
         store = state / "store"
         detached_ready = state / "detached-ready"
         endpoint, endpoint_url = endpoint_for(
+            state,
             name,
             bash_fixture.start_detached_shell(
                 f"echo $$ > {detached_ready}; sleep 2", detached_ready
@@ -620,7 +623,7 @@ def main():
         state = root / name
         state.mkdir(mode=0o700)
         store = state / "store"
-        endpoint, endpoint_url = endpoint_for(name, "true")
+        endpoint, endpoint_url = endpoint_for(state, name, "true")
         host = None
         try:
             host, session = admit(state, store, endpoint_url, name, "bash-signal")

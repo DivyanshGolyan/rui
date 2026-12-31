@@ -30,7 +30,7 @@ def park(mysql, lane):
             host_process.close_stdin(lock)
 
 
-def exercise(mysql, ready, diagnostics, root):
+def exercise(mysql, ready, diagnostics):
     routes = []
 
     def request(kind, **fields):
@@ -41,9 +41,8 @@ def exercise(mysql, ready, diagnostics, root):
         conn = os_semantics.unix_stream()
         conn.settimeout(6)
         conn.connect(ready['socket'])
-        environment = 'X-Rui-Environment-Bytes: 0\r\n' if kind == 'message' else ''
         conn.sendall((f'POST /v1/{route} HTTP/1.1\r\nContent-Type: application/json\r\n'
-                      f'{environment}X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(payload)}\r\n\r\n').encode() + payload)
+                      f'X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nContent-Length: {len(payload)}\r\n\r\n').encode() + payload)
         return conn
 
     def call(kind, **fields):
@@ -54,19 +53,17 @@ def exercise(mysql, ready, diagnostics, root):
 
     sessions = []
     for n in range(2):
-        result = call('configure', session='', key=f'root-{n}', configuration=h2_fixture.codex_wait_configuration(root))
+        result = call('configure', session='', key=f'root-{n}', configuration=h2_fixture.codex_wait_configuration())
         sessions.append(result['answer']['session'])
     for i, subject in enumerate(sessions):
         lane = (1 + sum(subject.encode())) % 2
         other = sessions[1 - i]
         assert (1 + sum(other.encode())) % 2 != lane
-        reload_fields = dict(key=f'reload-{i}', session=subject, configuration={}, reload_skills=True)
-        assert call('configure', **reload_fields)['answer']['status'] == 'accepted'
-        assert call('configure', **reload_fields)['answer']['replayed']
-        child = h2_fixture.codex_wait_configuration(root)
-        child.pop('workspace')
-        child.pop('connection')
-        child['parent'] = subject
+        update = dict(key=f'update-{i}', session=subject, configuration=dict(label=f'root-{i}'))
+        changed = call('configure', **update)['answer']
+        assert changed['status'] == 'accepted' and not changed['replayed'], changed
+        assert call('configure', **update)['answer']['replayed']
+        child = dict(h2_fixture.codex_wait_configuration(), parent=subject)
         child_kind = ('configure', 'message')[i]
         fields = dict(session='', key=f'child-{i}', configuration=child)
         text = dict(state='value', value='child intake')
@@ -122,8 +119,8 @@ def exercise(mysql, ready, diagnostics, root):
 
     owner = next(session for session in sessions if (1 + sum(session.encode())) % 2 == 0)
     contested = 'contested-create'
-    reload_key = 'empty-reload-0'
-    assert all((1 + sum(key.encode())) % 2 == 1 for key in (contested, reload_key))
+    missing_key = 'missing-preset'
+    assert all((1 + sum(key.encode())) % 2 == 1 for key in (contested, missing_key))
     with contextlib.ExitStack() as clients:
         with park(mysql, 0):
             stop = clients.enter_context(request('session_stop', session=owner, key=contested))
@@ -131,11 +128,11 @@ def exercise(mysql, ready, diagnostics, root):
                                   'Stop holding the creation key')
             number = len(routes)
             creation = clients.enter_context(request('configure', session='', key=contested,
-                                                     configuration=h2_fixture.codex_wait_configuration(root)))
+                                                     configuration=h2_fixture.codex_wait_configuration()))
             diagnostics.wait('connection_request_configure', subject=str(number))
             for replayed in (False, True):
-                answer = call('configure', session='', key=reload_key, configuration={}, reload_skills=True)['answer']
-                assert answer['status'] == 'rejected' and answer['code'] == 'unknown_session', answer
+                answer = call('configure', session='', key=missing_key, configuration={}, preset='absent')['answer']
+                assert answer['status'] == 'rejected' and answer['code'] == 'unknown_preset', answer
                 assert answer['replayed'] is replayed, answer
             assert not diagnostics.matching('connection_resources_released', subject=str(number))
         head, body = h2_fixture.control.read_http_response(stop, timeout=6)
@@ -153,7 +150,6 @@ def main(url, client):
         interface = stack.enter_context(tempfile.TemporaryDirectory(dir='/var/tmp'))
         store = root / 'store'
         store.mkdir(mode=0o700)
-        (root / '.git').mkdir()
         mysql.create(rui)
         stack.callback(mysql.drop)
         env = dict(os.environ, RUI_LOOP_COST_MYSQL_URL=mysql.url)
@@ -165,7 +161,7 @@ def main(url, client):
             'providers.codex.endpoint=https://localhost:1/responses', '--set', 'providers.codex.unauthenticated=true'],
             env=env, timeout=30, observations='control_peers')
         stack.callback(host_process.stop_process, host, timeout=6)
-        exercise(mysql, ready, host_process.HostDiagnostics(host), root)
+        exercise(mysql, ready, host_process.HostDiagnostics(host))
         subprocess.run([rui, 'host', 'pause', '--store', store], env=env, check=True, timeout=10)
         assert host.wait(timeout=6) == 0
 

@@ -481,6 +481,25 @@ class LoadgenTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Go toolchain"):
             loop_cost.loadgen_choice({}, None)
 
+    def test_only_shell_users_get_agent_directories(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rows = [{'agent': 0, 'action': None}]
+        self.assertEqual(loop_cost.prepare_tools(root, rows), [])
+        self.assertEqual(list(root.iterdir()), [])
+        rows.extend({'agent': i, 'action': {'kind': kind}} for i, kind in enumerate(('read_transcript', 'shell', 'read')))
+        self.assertEqual(loop_cost.prepare_tools(root, rows), ['read_transcript', 'shell'])
+        self.assertFalse((root / 'agent-0').exists())
+        self.assertEqual(list((root / 'agent-1').iterdir()), [])
+        self.assertIn('Synthetic check', (root / 'agent-2/demo/SKILL.md').read_text())
+
+    def test_shell_setup_cannot_replace_a_planned_call(self):
+        setup = {'agent': 0, 'kind': 'shell_open', 'proof': 'verified'}
+        planned = [{'agent': 0, 'kind': kind} for kind in ('shell', 'read', None)]
+        self.assertEqual(loop_cost.workload_calls([setup, *planned], 4, 3), planned)
+        for calls in (planned, [setup, *planned[:-1]], [setup, setup, *planned], [dict(setup, proof='none'), *planned]):
+            with self.assertRaises(AssertionError):
+                loop_cost.workload_calls(calls, len(calls), 3)
+
     def test_fixed_plan_gives_every_agent_every_turn_call_without_a_window(self):
         header, rows = loop_cost.fixed_plan(2, 2, "bench")
         self.assertEqual({key: header[key] for key in ("mode", "warmup_ns", "window_ns", "cutoff_reply_bytes")},

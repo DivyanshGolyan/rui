@@ -30,7 +30,7 @@ MINIMUM_FORMAT = min(migration_steps(format_source(ROOT)))
 
 
 KEPT = "Saved work and sign-in were kept."
-NEXT = "Next: run rui in your project directory. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation)."
+NEXT = "Next: run rui. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation)."
 ADDED = "Added ~/.local/bin to your PATH in ~/.zshrc. Open a new terminal to use it."
 PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
 FISH_PATH_LINE = 'fish_add_path --path --move "$HOME/.local/bin"'

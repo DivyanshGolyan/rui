@@ -558,7 +558,7 @@ def main(ci):
     host = launch(frame(dict(good, presets={"review": preset})))
     wait_for_host(sock, store, host)
     create = {"version": WIRE, "kind": "configure", "store": str(store), "key": "preset:create",
-              "session": "", "preset": "review", "configuration": {"label": None, "workspace": str(root)}}
+              "session": "", "preset": "review", "configuration": {"label": None}}
     created = post(sock, "configure", create)
     assert created["answer"]["status"] == "accepted", created
     session = created["answer"]["session"]
@@ -566,7 +566,7 @@ def main(ci):
     assert replayed["answer"]["replayed"] is True and replayed["answer"]["session"] == session, replayed
     saved = post(sock, "inspect-session", {"version": WIRE, "kind": "inspect_session", "store": str(store), "session": session})["session"]
     assert saved["model"] == preset["model"] and saved["tools"] == [] and saved["label"] is None, saved
-    assert saved["workspace"] == str(root), saved
+    assert "workspace" not in saved, saved
     assert saved["compaction_trigger_override"] == "100000", saved
     assert saved["reasoning_effort"] == "low" and saved["reasoning_effort_override"] == "low", saved
     unknown = post(sock, "configure", dict(create, key="preset:unknown", preset="missing"))
@@ -579,7 +579,7 @@ def main(ci):
     preset_creation(RUI, root / "cli-presets", good["store"], os.environ)
     empty_creation(RUI, root / "empty-creation", good["store"], os.environ)
 
-    for sparse in ({name: value for name, value in preset.items() if name != "effort"}, dict(preset, tools=["bash"])):
+    for sparse in ({name: value for name, value in preset.items() if name != "effort"}, dict(preset, tools=["shell"])):
         accepted = launch(frame(dict(good, presets={"review": sparse})))
         wait_for_host(sock, store, accepted)
         host_process.close_stdin(accepted)
@@ -608,7 +608,7 @@ def main(ci):
         assert message in refused["message"], refused
 
     docs = mcp_server(["search"])
-    clash = mcp_server(["bash"])
+    clash = mcp_server(["shell"])
     mcp_root = root / "mcp"
     mcp_root.mkdir(mode=0o700)
     base = dict(good, store={"sqlite": {"dir": str(root / "store5")}}, interface=dict(good["interface"], dir=str(mcp_root)))
@@ -621,7 +621,7 @@ def main(ci):
     host_process.close_stdin(colliding)
     assert colliding.wait(timeout=30) == 0, output(colliding)
     names = offered_tool_names(base["store"]["sqlite"]["dir"])
-    assert {"bash", "clash__bash", "search"} <= names, sorted(names)
+    assert {"shell", "clash__shell", "search"} <= names, sorted(names)
     docs.shutdown()
     docs.server_close()
     host = launch(frame(dict(base, tools={"mcp": dict([mcp_entry("docs", docs)])})))

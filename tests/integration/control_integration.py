@@ -19,7 +19,7 @@ import time
 
 import host_process
 from host_process import HeldReplies, STORE_SCHEMA, HostDiagnostics, PeerCensus, PauseGate, ReleaseGate, TestHTTPServer, canonical_fixture_root, hold, is_peer_disconnect, preserve_failure_metadata, retain_failure_state, stop_process, wait_for, wait_for_execution_release
-from control_fixture import RUI, StreamingEndpoint, assert_intake_progress, command, configure, environment_header, inspect_execution, message, observe, open_partial, raw_request, read_http_response, start_host, stop_session, successful_sse
+from control_fixture import RUI, StreamingEndpoint, assert_intake_progress, command, configure, inspect_execution, message, observe, open_partial, raw_request, read_http_response, start_host, stop_session, successful_sse
 import io
 import contextlib
 from types import SimpleNamespace
@@ -201,7 +201,6 @@ def prepare_raw_request(socket_path, route, body):
         f"POST {route} HTTP/1.1\r\n".encode()
         + b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(body)}\r\n".encode()
-        + environment_header(route)
         + b"X-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n"
         + body
     )

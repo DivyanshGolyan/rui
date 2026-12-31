@@ -16,15 +16,18 @@ with tempfile.TemporaryDirectory(prefix="rui-current-facts-") as temporary:
         session = fixture.configure(state, store, "configuration", None, "gpt-6-sol")
         unknown = "000000" if session != "000000" else "zzzzzz"
         original = fixture.command("session", "inspect", "--store", store, "--session", session)
+        assert "workspace" not in original["session"], original
         missing = fixture.command("session", "inspect", "--store", store, "--session", unknown)
         assert missing["session"] is None and missing["execution"]["reason"] == "session_not_found", missing
-        for change in ("extension", "binding", "profile", "missing-selection", "missing-peers", "invalid-tail"):
+        for change in ("extension", "workspace", "binding", "profile", "missing-selection", "missing-peers", "invalid-tail"):
             def rewrite(response):
                 head, body = response.split(b"\r\n\r\n", 1)
                 value = json.loads(body)
                 assert value["session"] == original["session"], value
                 if change == "extension":
                     value["extension"] = {"large": "x" * 20000}
+                elif change == "workspace":
+                    value["session"]["workspace"] = "/legacy"
                 elif change == "binding":
                     value["session"]["reference"] = unknown
                 elif change == "profile":
@@ -47,6 +50,7 @@ with tempfile.TemporaryDirectory(prefix="rui-current-facts-") as temporary:
                 proxy.close()
         full = fixture.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
         assert full["profile"] == "full" and full["full"]["session_revisions"], full
+        assert all("workspace" not in revision for revision in full["full"]["session_revisions"]), full
     finally:
         fixture.stop_host(host)
-print("Current producer/consumer: exact metadata, explicit unconfigured, six pre-output refusals including an unknown member; Full unchanged")
+print("Current and Full omit workspace, unconfigured is explicit and seven malformed replies fail before output")

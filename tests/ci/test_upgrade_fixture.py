@@ -259,7 +259,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         self.observe(footer)
         self.assertEqual(self.case.json.call_args_list, [
             call("session", "inspect", "--store", self.case.store, "--session", self.session),
-            call("session", "list", "--store", self.case.store, "--all")])
+            call("session", "list", "--store", self.case.store)])
         for field, value in (("session", {"reference": "wrong1", "model": "gpt-6-luna"}),
                              ("selected_message", "message1"), ("recent_messages", [{"message": "message1"}])):
             report = {**self.report, field: value}
@@ -270,6 +270,13 @@ class UpgradeEmptyChatTest(unittest.TestCase):
             with self.subTest(sessions=sessions), self.assertRaises(AssertionError):
                 self.observe(footer, listing={"sessions": sessions})
 
+
+    def test_empty_chat_rejects_a_session_directory_in_either_read(self):
+        row = {"reference": self.session, "model": "gpt-6-luna", "workspace": "/old"}
+        with self.assertRaises(AssertionError):
+            self.observe("", report={**self.report, "session": row})
+        with self.assertRaises(AssertionError):
+            self.observe("", listing={"sessions": [row]})
 
     def hidden(self, frame, *, report=None, listing=None):
         self.case.json.side_effect = [copy.deepcopy(self.report if report is None else report),
@@ -332,7 +339,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         self.hidden(frame)
         self.assertEqual(self.case.json.call_args_list, [
             call("session", "inspect", "--store", self.case.store, "--session", self.session),
-            call("session", "list", "--store", self.case.store, "--all")])
+            call("session", "list", "--store", self.case.store)])
         for field, value in (("session", {"reference": "wrong1", "model": "gpt-6-luna"}),
                              ("selected_message", "message1"), ("recent_messages", [{"message": "message1"}])):
             with self.subTest(field=field), self.assertRaises(AssertionError):

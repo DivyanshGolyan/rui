@@ -21,14 +21,17 @@ fixture.RUI = RUI
 
 
 def assert_continuation(endpoint, name, result, stdin="x"):
-    assert len(endpoint.requests) == 2, endpoint.requests
-    first, continuation = map(json.loads, endpoint.requests)
+    assert len(endpoint.requests) == 3, endpoint.requests
+    first, opened, continuation = map(json.loads, endpoint.requests)
     assert [item["content"][0]["text"] for item in first["input"] if item.get("role") == "user"] == ["run"]
     calls = [item for item in continuation["input"] if item.get("type") == "function_call"]
-    assert len(calls) == 1 and calls[0]["call_id"] == f"{name}-call", calls
-    assert json.loads(calls[0]["arguments"])["stdin"] == stdin, "recovery changed the canonical input"
+    assert [call["call_id"] for call in calls] == [f"{name}-open", f"{name}-call"], calls
+    run = json.loads(calls[1]["arguments"])
+    assert run["operation"] == "run" and run["id"] == fixture.shell_id(opened, f"{name}-open"), calls
+    assert run["stdin"] == stdin, "recovery changed the canonical input"
     outputs = [item for item in continuation["input"] if item.get("type") == "function_call_output"]
-    assert outputs == [{"type": "function_call_output", "call_id": f"{name}-call", "output": result}], outputs
+    setup, = [item for item in opened["input"] if item.get("type") == "function_call_output"]
+    assert outputs == [setup, {"type": "function_call_output", "call_id": f"{name}-call", "output": result}], outputs
     assert [item["content"][0]["text"] for item in continuation["input"] if item.get("role") == "user"] == ["run"]
 
 
@@ -57,7 +60,7 @@ def prove_failed_recovery_setup(state):
 
 def prove_lost_bash_permit_becomes_indeterminate(state):
     with bash.RecoveryCase(state, "attempt-before-launch", "action.attempt_committed") as case:
-        case.pause.wait(action=1)
+        case.pause.wait(action=2)
         crash = case.crash()
         assert crash["returncode"] == -signal.SIGKILL and not case.marker.exists(), crash
         case.restart()
@@ -70,7 +73,7 @@ def prove_lost_bash_permit_becomes_indeterminate(state):
 
 def prove_effect_without_result_becomes_indeterminate(state):
     with bash.RecoveryCase(state, "effect-before-result", "action.result_ready") as case:
-        case.pause.wait(action=1)
+        case.pause.wait(action=2)
         assert case.marker.read_text() == "x"
         crash = case.crash()
         assert crash["returncode"] == -signal.SIGKILL, crash
@@ -90,8 +93,9 @@ def prove_effect_without_result_becomes_indeterminate(state):
                 assert "Model" in info and "Allowed tools" in info, info
                 report = json.loads(human.run(home, "session", "inspect", "--store", case.store,
                                              "--session", case.session, "--profile", "full"))
-                action, = report["full"]["actions"]
-                assert action["action"] == "1" and action["resolution"] == "indeterminate", action
+                setup, action = report["full"]["actions"]
+                assert setup["action"] == "1" and setup["resolution"] == "succeeded", setup
+                assert action["action"] == "2" and action["resolution"] == "indeterminate", action
                 assert action["result"]["text"] == result, action
                 assert bash.resolution(case.store, case.session) == "indeterminate"
                 human.terminal_step(master, "\x03", "Your chats keep working while you are away.")
@@ -105,7 +109,7 @@ def prove_effect_without_result_becomes_indeterminate(state):
 
 def prove_committed_bash_result_survives_restart(state):
     with bash.RecoveryCase(state, "result-after-commit", "action.result_committed") as case:
-        case.pause.wait(action=1)
+        case.pause.wait(action=2)
         original_result = bash.result_text(case.store, case.session)
         assert case.marker.read_text() == "x" and bash.resolution(case.store, case.session) == "succeeded"
         crash = case.crash()

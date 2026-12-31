@@ -22,7 +22,7 @@ session_id() {
     python3 -c 'import json, sys; reply=json.load(sys.stdin); identity=reply["answer"]["session"]; assert reply["answer"]["status"] == "accepted", reply; assert len(identity) == 6 and all(c in "0123456789abcdefghjkmnpqrstvwxyz" for c in identity), reply; assert reply["context"]["session"] == identity, reply; print(identity)'
 }
 session_refs() {
-    "$rui" session list --store "$store" --all | python3 -c 'import json, sys; print(json.dumps(sorted(row["reference"] for row in json.load(sys.stdin)["sessions"])))'
+    "$rui" session list --store "$store" | python3 -c 'import json, sys; print(json.dumps(sorted(row["reference"] for row in json.load(sys.stdin)["sessions"])))'
 }
 
 ready_socket() {
@@ -42,8 +42,8 @@ from host_process import WIRE_VERSION, readiness_fields
 from product_defaults import compaction_trigger
 binary, store, ready, key, record, encoded, *drop = sys.argv[1:]
 values = json.loads(encoded)
-fields = {'workspace': 'workspace', 'connection': 'connection', 'model': 'model', 'instructions': 'instructions', 'tools': 'tools', 'permission_mode': 'permissionMode', 'output_schema': 'outputSchema'}
-configuration = {spec: values[name] for name, spec in fields.items() if name in values}
+fields = {'connection': 'connection', 'model': 'model', 'instructions': 'instructions', 'tools': 'tools', 'permission_mode': 'permissionMode', 'output_schema': 'outputSchema'}
+configuration = {fields[name]: value for name, value in values.items()}
 # Complete creation before exercising domain rejections.
 configuration.setdefault('tools', [])
 configuration.setdefault('permissionMode', 'bypass')
@@ -181,7 +181,7 @@ require_test() {
 }
 
 fresh_defaults_case() {
-    created=$($rui session configure --store "$store" --record "$records/rejected-create.json" --key rejected-create --workspace "$root" --connection codex --model gpt-6-sol)
+    created=$($rui session configure --store "$store" --record "$records/rejected-create.json" --key rejected-create --connection codex --model gpt-6-sol)
     contains "$created" '"status":"accepted"'
     rejected_session=$(printf '%s' "$created" | session_id)
     defaults=$($rui session inspect --store "$store" --session "$rejected_session")
@@ -201,14 +201,14 @@ if [ "$mode" = fresh-defaults ]; then
     exit 0
 fi
 
-capture_session=$(PYTHONPATH="$root/tests/integration" python3 - "$rui" "$store" "$records" "$root" <<'PYCAPTURE'
+capture_session=$(PYTHONPATH="$root/tests/integration" python3 - "$rui" "$store" "$records" <<'PYCAPTURE'
 import json, pathlib, subprocess, sys, time
 from host_process import close_stdin
-binary, store, records, workspace = sys.argv[1:]
+binary, store, records = sys.argv[1:]
 record = pathlib.Path(records) / 'capture-recovery.json'
 args = [binary, 'session', 'configure', '--store', store, '--record', str(record),
         '--key', 'capture-recovery',
-        '--workspace', workspace, '--connection', 'codex', '--model', 'gpt-6-sol', '--instructions', '-']
+        '--connection', 'codex', '--model', 'gpt-6-sol', '--instructions', '-']
 writer = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 try:
     writer.stdin.write(b'x' * 8192)
@@ -305,12 +305,12 @@ while ! grep -q '^ready ' "$drain_ready"; do
     sleep 0.01
 done
 drain_socket=$(ready_socket "$drain_ready")
-PYTHONPATH="$root/tests/integration" python3 - "$rui" "$drain_socket" "$drain_store" "$root" "$state" <<'PY'
+PYTHONPATH="$root/tests/integration" python3 - "$rui" "$drain_socket" "$drain_store" "$state" <<'PY'
 import json, os, pathlib, socket, subprocess, sys, time
 import os_semantics
 from host_process import WIRE_VERSION, is_peer_disconnect, preserve_failure_metadata, stop_process
 from product_defaults import compaction_trigger
-rui, socket_path, store, workspace, state = sys.argv[1:]
+rui, socket_path, store, state = sys.argv[1:]
 state = pathlib.Path(state)
 body = json.dumps({
     "version": WIRE_VERSION,
@@ -319,7 +319,7 @@ body = json.dumps({
     "key": "draining-request",
     "session": "",
     "configuration": {
-        "workspace": workspace, "connection": "codex", "model": "gpt-6-sol", "tools": ["bash"],
+        "connection": "codex", "model": "gpt-6-sol", "tools": ["shell"],
         "permissionMode": "bypass", "compactAt": compaction_trigger("codex", "gpt-6-sol"), "effort": "medium",
     },
 }, separators=(",", ":")).encode()
@@ -445,10 +445,10 @@ fi
 unknown_session=$($rui session inspect --store "$store" --session "$unknown_id")
 contains "$unknown_session" '"session":null'
 require_test 'unknown Message creates no Session' "$(session_refs)" = "$known_refs"
-unknown_configure=$(not_accepted "$rui" session configure --store "$store" --record "$records/unknown-configure.json" --key unknown-configure --session "$unknown_id" --workspace "$root" --connection codex --model gpt-6-sol)
+unknown_configure=$(not_accepted "$rui" session configure --store "$store" --record "$records/unknown-configure.json" --key unknown-configure --session "$unknown_id" --connection codex --model gpt-6-sol)
 contains "$unknown_configure" '"code":"unknown_session"'
 require_test 'unknown Configure creates no Session' "$(session_refs)" = "$known_refs"
-unknown_created=$($rui session configure --store "$store" --record "$records/unknown-created.json" --key unknown-created --workspace "$root" --connection codex --model gpt-6-sol)
+unknown_created=$($rui session configure --store "$store" --record "$records/unknown-created.json" --key unknown-created --connection codex --model gpt-6-sol)
 contains "$unknown_created" '"status":"accepted"'
 other_session=$(printf '%s' "$unknown_created" | session_id)
 stop_host
@@ -465,7 +465,7 @@ contains "$unknown_configure_replay" '"code":"unknown_session"'
 contains "$unknown_configure_replay" '"replayed":true'
 
 before_incomplete=$(session_refs)
-incomplete_configuration=$(python3 -c 'import json, sys; print(json.dumps({"workspace": sys.argv[1], "connection": "codex", "model": ""}))' "$root")
+incomplete_configuration='{"connection":"codex","model":""}'
 wire_configure incomplete-key "$records/incomplete.json" "$incomplete_configuration" after-commit >"$state/drop.out" 2>"$state/drop.err"
 require_test 'rejected creation creates no Session' "$(session_refs)" = "$before_incomplete"
 fresh_defaults_case
@@ -477,10 +477,10 @@ contains "$rejected" '"code":"invalid_model"'
 before_provider=$(session_refs)
 printf 'rejected instructions' >"$state/rejected-instructions.txt"
 printf '{"type":"object"}' >"$state/rejected-schema.json"
-unknown_configuration=$(python3 - "$root" "$state/rejected-instructions.txt" "$state/rejected-schema.json" <<'PY'
+unknown_configuration=$(python3 - "$state/rejected-instructions.txt" "$state/rejected-schema.json" <<'PY'
 import json, pathlib, sys
-print(json.dumps({'workspace': sys.argv[1], 'connection': 'anthropic', 'model': 'gpt-6-sol',
-    'instructions': pathlib.Path(sys.argv[2]).read_text(), 'output_schema': json.loads(pathlib.Path(sys.argv[3]).read_text()), 'tools': []}))
+print(json.dumps({'connection': 'anthropic', 'model': 'gpt-6-sol',
+    'instructions': pathlib.Path(sys.argv[1]).read_text(), 'output_schema': json.loads(pathlib.Path(sys.argv[2]).read_text()), 'tools': []}))
 PY
 )
 unknown_provider=$(not_accepted wire_configure unknown-provider "$records/unknown-provider.json" "$unknown_configuration")
@@ -488,14 +488,14 @@ contains "$unknown_provider" '"code":"connection_unserved"'
 require_test 'rejected providers create no Session' "$(session_refs)" = "$before_provider"
 require_test 'rejected provider releases all request scratch' -z "$(find "$store/scratch" -name 'request-*.tmp' -print)"
 
-PYTHONPATH="$root/tests/integration" python3 - "$rui" "$store" "$records" "$root" <<'PYCOMPACTION'
+PYTHONPATH="$root/tests/integration" python3 - "$rui" "$store" "$records" <<'PYCOMPACTION'
 import json
 import pathlib
 import subprocess
 import sys
 from product_defaults import compaction_trigger, trigger_differs_model
 
-binary, store, records, workspace = sys.argv[1:]
+binary, store, records = sys.argv[1:]
 model = trigger_differs_model("codex", "openai")
 old = str(compaction_trigger("codex", model))
 new = str(compaction_trigger("openai", model))
@@ -512,7 +512,7 @@ def saved(session):
 
 for name, choice in (("default", None), ("equal", old), ("different", "12345")):
     args = [] if choice is None else ["--compaction-trigger", choice]
-    created = configure("switch-" + name, "--workspace", workspace, "--connection", "codex", "--model", model, "--tools", "none", *args)
+    created = configure("switch-" + name, "--connection", "codex", "--model", model, "--tools", "none", *args)
     session = created["answer"]["session"]
     assert saved(session)["compaction_trigger"] == (choice or old)
     moved = configure("move-" + name, "--session", session, "--connection", "openai")
@@ -545,7 +545,7 @@ for provider in ("codex", "chatgpt"):
         for explicit in (False, True):
             key = f"plan-{provider}-{start}-{explicit}"
             args = ["--compaction-trigger", before] if explicit else []
-            created = configure(key, "--workspace", workspace, "--connection", provider, "--model", start, "--tools", "none", *args)
+            created = configure(key, "--connection", provider, "--model", start, "--tools", "none", *args)
             session = created["answer"]["session"]
             assert saved(session)["compaction_trigger"] == before
             configure(key + "-move", "--session", session, "--model", target)
@@ -556,7 +556,7 @@ for provider in ("codex", "chatgpt"):
             configure(key + "-return", "--session", session, "--model", start)
             assert saved(session)["compaction_trigger"] == before
 
-model_created = configure("model-different-default", "--workspace", workspace, "--connection", "openai", "--model", "gpt-6.1-sol", "--tools", "none")
+model_created = configure("model-different-default", "--connection", "openai", "--model", "gpt-6.1-sol", "--tools", "none")
 model_session = model_created["answer"]["session"]
 model_old = str(compaction_trigger("openai", "gpt-6.1-sol"))
 assert model_old != new
@@ -567,20 +567,20 @@ assert model_after["model"] == model
 assert model_after["compaction_trigger"] == model_old
 PYCOMPACTION
 
-binding=$($rui session configure --store "$store" --record "$records/binding.json" --key binding --workspace "$root" --connection codex --model gpt-6-sol)
+binding=$($rui session configure --store "$store" --record "$records/binding.json" --key binding --connection codex --model gpt-6-sol)
 contains "$binding" '"revision":"1"'
 binding_session=$(printf '%s' "$binding" | session_id)
 equal_binding=$($rui session configure --store "$store" --record "$records/equal-binding.json" --key equal-binding --session "$binding_session" --connection codex --model gpt-6-sol --tools none)
 contains "$equal_binding" '"revision":"2"'
 omitted_binding=$($rui session configure --store "$store" --record "$records/omitted-binding.json" --key omitted-binding --session "$binding_session" --permission-mode bypass)
 contains "$omitted_binding" '"revision":"3"'
-mixed_model=$("$rui" session configure --store "$store" --record "$records/mixed-model.json" --key mixed-model --session "$binding_session" --model gpt-6.1-sol --tools bash --permission-mode ask)
+mixed_model=$("$rui" session configure --store "$store" --record "$records/mixed-model.json" --key mixed-model --session "$binding_session" --model gpt-6.1-sol --tools shell --permission-mode ask)
 contains "$mixed_model" '"revision":"4"'
 binding_current=$($rui session inspect --store "$store" --session "$binding_session" --profile current)
 contains "$binding_current" '"connection":"codex"'
 contains "$binding_current" '"model":"gpt-6.1-sol"'
 contains "$binding_current" '"revision":"4"'
-contains "$binding_current" '"tools":["bash"]'
+contains "$binding_current" '"tools":["shell"]'
 contains "$binding_current" '"permission_mode":"ask"'
 stop_host
 start_host
@@ -592,15 +592,15 @@ contains "$binding_full" '"connection":"codex"'
 contains "$binding_full" '"model":"gpt-6.1-sol"'
 contains "$binding_full" '"revision":"4"'
 printf '%s' "$binding_full" | python3 -c 'import json,sys; rows=json.load(sys.stdin)["full"]["session_revisions"]; assert len(rows)==4; assert all(r["connection"]=="codex" for r in rows); assert [r["model"] for r in rows]==["gpt-6-sol"]*3+["gpt-6.1-sol"]'
-restarted_model=$("$rui" session configure --store "$store" --record "$records/restarted-model.json" --key restarted-model --session "$binding_session" --model gpt-6-sol --tools bash)
+restarted_model=$("$rui" session configure --store "$store" --record "$records/restarted-model.json" --key restarted-model --session "$binding_session" --model gpt-6-sol --tools shell)
 contains "$restarted_model" '"revision":"5"'
 binding_rechecked=$($rui session inspect --store "$store" --session "$binding_session" --profile current)
 contains "$binding_rechecked" '"revision":"5"'
-contains "$binding_rechecked" '"tools":["bash"]'
+contains "$binding_rechecked" '"tools":["shell"]'
 
 printf 'initial instructions\n' >"$state/instructions.txt"
 printf '{"type":"object"}\n' >"$state/schema.json"
-if "$rui" session configure --store "$store" --record "$records/first.json" --key first-key --workspace "$root" --connection codex --model gpt-6-sol --instructions - --output-schema "$state/schema.json" --test-drop-reply after-commit <"$state/instructions.txt" >"$state/drop.out" 2>"$state/drop.err"; then
+if "$rui" session configure --store "$store" --record "$records/first.json" --key first-key --connection codex --model gpt-6-sol --instructions - --output-schema "$state/schema.json" --test-drop-reply after-commit <"$state/instructions.txt" >"$state/drop.out" 2>"$state/drop.err"; then
     echo "lost acceptance unexpectedly produced a complete reply" >&2
     exit 1
 fi
@@ -636,14 +636,14 @@ contains "$current" '"permission_mode":"bypass"'
 contains "$current" '"instructions":{"type":"text","bytes":"0"'
 contains "$current" '"output_schema":null'
 
-changed=$(not_accepted "$rui" session configure --store "$store" --record "$records/changed.json" --key first-key --workspace "$root" --connection codex --model gpt-6-astra)
+changed=$(not_accepted "$rui" session configure --store "$store" --record "$records/changed.json" --key first-key --connection codex --model gpt-6-astra)
 contains "$changed" '"status":"conflict"'
-retargeted=$(not_accepted "$rui" session configure --store "$store" --record "$records/retargeted.json" --key first-key --session "$rejected_session" --workspace "$root" --connection codex --model gpt-6-sol)
+retargeted=$(not_accepted "$rui" session configure --store "$store" --record "$records/retargeted.json" --key first-key --session "$rejected_session" --connection codex --model gpt-6-sol)
 contains "$retargeted" '"status":"conflict"'
 changed_kind=$(not_accepted "$rui" session send --store "$store" --session "$main_session" --record "$records/changed-kind.json" --key first-key <"$state/message.txt")
 contains "$changed_kind" '"status":"conflict"'
 
-if "$rui" session configure --store "$store" --record "$records/before.json" --key before-key --workspace "$root" --connection codex --model gpt-6-sol --test-drop-reply before-admission >"$state/drop.out" 2>"$state/drop.err"; then
+if "$rui" session configure --store "$store" --record "$records/before.json" --key before-key --connection codex --model gpt-6-sol --test-drop-reply before-admission >"$state/drop.out" 2>"$state/drop.err"; then
     echo "pre-admission disconnect unexpectedly produced a complete reply" >&2
     exit 1
 fi
@@ -677,7 +677,6 @@ client.sendall(
      "Host: local\r\n"
      "Content-Type: application/json\r\n"
      f"Content-Length: {len(body) + 20}\r\n"
-     "X-Rui-Environment-Bytes: 0\r\n"
      f"X-Rui-Wire-Version: {WIRE_VERSION}\r\n\r\n").encode()
 )
 client.sendall(body)
@@ -812,7 +811,7 @@ done
 
 stop_host
 start_host --fault before-commit
-if "$rui" session configure --store "$store" --record "$records/commit-fault.json" --key commit-fault --workspace "$root" --connection codex --model gpt-6-sol >"$state/fault.out" 2>"$state/fault.err"; then
+if "$rui" session configure --store "$store" --record "$records/commit-fault.json" --key commit-fault --connection codex --model gpt-6-sol >"$state/fault.out" 2>"$state/fault.err"; then
     echo "injected commit failure returned success" >&2
     exit 1
 fi
@@ -827,7 +826,7 @@ commit_session=$(printf '%s' "$commit_retry" | session_id)
 stop_host
 start_host --fault content-read
 printf 'faulted content' >"$state/fault-content.txt"
-if "$rui" session configure --store "$store" --record "$records/read-fault.json" --key read-fault --workspace "$root" --connection codex --model gpt-6-sol --instructions - <"$state/fault-content.txt" >"$state/fault.out" 2>"$state/fault.err"; then
+if "$rui" session configure --store "$store" --record "$records/read-fault.json" --key read-fault --connection codex --model gpt-6-sol --instructions - <"$state/fault-content.txt" >"$state/fault.out" 2>"$state/fault.err"; then
     echo "injected content read failure returned success" >&2
     exit 1
 fi
@@ -840,7 +839,7 @@ read_session=$(printf '%s' "$read_retry" | session_id)
 
 stop_host
 start_host --fault content-write
-if "$rui" session configure --store "$store" --record "$records/write-fault.json" --key write-fault --workspace "$root" --connection codex --model gpt-6-sol --instructions - <"$state/fault-content.txt" >"$state/fault.out" 2>"$state/fault.err"; then
+if "$rui" session configure --store "$store" --record "$records/write-fault.json" --key write-fault --connection codex --model gpt-6-sol --instructions - <"$state/fault-content.txt" >"$state/fault.out" 2>"$state/fault.err"; then
     echo "injected ingress write failure returned success" >&2
     exit 1
 fi
@@ -891,7 +890,7 @@ require_test 'restart preserves noncanonical request lookalike' -f "$store/scrat
 require_test 'restart preserves diagnostic file' -f "$store/scratch/diagnostic.log"
 require_test 'restart preserves unrelated file' -f "$store/scratch/unrelated.data"
 require_test 'restart preserves canonical Store' -f "$store/rui.sqlite3"
-recovered=$($rui session configure --store "$store" --record "$records/first-recovered.json" --key first-recovered --workspace "$root" --connection codex --model gpt-6-sol --instructions - <"$state/fault-content.txt")
+recovered=$($rui session configure --store "$store" --record "$records/first-recovered.json" --key first-recovered --connection codex --model gpt-6-sol --instructions - <"$state/fault-content.txt")
 contains "$recovered" '"status":"accepted"'
 recovered_session=$(printf '%s' "$recovered" | session_id)
 
@@ -913,11 +912,11 @@ require_test 'restart after wrong-type repair preserves unrelated file' -f "$sto
 require_test 'restart after wrong-type repair preserves canonical Store' -f "$store/rui.sqlite3"
 
 key128=$(python3 -c 'print("k" * 128)')
-bounded=$($rui session configure --store "$store" --record "$records/bounded.json" --key "$key128" --workspace "$root" --connection codex --model gpt-6-sol)
+bounded=$($rui session configure --store "$store" --record "$records/bounded.json" --key "$key128" --connection codex --model gpt-6-sol)
 contains "$bounded" '"status":"accepted"'
 bounded_session=$(printf '%s' "$bounded" | session_id)
 key129=$(python3 -c 'print("k" * 129)')
-if "$rui" session configure --store "$store" --record "$records/too-long.json" --key "$key129" --workspace "$root" --connection codex --model gpt-6-sol >"$state/bounds.out" 2>"$state/bounds.err"; then
+if "$rui" session configure --store "$store" --record "$records/too-long.json" --key "$key129" --connection codex --model gpt-6-sol >"$state/bounds.out" 2>"$state/bounds.err"; then
     echo "129-byte key was admitted" >&2
     exit 1
 fi
@@ -926,7 +925,7 @@ require_test 'oversized Configure key creates no request record' ! -e "$records/
 session128=$(python3 -c 'print("s" * 128)')
 for invalid_session in "$session128" direct/obsolete ABCDEF abcde abcdefg abcdei; do
     status=0
-    "$rui" session configure --store "$store" --record "$records/invalid-session.json" --key invalid-session --session "$invalid_session" --workspace "$root" --connection codex --model gpt-6-sol >"$state/bounds.out" 2>"$state/bounds.err" || status=$?
+    "$rui" session configure --store "$store" --record "$records/invalid-session.json" --key invalid-session --session "$invalid_session" --connection codex --model gpt-6-sol >"$state/bounds.out" 2>"$state/bounds.err" || status=$?
     if [ "$status" -ne 2 ]; then
         echo "expected invalid Session failure with exit 2, got $status: $invalid_session" >&2
         exit 1

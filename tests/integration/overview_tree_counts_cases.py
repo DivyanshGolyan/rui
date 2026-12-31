@@ -51,7 +51,7 @@ def cases():
         wait_state(w, root, "finished")
 
         def listing(*args):
-            return json.loads(w.run("session", "list", "--store", w.store, "--all", *args))
+            return json.loads(w.run("session", "list", "--store", w.store, *args))
 
         def tree():
             return listing()["sessions"]
@@ -64,6 +64,7 @@ def cases():
         send(w, root, "create sibling")
         rows = wait_for(tree, "the root, two children and grandchild", ready=lambda rows: len(rows) == 4)
         for entry in rows:
+            assert "workspace" not in entry, entry
             wait_state(w, entry["reference"], "finished")
         listed, = [entry for entry in listing()["sessions"] if entry["reference"] == root]
         assert listed["descendant_count"] == "3", listed

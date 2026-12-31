@@ -34,8 +34,8 @@ A_LABEL = "Lead: arithmetic check"
 B_LABEL = "Worker: multiply"
 
 
-def model_instructions(workspace, session):
-    return fixture.model_instructions(workspace, store=None, session=session, model="gpt-6-sol")
+def model_instructions(session):
+    return fixture.model_instructions(store=None, session=session, model="gpt-6-sol")
 
 
 def last_user(request):
@@ -66,9 +66,10 @@ def call_output(request, call_id):
     return any(item.get("type") == "function_call_output" and item.get("call_id") == call_id for item in request["input"])
 
 
-def bash_call(name, command, stdin=None):
-    arguments = {"cmd": command, "stdin": stdin, "timeout_ms": 20000, "description": f"Run {name} peer command"}
-    return fixture.sse_tool_calls(f"{name}-calls", [("bash", f"{name}-call", json.dumps(arguments, separators=(",", ":")))])
+def shell_call(name, identity, command, stdin=None):
+    call = fixture.shell_run(f"{name}-call", identity, command, stdin=stdin, timeout_ms=20000,
+                             description=f"Run {name} peer command")
+    return fixture.sse_tool_calls(f"{name}-calls", [call])
 
 
 def answer(name, text):
@@ -93,7 +94,6 @@ class PeerModel(TestHTTPServer):
 
     def respond(self, request):
         address = address_of(request)
-        outputs = tool_outputs(request)
         text = last_user_text(request)
         if address != self.a:
             self.b = address
@@ -107,22 +107,24 @@ class PeerModel(TestHTTPServer):
         if text.startswith("from peer/b: "):
             self.a_reply_received.set()
             return answer("a-final", "peer said 42.")
-        if outputs:
+        if call_output(request, "a-ask-call"):
             self.a_continued.set()
             return answer("a-wait", "waiting for peer/b")
         assert self.defaults_restored.wait(20), "conflicting HOME preference was not restored"
+        if not call_output(request, "a-open"):
+            return fixture.sse_tool_calls("a-setup", [fixture.shell_open("a-open", self.workspace)])
         message = ("Please compute 6*7.\n"
                    f"Parent ID: {address}\n"
                    "When done, send findings back to this parent with message_agent.")
-        return bash_call("a-ask", (
+        return shell_call("a-ask", fixture.shell_id(request, "a-open"), (
             "env | sed '/^RUI_SENDER_HANDLE=/d' > a-env.txt; command -v rui > a-which.txt; "
             f"printf %s 'plain caller elsewhere' | rui session send --store {shlex.quote(str(self.foreign_store))} --session {self.external_session} "
             f"--record {shlex.quote(str(self.workspace.parent / 'conflicting-store.json'))} --key conflicting-store "
             "> conflicting-store.out 2> conflicting-store.err || exit 91; "
             f'rui session configure --store "$RUI_STORE" --session "$RUI_ADDRESS" --label {shlex.quote(A_LABEL)} '
             "> a-label.out 2> a-label.err || exit 89; "
-            f"rui session start --workspace {shlex.quote(str(self.workspace))} --label {shlex.quote(B_LABEL)} "
-            "--connection codex --model gpt-6-sol --tools bash,message_agent --permission-mode bypass > b-start.json 2> b-send.err; "
+            f"rui session start --label {shlex.quote(B_LABEL)} "
+            "--connection codex --model gpt-6-sol --tools shell,message_agent --permission-mode bypass > b-start.json 2> b-send.err; "
             "status=$?; cat b-start.json; exit $status"
         ), stdin=message)
 
@@ -166,7 +168,7 @@ def allocated(response):
 
 def main():
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-peer."))
-    host = foreign_host = endpoint = workspace = None
+    host = foreign_host = endpoint = None
     try:
         installed = state / "opt rui" / "bin" / "rui"
         installed.parent.mkdir(parents=True)
@@ -205,20 +207,20 @@ def main():
         foreign_host, _ = start_ready_process([installed, "host", "serve", "--store", foreign_store],
             env={"PATH": os.environ["PATH"], "HOME": str(home)}, required_fields={"execution": "unavailable"})
         external_session = allocated(run(installed, "session", "configure", "--store", foreign_store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol", home=home))
-        foreign_listing = run(installed, "session", "list", "--store", foreign_store, "--all", home=home)
+            "--connection", "codex", "--model", "gpt-6-sol", home=home))
+        foreign_listing = run(installed, "session", "list", "--store", foreign_store, home=home)
         invalid_selectors = [("--session", value, (b"[invalid_session_reference]",)) for value in
                              ('peer/a "quoted" \\ 雪', 'ABC123', 'k7m2qi', 'rui/k7m2qx')]
         invalid_selectors.append(("--session-hex", 'peer/nul\x00雪'.encode().hex(),
                                   (b"rui session configure: --session-hex: ", b" Nothing was captured or sent. [option_unknown]\n")))
         for flag, invalid, diagnostic in invalid_selectors:
             rejected = subprocess.run([str(installed), "session", "configure", "--store", str(foreign_store),
-                flag, invalid, "--workspace", str(workspace),
+                flag, invalid,
                 "--connection", "codex", "--model", "gpt-6-sol", "--record", str(refused_record), "--key", "invalid-config"],
                 env={"PATH": os.environ["PATH"], "HOME": str(home)}, capture_output=True, timeout=15)
             assert rejected.returncode == 2 and all(part in rejected.stderr for part in diagnostic), rejected
             assert rejected.stdout == b"" and not refused_record.exists(), rejected
-            assert run(installed, "session", "list", "--store", foreign_store, "--all", home=home) == foreign_listing
+            assert run(installed, "session", "list", "--store", foreign_store, home=home) == foreign_listing
         external = run(installed, "session", "send", "--store", foreign_store, "--session", external_session,
             input="genuine external send", home=home)
         assert external["answer"]["status"] == "accepted" and external["context"]["session"] == external_session, external
@@ -237,12 +239,13 @@ def main():
             env=host_env, required_fields={"execution": "enabled"},
         )
         instance = run(installed, "host", "status", "--store", store, home=home)["instance"]
-        session_a = allocated(run(installed, "session", "configure", "--store", store, "--workspace", workspace,
-            "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "bypass", home=home))
+        session_a = allocated(run(installed, "session", "configure", "--store", store,
+            "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell", "--permission-mode", "bypass", home=home))
         endpoint.a = session_a
         run(installed, "defaults", "configure", "--store", store, home=home)
         ask = subprocess.run([str(installed), "session", "send", "--store", str(store), "--session", session_a], input="Ask peer/b for 6*7.",
-                             text=True, capture_output=True, timeout=15, env={"PATH": os.environ["PATH"], "HOME": str(home)})
+                             text=True, capture_output=True, timeout=15,
+                             env={"PATH": str(state / "caller-path"), "HOME": str(home), "PEER_CALLER_ONLY": "private"})
         assert ask.returncode == 0, ask
         ask_key = json.loads(ask.stdout)["context"]["key"]
         run(installed, "defaults", "configure", "--store", unrelated_store, home=home)
@@ -256,7 +259,9 @@ def main():
         assert endpoint.a_continued.is_set() and not endpoint.a_reply_received.is_set()
         b_held = run(installed, "session", "inspect", "--store", store, "--session", session_b, home=home)
         assert b_held["work"]["state"]["kind"] != "finished", b_held
-        settled = run(installed, "session", "inspect", "--store", store, "--session", session_a, "--profile", "full", home=home)["full"]["actions"][0]
+        actions = run(installed, "session", "inspect", "--store", store, "--session", session_a, "--profile", "full", home=home)["full"]["actions"]
+        opened, settled = sorted(actions, key=lambda action: int(action["action"]))
+        assert opened["resolution"] == "succeeded" and json.loads(opened["result"]["text"])["directory"] == str(workspace), opened
         assert settled["resolution"] == "succeeded" and settled["result"]["text"].startswith("Bash succeeded. Exit code: 0.\n"), settled
         elsewhere = json.loads((workspace / "conflicting-store.out").read_text())
         assert elsewhere["answer"]["status"] == "accepted", elsewhere
@@ -275,8 +280,10 @@ def main():
         assert receipt["answer"]["replayed"] is True, receipt
 
         a_requests = [request for request in endpoint.requests if address_of(request) == session_a]
-        assert all(address_of(request) == session_a for request in a_requests)
-        assert fixture.request_system_prompt(a_requests[0]) == model_instructions(workspace, session_a)
+        assert len(a_requests) == 3, a_requests
+        assert all(fixture.request_system_prompt(request) == model_instructions(session_a) for request in a_requests)
+        assert tool_outputs(a_requests[1]) == [opened["result"]["text"]], a_requests[1]
+        assert tool_outputs(a_requests[2]) == [opened["result"]["text"], settled["result"]["text"]], a_requests[2]
         b_first = next(request for request in endpoint.requests if address_of(request) == session_b)
         assert address_of(b_first) == session_b
         assert sender_of(b_first) is None
@@ -292,7 +299,11 @@ def main():
         assert silent["observation"]["status"] == "accepted", silent
 
         environment = dict(line.split("=", 1) for line in (workspace / "a-env.txt").read_text().splitlines() if "=" in line)
-        assert environment["PATH"] == f"{installed.parent}:{os.environ['PATH']}", environment
+        system_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        if os_semantics.DARWIN:
+            paths = subprocess.check_output(["/usr/libexec/path_helper", "-s"], env={}, text=True, timeout=10)
+            system_path = shlex.split(paths)[0].removeprefix("PATH=").removesuffix(";")
+        assert environment["PATH"] == f"{installed.parent}:{system_path}", environment
         assert environment["HOME"] == str(home), environment
         assert environment["RUI_ADDRESS"] == session_a and environment["RUI_STORE"] == canonical_store, environment
         assert set(environment) <= {"PATH", "HOME", "RUI_ADDRESS", "RUI_STORE", "PWD", "OLDPWD", "SHLVL", "_"}, environment
@@ -306,8 +317,6 @@ def main():
 
         endpoint.b_release.set()
         assert endpoint.a_reply_received.wait(20), "A never received B's reply"
-        a_continuation = next(request for request in endpoint.requests if address_of(request) == session_a and tool_outputs(request))
-        assert tool_outputs(a_continuation) == [settled["result"]["text"]], a_continuation
         wait_for(lambda: any(address_of(request) == session_b and call_output(request, "b-reply-call") for request in endpoint.requests),
                  "B's message_agent call returned", timeout=20)
         a_final = wait_for(lambda: (lambda value: value if value["work"]["state"]["kind"] == "finished" and value["pending_messages"] == "0" else None)(
@@ -322,9 +331,9 @@ def main():
         assert a_final["recent_messages"][0]["outcome"] == "completed", a_final
         a_actions = run(installed, "session", "inspect", "--store", store, "--session", session_a,
                         "--profile", "full", home=home)["full"]["actions"]
-        assert len(a_actions) == 1 and a_actions[0]["resolution"] == "succeeded", a_actions
+        assert a_actions == actions, a_actions
         a_requests = [request for request in endpoint.requests if address_of(request) == session_a]
-        assert len(a_requests) == 3, a_requests
+        assert len(a_requests) == 4, a_requests
         b_final = wait_for(lambda: (lambda value: value if value["work"]["state"]["kind"] == "finished" and value["pending_messages"] == "0" else None)(
             run(installed, "session", "inspect", "--store", store, "--session", session_b, home=home)), "B's Turn", timeout=20)
         assert [row["message"] for row in b_final["recent_messages"]] == [receipt["context"]["key"]], b_final
@@ -338,14 +347,14 @@ def main():
         b_receipts = [item for request in b_requests for item in request["input"]
                       if item.get("type") == "function_call_output" and item.get("call_id") == "b-reply-call"]
         assert b_receipts, b_requests
-        rows = {row["reference"]: row for row in run(installed, "session", "list", "--store", store, "--all", home=home)["sessions"]}
+        rows = {row["reference"]: row for row in run(installed, "session", "list", "--store", store, home=home)["sessions"]}
         assert (rows[session_a]["label"], rows[session_b]["label"]) == (A_LABEL, B_LABEL), rows
         assert rows[session_b]["first_message"]["sender"] is None, rows[session_b]
         assert rows[session_a]["first_message"]["sender"] is None, rows[session_a]
         assert rows[session_a]["peers"]["from_person_at"] is not None, rows[session_a]
         assert rows[session_b]["peers"]["from_person_at"] is not None, rows[session_b]
         assert B_LABEL not in json.dumps(b_requests), b_requests
-        assert all(fixture.request_system_prompt(request) == model_instructions(workspace, session_b) for request in b_requests)
+        assert all(fixture.request_system_prompt(request) == model_instructions(session_b) for request in b_requests)
         assert run(installed, "host", "status", "--store", store, home=home)["instance"] == instance
         (state / "leak-home").mkdir()
         controls = []
@@ -367,7 +376,7 @@ def main():
         print("peer round trip passed: anonymous explicit Store beat conflicting HOME defaults; "
               "peer --store naming another Store sent there as a plain caller; "
               "plain answers stored as local results without implicit delivery; omitted Store beat conflicting HOME defaults; "
-              "installed Bash rui configured B with a durable receipt, "
+              "the installed rui started B through an explicit shell with a durable receipt, "
               "A included its own parent address and explicit report-back instructions, "
               "B sent findings through message_agent and A received the saved incoming report without request polling, result or peer Conversation reads, "
               "one silent-peer diagnostic inspection, Host-recorded sender on A's incoming report, "
@@ -379,14 +388,13 @@ def main():
         raise
     finally:
         disposals = []
-        if workspace is not None and workspace.exists():
-            disposals.append(endpoint.b_release.set)
+        if endpoint is not None:
+            disposals.extend([endpoint.b_release.set, endpoint.defaults_restored.set])
         if host is not None:
             disposals.append(lambda: stop_process(host))
         if foreign_host is not None:
             disposals.append(lambda: stop_process(foreign_host))
         if endpoint is not None:
-            disposals.append(endpoint.defaults_restored.set)
             disposals.append(endpoint.retire)
         if state is not None:
             disposals.append(lambda: shutil.rmtree(state))
@@ -406,7 +414,7 @@ class CohortModel(TestHTTPServer):
 
     def respond(self, request):
         session = address_of(request)
-        assert fixture.request_system_prompt(request) == model_instructions(self.workspace, session), request
+        assert fixture.request_system_prompt(request) == model_instructions(session), request
         if session != self.parent:
             assert sender_of(request) is None, request
             assert last_user_text(request) == f"Report to parent ID {self.parent}", request
@@ -425,16 +433,20 @@ class CohortModel(TestHTTPServer):
                     self.reports[sender] = text
         if last_user_text(request).startswith("report from "):
             return answer("parent-reports", "parent received reports")
-        if tool_outputs(request):
-            assert all(output.startswith("Bash succeeded. Exit code: 0.\n") for output in tool_outputs(request)), request
+        if call_output(request, "cohort-start-call"):
+            setup, result = tool_outputs(request)
+            assert json.loads(setup)["directory"] == str(self.workspace), setup
+            assert result.startswith("Bash succeeded. Exit code: 0.\n"), result
             return answer("parent-started", "parent original result")
         assert sender_of(request) is None, request
-        return bash_call("cohort-start", (
+        if not call_output(request, "cohort-open"):
+            return fixture.sse_tool_calls("cohort-setup", [fixture.shell_open("cohort-open", self.workspace)])
+        return shell_call("cohort-start", fixture.shell_id(request, "cohort-open"), (
             "pids=''; for i in 0 1 2 3 4 5 6 7 8 9; do ( "
             "n=0; while [ ! -e cohort-create ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; "
             "[ -e cohort-create ] || exit 124; "
-            f"printf %s 'Report to parent ID {self.parent}' | rui session start --workspace {shlex.quote(str(self.workspace))} "
-            "--connection codex --model gpt-6-sol --tools bash,message_agent --permission-mode bypass "
+            f"printf %s 'Report to parent ID {self.parent}' | rui session start "
+            "--connection codex --model gpt-6-sol --tools shell,message_agent --permission-mode bypass "
             f'--record {shlex.quote(str(self.workspace.parent))}/cohort-$i.json --key cohort-$i '
             '> "cohort-$i-start.json" 2> "cohort-$i-start.err" '
             ') & pids="$pids $!"; done; touch cohort-create; '
@@ -486,17 +498,17 @@ def stdin_start_contract():
             os.close(directory)
         failed(invoke("session", "configure", "--store", store,
             "--output-schema", state / "missing-schema"), "internal_unexpected")
-        assert fixture.command("session", "list", "--store", store, "--all")["sessions"] == []
+        assert fixture.command("session", "list", "--store", store)["sessions"] == []
 
         text = "initial\x00雪\n`literal` $(data)\r\n\n".encode()
         record = state / "start.json"
         lost = invoke("session", "start", "--store", store, "--record", record, "--key", "first",
-            "--workspace", state, "--test-drop-reply", "after-commit", input=text)
+            "--test-drop-reply", "after-commit", input=text)
         assert lost.returncode == 4 and not lost.stdout and b"[reply_unconfirmed]" in lost.stderr, lost
         saved = record.read_bytes()
         capture = json.loads(saved)
         assert capture["session"] == "" and capture["kind"] == "message", capture
-        assert capture["text"]["value"].encode() == text and capture["configuration"]["workspace"] == str(state), capture
+        assert capture["text"]["value"].encode() == text and "workspace" not in capture["configuration"], capture
         with ThreadPoolExecutor(max_workers=4) as pool:
             replays = list(pool.map(lambda _: fixture.command("request", "recover", "--store", store,
                 "--record", record, "--kind", "message"), range(4)))
@@ -510,7 +522,7 @@ def stdin_start_contract():
             "sha256": hashlib.sha256(len(domain).to_bytes(8, "big") + domain + text).hexdigest()}, receipt
         observed = fixture.observe(store, "first")
         assert observed["target"] == session and "result" not in observed and observed["state"] == "queued", observed
-        listing = fixture.command("session", "list", "--store", store, "--all")["sessions"]
+        listing = fixture.command("session", "list", "--store", store)["sessions"]
         assert [row["reference"] for row in listing] == [session], listing
         snapshot = fixture.command("session", "inspect", "--store", store, "--session", session)
         assert snapshot["pending_messages"] == "1", snapshot
@@ -525,29 +537,35 @@ def stdin_start_contract():
         socket = pathlib.Path(host.rui_ready_fields["socket"])
         fixture.crash_host(host, state, "stdin-start-crash")
         host = None
-        assert socket.is_socket(), socket
-        for arguments in (
-                ("request", "inspect", "--key", "first"),
-                ("request", "read-result", "--key", "first"),
-                ("session", "list"),
-                ("session", "read-content", "--session", session, "--position", "1", "--ordinal", "1"),
-                ("action", "inspect", "--session", session, "--action", "1")):
-            failed(invoke(*arguments, "--store", store), "host_not_serving", status=6)
+        # Keep neighboring Hosts from sweeping this crashed endpoint during the stale-socket checks.
+        directory = os.open(socket.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os_semantics.take_lock(directory, shared=True)
+            assert socket.is_socket(), socket
+            for arguments in (
+                    ("request", "inspect", "--key", "first"),
+                    ("request", "read-result", "--key", "first"),
+                    ("session", "list"),
+                    ("session", "read-content", "--session", session, "--position", "1", "--ordinal", "1"),
+                    ("action", "inspect", "--session", session, "--action", "1")):
+                failed(invoke(*arguments, "--store", store), "host_not_serving", status=6)
 
-        def failed_inspection(code, status, *, selected=store):
-            for profile in ("current", "full"):
-                failed(invoke("session", "inspect", "--store", selected, "--session", session,
-                    "--profile", profile), code, status)
+            def failed_inspection(code, status, *, selected=store):
+                for profile in ("current", "full"):
+                    failed(invoke("session", "inspect", "--store", selected, "--session", session,
+                        "--profile", profile), code, status)
 
-        failed_inspection("store_unavailable", 6, selected=state / "absent")
-        for stale_socket in (True, False):
-            if not stale_socket:
-                socket.unlink()
-            failed(invoke("session", "send", "--store", store, "--session", session, input=b"offline"), "host_not_serving", status=6)
-            failed_inspection("host_not_serving", 6)
-            with (store / "host.lock").open("rb") as lock:
-                assert os_semantics.try_lock(lock), "the crashed Host still holds the Store lock"
-                failed_inspection("host_stopping", 5)
+            failed_inspection("store_unavailable", 6, selected=state / "absent")
+            for stale_socket in (True, False):
+                if not stale_socket:
+                    socket.unlink()
+                failed(invoke("session", "send", "--store", store, "--session", session, input=b"offline"), "host_not_serving", status=6)
+                failed_inspection("host_not_serving", 6)
+                with (store / "host.lock").open("rb") as lock:
+                    assert os_semantics.try_lock(lock), "the crashed Host still holds the Store lock"
+                    failed_inspection("host_stopping", 5)
+        finally:
+            os.close(directory)
         (store / "host.lock").unlink()
         failed_inspection("host_not_serving", 6)
         offline_record = state / "offline-start.json"
@@ -567,7 +585,7 @@ def stdin_start_contract():
         destinations = {value["context"]["session"] for value in first_admissions}
         assert len(destinations) == 1 and session not in destinations, first_admissions
         second = destinations.pop()
-        assert [row["reference"] for row in fixture.command("session", "list", "--store", store, "--all")["sessions"]] == [second, session]
+        assert [row["reference"] for row in fixture.command("session", "list", "--store", store)["sessions"]] == [second, session]
         assert fixture.command("session", "inspect", "--store", store, "--session", second)["pending_messages"] == "1"
         reasoning = chat_model(listed=("high", "xhigh"))
         defaults_reply = invoke("defaults", "configure", "--connection", "codex", "--model", reasoning,
@@ -580,7 +598,7 @@ def stdin_start_contract():
             (("--model", reasoning, "--reasoning-effort", "default"), reasoning, start_effort(reasoning), "flag"),
             (("--model", "unlisted-model"), "unlisted-model", "high", "saved"),
         ):
-            started = invoke("session", "start", "--store", store, "--workspace", state, *arguments,
+            started = invoke("session", "start", "--store", store, *arguments,
                 input=b"report configuration")
             assert started.returncode == 0, started
             start_receipt = json.loads(started.stdout)
@@ -593,7 +611,7 @@ def stdin_start_contract():
                 tools.remove("read_image")
             loaded = list(tools)
             creation = {"connection": "codex", "model": model, "reasoning_effort": effort,
-                        "workspace": str(state.resolve()), "tools": tools, "loaded_tools": loaded,
+                        "tools": tools, "loaded_tools": loaded,
                         "permission_mode": DEFAULTS.permission_mode,
                         "compaction_trigger": str(compaction_trigger("codex", model))}
             assert start_receipt["answer"]["configuration"] == creation, start_receipt
@@ -619,7 +637,7 @@ def stdin_start_contract():
 
 def concurrent_peers():
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-peer-cohort."))
-    host = endpoint = workspace = None
+    host = endpoint = None
     try:
         home = state / "home"
         workspace = state / "workspace"
@@ -640,8 +658,8 @@ def concurrent_peers():
             env=environment, required_fields={"execution": "enabled"})
         run(installed, "defaults", "configure", "--store", store, home=home)
         parent = allocated(run(installed, "session", "configure", "--store", store,
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
-            "--tools", "bash", "--permission-mode", "bypass", home=home))
+            "--connection", "codex", "--model", "gpt-6-sol",
+            "--tools", "shell", "--permission-mode", "bypass", home=home))
         endpoint.parent = parent
         started = run(installed, "session", "send", "--session", parent, input="Start ten peers", home=home)
         deadline = time.monotonic() + 20
@@ -673,9 +691,10 @@ def concurrent_peers():
         assert fixture.read_result(store, started["context"]["key"], deadline=deadline) == b"parent original result"
         parent_snapshot = run(installed, "session", "inspect", "--store", store, "--session", parent, "--profile", "full", home=home)
         assert len(parent_snapshot["full"]["messages"]) == 11, parent_snapshot
-        assert len(parent_snapshot["full"]["actions"]) == 1, parent_snapshot
+        actions = parent_snapshot["full"]["actions"]
+        assert len(actions) == 2 and all(action["resolution"] == "succeeded" for action in actions), parent_snapshot
 
-        listing = run(installed, "session", "list", "--store", store, "--all", home=home)
+        listing = run(installed, "session", "list", "--store", store, home=home)
         known = {row["reference"] for row in listing["sessions"]}
         assert known == {parent, *peers}, listing
         unknown = next(f"{index:06}" for index in range(12) if f"{index:06}" not in known)
@@ -684,20 +703,20 @@ def concurrent_peers():
         for kind in ("send", "configure"):
             args = (("session", "send", "--session", unknown) if kind == "send" else
                     ("session", "configure", "--store", store, "--session", unknown,
-                     "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol"))
+                     "--connection", "codex", "--model", "gpt-6-sol"))
             refused = run(installed, *args, home=home, expect=3, input="must not run" if kind == "send" else None)
             assert refused["answer"]["status"] == "rejected" and refused["answer"]["code"] == "unknown_session", refused
             assert run(installed, "session", "inspect", "--store", store, "--session", unknown, home=home) == missing_before
-            after = run(installed, "session", "list", "--store", store, "--all", home=home)
+            after = run(installed, "session", "list", "--store", store, home=home)
             assert session_values(after) == session_values(listing)
         updated = run(installed, "session", "configure", "--store", store, "--session", parent,
                       "--permission-mode", "bypass", home=home)
         assert allocated(updated) == parent, updated
         expected = [{**row, "revision": str(int(row["revision"]) + 1)} if row["reference"] == parent else row
                     for row in session_values(listing)]
-        assert session_values(run(installed, "session", "list", "--store", store, "--all", home=home)) == expected
+        assert session_values(run(installed, "session", "list", "--store", store, home=home)) == expected
         assert all(address_of(request) != unknown for request in endpoint.requests), endpoint.requests
-        print("ten concurrent allocated peers passed: each started through Rui Bash and reported through message_agent; "
+        print("ten concurrent allocated peers passed: each started through an explicit shell and reported through message_agent; "
               "all senders, Action outcomes and original results checked; guessed send/configure fail without creation or work")
     except BaseException:
         retain_failure_state("peer cohort failure state", state)
@@ -705,7 +724,7 @@ def concurrent_peers():
         raise
     finally:
         disposals = []
-        if workspace is not None and workspace.exists():
+        if endpoint is not None:
             disposals.append(endpoint.release.set)
         if host is not None:
             disposals.append(lambda: stop_process(host))

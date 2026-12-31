@@ -101,14 +101,16 @@ def assert_round_trip_history(streams, capacity, rounds, answers, sessions):
     requests = {text: (stream, body) for _, stream, text, body in streams}
     assert len(sessions) == len(set(sessions)) == capacity, "history session population"
     for index in range(capacity):
-        prompt = dispatch.model_instructions(dispatch.fixture_workspace(), store=None, session=sessions[index], model="gpt-6-sol")
+        prompt = dispatch.model_instructions(store=None, session=sessions[index], model="gpt-6-sol")
         baseline = {"role": "developer", "content": [{"type": "input_text", "text": prompt}]}
         expected = [baseline]
         for wave in range(rounds):
             text = f"h2-{capacity}-{wave}-{index}"
             stream, body = requests[text]
             expected.append({"role": "user", "content": [{"type": "input_text", "text": text}]})
-            assert [item for item in json.loads(body)["input"] if item.get("type") != "additional_tools"] == expected, f"complete request history for {text}"
+            request = json.loads(body)
+            assert request["tools"] == [], f"unexpected tools for {text}"
+            assert request["input"] == expected, f"complete request history for {text}"
             _, reasoning, message = dispatch.sse_answer(
                 f"response-{stream}", f"reasoning-{stream}", f"message-{stream}", answers[text].decode(),
             )
@@ -163,7 +165,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None, bin
                 if round_number == 0:
                     configured = requests.call(
                         "configure", key=f"config-{capacity}-{index}",
-                        session="", configuration=codex_wait_configuration(dispatch.fixture_workspace()),
+                        session="", configuration=codex_wait_configuration(),
                     )
                     assert configured["answer"]["status"] == "accepted", configured
                     sessions.append(configured["answer"]["session"])
@@ -300,7 +302,7 @@ def held_population(root):
                 if round_number == 0:
                     configured = requests.call(
                         "configure", key=f"held-config-{index}",
-                        session="", configuration=codex_wait_configuration(dispatch.fixture_workspace()),
+                        session="", configuration=codex_wait_configuration(),
                     )
                     assert configured["answer"]["status"] == "accepted", configured
                     sessions.append(configured["answer"]["session"])

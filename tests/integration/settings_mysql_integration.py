@@ -153,7 +153,7 @@ def main():
         locked = launch(dict(good, interface=dict(good["interface"], dir=str(other))))
         assert frame_host.refusal(locked)["code"] == "store_locked"
         create = {"version": frame_host.WIRE, "kind": "configure", "store": store_id, "key": "mysql-launch-create",
-                  "session": "", "preset": "review", "configuration": {"label": None, "workspace": str(root)}}
+                  "session": "", "preset": "review", "configuration": {"label": None}}
         configured = frame_host.post(sock, "configure", create)
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["answer"]["session"]
@@ -166,7 +166,7 @@ def main():
         assert observed["session"]["reference"] == session, observed
         saved = observed["session"]
         assert saved["model"] == preset["model"] and saved["tools"] == [] and saved["label"] is None, saved
-        assert saved["workspace"] == str(root), saved
+        assert "workspace" not in saved, saved
         assert saved["compaction_trigger_override"] == "100000", saved
         assert saved["reasoning_effort"] == "low" and saved["reasoning_effort_override"] == "low", saved
         env = dict(os.environ, RUI_RUNTIME_DIR=str(runtime))
@@ -214,7 +214,7 @@ def main():
                 record = directory / "request.json"
                 receipt = json.loads(command("session", "start", "--store", directory,
                                              "--record", record, "--key", "directory-start",
-                                             "--connection", "codex", "--model", "gpt-5.5", "--workspace", root,
+                                             "--connection", "codex", "--model", "gpt-5.5",
                                              message="Saved MySQL placement evidence").stdout)
                 assert receipt["context"]["store"] == store_id, receipt
                 command("request", "inspect", "--store", directory, "--key", "directory-start")

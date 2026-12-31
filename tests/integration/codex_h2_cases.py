@@ -88,7 +88,7 @@ def run(*, observed=False):
         diagnostics = HostDiagnostics(host)
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
-            "--workspace", fixture.fixture_workspace(), "--connection", "codex",
+            "--connection", "codex",
             "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configuration["answer"]["status"] == "accepted"
@@ -126,6 +126,7 @@ def run(*, observed=False):
         for headers, (_, _, _, body) in zip(endpoint.request_headers, endpoint.streams, strict=True):
             assert headers[b"user-agent"] == expected_agent, headers
             request = json.loads(body)
+            assert fixture.request_system_prompt(request) == fixture.model_instructions(store=store, session=session, model="gpt-6-sol")
             assert request["text"] == {"verbosity": "low"}, request
             assert request["parallel_tool_calls"] is True, request
         for index, headers in enumerate(endpoint.request_headers):
@@ -254,7 +255,7 @@ def openai_base_url_run(*, catalog_available=False):
         assert len(held_gets) == 1, held_gets
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
-            "--workspace", fixture.fixture_workspace(), "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
+            "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configuration["answer"]["status"] == "accepted", configuration
         session = configuration["answer"]["session"]
@@ -388,7 +389,7 @@ def named_sign_in_connections_run():
         def configure(name, connection_name):
             configuration = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}-config.json", "--key", f"{name}-config",
-                "--workspace", fixture.fixture_workspace(), "--connection", connection_name, "--model", "gpt-6-sol", "--tools", "none",
+                "--connection", connection_name, "--model", "gpt-6-sol", "--tools", "none",
             )
             assert configuration["answer"]["status"] == "accepted", configuration
             return configuration["answer"]["session"]
@@ -481,7 +482,7 @@ def named_key_connections_run():
         def configure(name, connection_name, model):
             configuration = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}-config.json", "--key", f"{name}-config",
-                "--workspace", fixture.fixture_workspace(), "--connection", connection_name, "--model", model, "--tools", "none",
+                "--connection", connection_name, "--model", model, "--tools", "none",
             )
             assert configuration["answer"]["status"] == "accepted", configuration
             return configuration["answer"]["session"]
@@ -494,22 +495,22 @@ def named_key_connections_run():
 
         invalid = h2_fixture.closed_host_request(
             ready["socket"], store, "configure", key="beta-invalid-before-policy", session="",
-            configuration={"workspace": str(root / "missing-workspace"), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            configuration={"compactAt": 0, "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
         )
-        assert invalid["answer"]["status"] == "rejected" and invalid["answer"]["code"] == "invalid_workspace", invalid
+        assert invalid["answer"]["status"] == "rejected" and invalid["answer"]["code"] == "invalid_compaction_trigger", invalid
         refused = h2_fixture.closed_host_request(
             ready["socket"], store, "configure", key="beta-disallowed", session="",
-            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            configuration={"connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
         )
         assert refused["answer"]["status"] == "rejected" and refused["answer"]["code"] == "model_not_allowed", refused
         replay = h2_fixture.closed_host_request(
             ready["socket"], store, "configure", key="beta-disallowed", session="",
-            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            configuration={"connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
         )
         assert replay["answer"]["replayed"] and replay["answer"]["code"] == "model_not_allowed", replay
         creating = h2_fixture.closed_host_request(
             ready["socket"], store, "message", key="beta-message-disallowed", session="",
-            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            configuration={"connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
             text={"state": "value", "value": "hello"},
         )
         assert creating["answer"]["status"] == "rejected" and creating["answer"]["code"] == "model_not_allowed", creating
@@ -556,7 +557,7 @@ def named_key_connections_run():
         message_fields = {"key": "alpha-policy-replay", "session": alpha_session,
                           "text": {"state": "value", "value": "policy replay"}}
         creation_fields = {"key": "alpha-creation-replay", "session": "",
-                           "configuration": {"workspace": str(fixture.ROOT), "connection": "alpha", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+                           "configuration": {"connection": "alpha", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
                            "text": {"state": "value", "value": "create for replay"}}
         created = h2_fixture.closed_host_request(ready["socket"], store, "message", **creation_fields)
         assert created["answer"]["status"] == "accepted" and not created["answer"]["replayed"], created
@@ -581,7 +582,7 @@ def named_key_connections_run():
         assert fresh_message["answer"]["code"] == "model_not_allowed", fresh_message
         replayed_refusal = h2_fixture.closed_host_request(
             ready["socket"], store, "configure", key="beta-disallowed", session="",
-            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            configuration={"connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
         )
         assert replayed_refusal["answer"]["replayed"] and replayed_refusal["answer"]["code"] == "model_not_allowed", replayed_refusal
         fixture.stop_host(host)
@@ -592,13 +593,13 @@ def named_key_connections_run():
         })
         missing = h2_fixture.closed_host_request(
             ready["socket"], store, "configure", key="default-model-missing", session="",
-            configuration={"workspace": str(fixture.ROOT)},
+            configuration={},
         )
         assert missing["answer"]["status"] == "rejected" and missing["answer"]["code"] == "missing_settings", missing
         assert missing["answer"]["missing"] == ["model"], missing
         preset = h2_fixture.closed_host_request(
             ready["socket"], store, "configure", key="default-preset-disallowed", session="", preset="restricted",
-            configuration={"workspace": str(fixture.ROOT)},
+            configuration={},
         )
         assert preset["answer"]["status"] == "rejected" and preset["answer"]["code"] == "model_not_allowed", preset
         print("named key connections passed: alpha and beta each answer a session and list their models on their own endpoint with their own key")
@@ -779,7 +780,7 @@ def saved_catalog_run():
         def configure_shared(name, allowed, denied, limit):
             configured = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}.json", "--key", name,
-                "--workspace", fixture.fixture_workspace(), "--connection", name, "--model", shipped, "--tools", "none",
+                "--connection", name, "--model", shipped, "--tools", "none",
                 "--reasoning-effort", allowed, "--compaction-trigger", str(limit),
             )
             assert configured["answer"]["status"] == "accepted", configured

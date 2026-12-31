@@ -100,14 +100,14 @@ def preferences_bridge(binary, root, store_settings, env):
                 close(seed)
 
             reports, requests = typescript_configure_witness(
-                "preferences-bridge.ts", {"binary": str(binary), "settings": document, "workspace": str(workspace)},
+                "preferences-bridge.ts", {"binary": str(binary), "settings": document},
                 env=clean, cwd=workspace, timeout=60)
             assert not sock.exists(), "TypeScript Host retained the interface socket after close"
             expected = {"reasoning_effort": "max", "permission_mode": "bypass"}
             for index in range(3):
                 configurations = [request["configuration"] for request in requests
                                   if request["key"] == f"preferences:typescript:{index}"]
-                assert configurations and all(config["preferences"] == expected for config in configurations), configurations
+                assert configurations and all(config["preferences"] == expected and "workspace" not in config for config in configurations), configurations
             assert [(r["session"]["model"], r["session"]["reasoning_effort"], r["session"]["permission_mode"])
                     for r in reports] == [("gpt-5.5", "max", "bypass"), ("gpt-6.1-sol", "low", "bypass"),
                                            ("gpt-5.5", "high", "ask")], reports
@@ -123,6 +123,7 @@ def preferences_bridge(binary, root, store_settings, env):
                 def inspect(session):
                     return invoke("session", "inspect", "--store", store, "--session", session)["session"]
                 def check(saved, model, effort, mode):
+                    assert "workspace" not in saved, saved
                     assert (saved["model"], saved["reasoning_effort"], saved["permission_mode"]) == (model, effort, mode), saved
                 for index, (model, effort, flags, mode) in enumerate([
                     ("gpt-5.5", "max", (), "bypass"),
@@ -131,10 +132,11 @@ def preferences_bridge(binary, root, store_settings, env):
                 ]):
                     record = root / f"cli-{index}.json"
                     receipt = invoke("session", "configure", "--store", store, "--record", record, "--key", f"preferences:cli:{index}",
-                                     "--model", model, "--workspace", workspace, *flags)
+                                     "--model", model, *flags)
                     if index == 0:
                         parent = receipt["context"]["session"]
                     request = json.loads(record.read_text())
+                    assert "workspace" not in request["configuration"], request
                     assert request["configuration"]["connection"] == "openai", request
                     assert request["configuration"]["model"] == model, request
                     captured_preferences = {"permission_mode": "bypass"}
@@ -161,10 +163,10 @@ def preferences_bridge(binary, root, store_settings, env):
                         record = root / f"attached-{index}.json"
                         receipt = invoke("session", "configure", "--store", store, "--record", record,
                                          "--key", f"preferences:attached:{index}", "--parent", parent,
-                                         "--model", model, *flags)
+                                         "--connection", "openai", "--model", model, *flags)
                         captured = json.loads(record.read_text())["configuration"]
                         assert captured["parent"] == parent and captured["model"] == model, captured
-                        assert "connection" not in captured and "workspace" not in captured, captured
+                        assert captured["connection"] == "openai" and "workspace" not in captured, captured
                         expected_preferences = {"permission_mode": "bypass"}
                         if not flags:
                             expected_preferences["reasoning_effort"] = "max"
@@ -175,7 +177,7 @@ def preferences_bridge(binary, root, store_settings, env):
                             assert "effort" in captured and captured["effort"] == field, captured
                         child = receipt["context"]["session"]
                         saved = inspect(child)
-                        assert (saved["parent"], saved["connection"], saved["workspace"]) == (parent, "openai", str(workspace)), saved
+                        assert (saved["parent"], saved["connection"]) == (parent, "openai"), saved
                         check(saved, model, effort, "bypass")
                         changed = preferences.read_bytes()
                         preferences.write_text(changed.decode().replace("reasoning_effort=max", "reasoning_effort=low")

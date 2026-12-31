@@ -507,13 +507,6 @@ def canonical_fixture_root(path):
     return pathlib.Path(path).resolve(strict=True)
 
 
-@functools.cache
-def fixture_workspace():
-    workspace = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-workspace-"))
-    atexit.register(shutil.rmtree, workspace, True)
-    return workspace
-
-
 def store_endpoint(store):
     digest = hashlib.sha256(str(pathlib.Path(store).resolve()).encode()).hexdigest()[:32]
     return pathlib.Path(f"/tmp/rui-{os.geteuid()}") / digest / "rui.sock"
@@ -968,11 +961,12 @@ class _H2StreamWriter:
 
 
 class PauseGate:
-    def __init__(self, point, occurrence=None):
+    def __init__(self, point, occurrence=None, *, action=None):
         from pause_client import PauseClient
         parent, self.child = socket.socketpair()
         self.client = PauseClient(parent)
         self.point = point
+        self.context = {} if action is None else {"action": int(action)}
         self.occurrence = occurrence
         self.arrival = None
 
@@ -982,7 +976,7 @@ class PauseGate:
     def started(self, process):
         self.client.attach_process(process)
         self.child.close()
-        self.client.arm(self.point, occurrence=self.occurrence)
+        self.client.arm(self.point, context=self.context, occurrence=self.occurrence)
         self.client.start()
 
     def wait(self, action=None, operation=None):

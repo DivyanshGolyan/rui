@@ -179,8 +179,6 @@ def configure(state, store, ordinal):
         state / f"configure-{ordinal}.json",
         "--key",
         f"configure-{ordinal}",
-        "--workspace",
-        host_process.fixture_workspace(),
         "--connection",
         "codex",
         "--model",
@@ -292,29 +290,12 @@ def prove_bash_spawn_with_full_client_population(state, required):
         "do sleep 0.01; i=$((i+1)); done"
         for marker, release in zip(markers, releases)
     ]
-    responses = [
-        fixture.sse_tool_calls(
-            f"descriptor-bash-{ordinal}-calls",
-            [
-                (
-                    "bash",
-                    f"descriptor-bash-{ordinal}-call",
-                    json.dumps({"cmd": commands[ordinal], "timeout_ms": None, "description": f"Write descriptor marker {ordinal}"}, separators=(",", ":")),
-                )
-            ],
-        )
-        for ordinal in range(2)
-    ]
-    responses += [
-        fixture.sse_answer(
-            f"descriptor-bash-{ordinal}-answer",
-            f"descriptor-bash-{ordinal}-reasoning",
-            f"descriptor-bash-{ordinal}-message",
-            "done",
-        )[0]
-        for ordinal in range(2)
-    ]
-    endpoint = fixture.SuccessEndpoint(responses)
+    responses = []
+    answers = []
+    for ordinal, command in enumerate(commands):
+        bash.add_exchange(responses, f"descriptor-bash-{ordinal}", command, directory=state, answer="done")
+        answers.append(responses.pop())
+    endpoint = fixture.SuccessEndpoint(responses + answers)
     endpoint.start()
     host = None
     diagnostics = None
@@ -348,7 +329,9 @@ def prove_bash_spawn_with_full_client_population(state, required):
             sessions.append(session)
             expected_routes.append("message")
             fixture.message(state, store, f"bash-message-{ordinal}", session, f"run bash {ordinal}")
-            arrivals.append(gate.wait(action=ordinal + 1))
+            arrivals.append(gate.wait(action=2 * ordinal + 1))
+            gate.release()
+            arrivals.append(gate.wait(action=2 * ordinal + 2))
             if ordinal == 0:
                 gate.release()
                 wait_for(markers[0].exists, "first Bash process", timeout=10)
@@ -452,7 +435,7 @@ def prove_bash_spawn_with_full_client_population(state, required):
             if completed and diagnostics is not None:
                 diagnostics.borrower_census(time.monotonic(), expected_routes)
                 assert len(diagnostics.matching("connection_place_released")) == 2
-                assert [arrival["context"]["action"] for arrival in arrivals] == [1, 2]
+                assert [arrival["context"]["action"] for arrival in arrivals] == [1, 2, 3, 4]
         except BaseException as error:
             diagnostics.snapshot_failure(lambda: {"case": "descriptor_final_population"})
             diagnostics.observations.preserve_failure(getattr(host, "rui_failure_snapshot", None))
@@ -636,7 +619,7 @@ def prove_accept_inheritance(state, library):
     root.mkdir(mode=0o700)
     store, hold, ready, release = (root / name for name in ("store", "hold", "ready", "release"))
     report, child_release = root / "child-report", root / "child-release"
-    gate = PauseGate("action.before_handoff")
+    gate = PauseGate("action.before_handoff", action=2)
     wrapper = root / "bash"
     wrapper.write_text(f"#!{sys.executable}\n" + f"""
 import json, os, pathlib, sys, time
@@ -658,9 +641,9 @@ while not pathlib.Path({str(child_release)!r}).exists():
 os.execv('/bin/bash', ['/bin/bash', *sys.argv[1:]])
 """)
     wrapper.chmod(0o700)
-    response = fixture.sse_tool_calls("inheritance", [("bash", "inheritance-call", json.dumps(
-        {"cmd": "printf done", "timeout_ms": None, "description": "Check child descriptor isolation"}))])
-    endpoint = fixture.SuccessEndpoint([response, fixture.sse_answer("inheritance-answer", "reason", "message", "done")[0]])
+    responses = []
+    bash.add_exchange(responses, "inheritance", "printf done", directory=root, answer="done")
+    endpoint = fixture.SuccessEndpoint(responses)
     endpoint.start()
     host = peer = timer = None
     try:
@@ -676,7 +659,7 @@ os.execv('/bin/bash', ['/bin/bash', *sys.argv[1:]])
         HostDiagnostics(host)
         session = bash.configure(root, store, "configure", permission="bypass")
         fixture.message(root, store, "message", session, "check inheritance")
-        gate.wait()
+        gate.wait(action=2)
         hold.touch()
         peer = os_semantics.unix_stream()
         peer.connect(fields["socket"])

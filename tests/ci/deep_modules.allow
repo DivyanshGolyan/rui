@@ -44,7 +44,6 @@ scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage
 scattered-transition store/access.AccessOn.phase
-scattered-transition store/domain/command.SubmitMessage.pending
 scattered-transition store/domain/content_parts.Cursor.pending
 scattered-transition store/domain/content_parts.Saving.stage
 scattered-transition store/domain/model_admission.AdmissionPreparation.phase
@@ -73,7 +72,7 @@ core-read marks.Say.words
 shell-root Overview.appEvent 63 the app tick; a fixed script of pumps, each feeding one core event
 shell-root Overview.run 60 terminal app startup and teardown; owns the screen, scratch and app lifetimes
 shell-decision bash.Execution.service 68
-shell-root cli.main 63 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
+shell-root cli.main 61 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-root model_adapter.Preparation.steps 60 resumable request preparation under a byte and item budget
 shell-root server.serve 68 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
-shell-root server_execution.executionMain 54 execution thread scope; acquires and releases workers, call regions and budgets in order
+shell-root server_execution.executionMain 53 execution thread scope; acquires and releases workers, call regions and budgets in order

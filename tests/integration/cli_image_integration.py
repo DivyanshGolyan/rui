@@ -81,8 +81,6 @@ def rejected_image(store, record, part_args, accepted):
 def run_case(root, provider, operation):
     state = root / (provider + "-" + operation)
     state.mkdir(mode=0o700)
-    workspace = state / "workspace"
-    workspace.mkdir()
     png = (fixture.ROOT / "src/codecs/fixtures/image-input/pixel.png").read_bytes()
     jpeg = (fixture.ROOT / "src/testing/fixtures/input-baseline.jpg").read_bytes()
     first = state / "first.png"
@@ -105,12 +103,12 @@ def run_case(root, provider, operation):
             "--set", f"providers.{provider}.unauthenticated=true"))
         common = ["--store", store, "--record", state / "message.json", "--key", "message"]
         if operation == "start":
-            args = ["session", "start", *common, "--workspace", workspace,
+            args = ["session", "start", *common,
                     "--connection", provider, "--model", "gpt-6-sol", "--tools", "none"]
         else:
             configured = fixture.command("session", "configure", "--store", store,
                 "--record", state / "configure.json", "--key", "configure",
-                "--workspace", workspace, "--connection", provider, "--model", "gpt-6-sol", "--tools", "none")
+                "--connection", provider, "--model", "gpt-6-sol", "--tools", "none")
             args = ["session", "send", *common, "--session", configured["context"]["session"]]
         part_args = ["--text", "before", "--image", first, "--text-file", text_file,
                      "--image", second, "--text", "after"]
@@ -175,7 +173,7 @@ def cli_rules(root):
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"
         processes.append(fixture.start_host(store, url))
         config = fixture.command("session", "configure", "--store", store,
-            "--record", state / "configure.json", "--key", "configure", "--workspace", state,
+            "--record", state / "configure.json", "--key", "configure",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
         session = config["context"]["session"]
         legacy = state / "legacy.json"
@@ -237,7 +235,7 @@ def unsupported_model(root):
         store = state / "store"
         processes.append(fixture.start_azure_image_host(store, endpoint))
         result = fixture.command("session", "start", "--store", store,
-            "--record", state / "message.json", "--key", "message", "--workspace", state,
+            "--record", state / "message.json", "--key", "message",
             "--connection", "images", "--model", text_only_model(catalog_provider="azure"), "--tools", "none",
             "--text", "image", "--image", image)
         assert result["answer"]["status"] == "accepted", result

@@ -50,6 +50,7 @@ def main():
         head, body = request(socket_path, store, "/v1/activity-page", "activity_page", page_session, **USER_ROWS)
         assert head.startswith(b"HTTP/1.1 200 "), (head, body)
         page = json.loads(body)
+        assert "workspace" not in page["work"], page
         assert page["direction"] == "backward" and not page["more"], page
         assert len(page["items"]) == 1, page
         item = page["items"][0]

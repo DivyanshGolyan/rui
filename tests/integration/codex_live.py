@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 
 import bash_fixture as bash
 import model_fixture as caller
@@ -98,15 +99,16 @@ def run(model, external_credential=None):
     private = state / "credentials"
     private.mkdir(mode=0o700)
     store = state / "store"
-    workspace = state / "workspace"
-    workspace.mkdir()
+    directory = state / "directory"
+    directory.mkdir()
     credential = external_credential or private / "codex.json"
     os.environ["RUI_CODEX_CREDENTIAL_FILE"] = str(credential)
     command = "printf 'once\\n' >> effect-count; shasum -a 256 effect-count"
     prompt = (
-        "Call Bash once with description exactly 'Append and hash effect counter', "
-        "timeout_ms null, and exactly this cmd: " + command +
-        ". After its result, answer with the hex SHA-256 value printed by Bash. "
+        f"Call shell once with operation open and directory {json.dumps(str(directory))}. "
+        "Then call shell once with operation run, the returned id, description exactly "
+        "'Append and hash effect counter', and exactly this cmd: " + command +
+        ". Supply no other arguments. After its result, answer with the hex SHA-256 value printed by shell. "
         "Do not run another tool or guess the value."
     )
     host = None
@@ -141,7 +143,7 @@ def run(model, external_credential=None):
         host, first_observations, reader, dependencies = start()
         configured = caller.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", workspace,
+            "--key", "configure",
             "--connection", "codex", "--model", model, "--tools", "none",
             "--permission-mode", "ask",
         )
@@ -154,39 +156,53 @@ def run(model, external_credential=None):
             "with binomial coefficients; do not use tools or write code.",
         )
         reasoning = wait_for_observation(store, "reasoning", lambda value: value.get("result", {}).get("status") == "completed", "reasoning answer")
-        assert not (workspace / "effect-count").exists(), "reasoning request caused a Bash effect"
+        assert not (directory / "effect-count").exists(), "reasoning request caused a shell effect"
         enabled = caller.command(
-            "session", "configure", "--store", store, "--record", state / "enable-bash.json",
-            "--key", "enable-bash", "--session", session, "--tools", "bash",
+            "session", "configure", "--store", store, "--record", state / "enable-shell.json",
+            "--key", "enable-shell", "--session", session, "--tools", "shell",
         )
-        assert enabled["answer"]["status"] == "accepted", "Bash configuration rejected"
+        assert enabled["answer"]["status"] == "accepted", "shell configuration rejected"
         caller.message(state, store, "first", session, prompt)
 
-        def proposed():
-            if action := bash.action_for(store, session):
-                return action
+        def proposed(previous=None):
+            action = bash.action_for(store, session)
+            if action and action["action"] != previous:
+                assert action["tool"] == "shell" and action["authorization"] == "pending", action
+                assert not (directory / "effect-count").exists()
+                return action["action"], json.loads(caller.read_action(store, session, action["action"], "arguments"))
             result = caller.observe(store, "first").get("result", {})
             if result.get("code"):
                 raise AssertionError(f"proposal failed: {result['code']}")
             return None
-        action = caller.wait_for(proposed, "an inspectable Bash proposal", timeout=180, interval=0.5)
-        args = json.loads(caller.read_action(store, session, action["action"], "arguments"))
-        assert args == {"cmd": command, "timeout_ms": None, "description": "Append and hash effect counter"}, "proposal differed from the safe command; nothing approved"
-        assert action["authorization"] == "pending" and not (workspace / "effect-count").exists()
-        bash.allow(state, store, "approve", session, action["action"])
+
+        deadline = time.monotonic() + 180
+        setup, args = caller.wait_for(proposed, "shell open proposal", deadline=deadline, interval=0.5)
+        assert args == {"operation": "open", "directory": str(directory)}, "unexpected shell directory, nothing approved"
+        bash.allow(state, store, "approve-open", session, setup)
+        action, args = caller.wait_for(lambda: proposed(setup), "shell run proposal", deadline=deadline, interval=0.5)
+        report = caller.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+        opened, = [item for item in report["full"]["actions"] if item["action"] == setup]
+        assert opened["resolution"] == "succeeded"
+        shell = json.loads(opened["result"]["text"])
+        assert shell["directory"] == str(directory) and re.fullmatch(r"[0-9a-f]{32}", shell["id"])
+        assert args == {
+            "operation": "run", "id": shell["id"], "cmd": command, "description": "Append and hash effect counter",
+        }, "unexpected command, run not approved"
+        bash.allow(state, store, "approve", session, action)
         first = wait_for_observation(store, "first", lambda value: value.get("result", {}).get("status") == "completed", "first answer")
-        bash_report = caller.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
-        actions = bash_report["full"]["actions"]
-        assert len(actions) == 1 and actions[0]["resolution"] == "succeeded", "Bash did not settle once"
+        report = caller.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+        actions = report["full"]["actions"]
+        assert len(actions) == 2 and all(item["resolution"] == "succeeded" for item in actions)
+        run, = [item for item in actions if item["action"] == action]
         expected = hashlib.sha256(b"once\n").hexdigest()
-        assert expected.encode() in actions[0]["result"]["text"].encode(), "tool did not print the independently computed digest"
+        assert expected.encode() in run["result"]["text"].encode(), "tool did not print the independently computed digest"
         original_answer = caller.read_result(store, "first")
         assert expected.encode() in original_answer, "final answer omitted the tool-produced digest"
         caller.wait_for(lambda: bash.execution_custody_idle(store, session), "committed cleanup", timeout=30)
-        assert (workspace / "effect-count").read_bytes() == b"once\n"
-        caller.wait_for(lambda: len(first_observations) >= 3, "first Host transport observations", timeout=10)
-        assert len(first_observations) == 3, "expected reasoning, Bash proposal and tool-continuation managed transfers"
-        assert [int(record["new_connections"]) for record in first_observations] == [1, 0, 0], "sequential reuse not observed"
+        assert (directory / "effect-count").read_bytes() == b"once\n"
+        caller.wait_for(lambda: len(first_observations) >= 4, "first Host transport observations", timeout=10)
+        assert len(first_observations) == 4, "expected reasoning, shell open, run and final answer transfers"
+        assert [int(record["new_connections"]) for record in first_observations] == [1, 0, 0, 0], "sequential reuse not observed"
         resources = bash.process_resources(host)
 
         stop()
@@ -196,7 +212,7 @@ def run(model, external_credential=None):
         assert reasoning_counts[0] > 0, "no accepted private reasoning to replay; live qualification incomplete"
         assert first_observations[0]["operation"] == reasoning["binding"]["operation"]
         before = evidence(store)
-        assert len(before) == 3, before
+        assert len(before) == 4, before
         host, later_observations, reader, restarted_dependencies = start()
         assert restarted_dependencies == dependencies
         recovered = caller.retry_message(state, store, "first")
@@ -204,18 +220,18 @@ def run(model, external_credential=None):
         assert caller.read_result(store, "first") == original_answer
         assert caller.observe(store, "first")["result"] == first["result"]
         assert not later_observations
-        assert (workspace / "effect-count").read_bytes() == b"once\n"
+        assert (directory / "effect-count").read_bytes() == b"once\n"
 
-        caller.message(state, store, "later", session, "What SHA-256 digest did the approved tool return earlier? Answer without Bash.")
+        caller.message(state, store, "later", session, "What SHA-256 digest did the approved tool return earlier? Answer without shell.")
         later = wait_for_observation(store, "later", lambda value: value.get("result", {}).get("status") == "completed", "post-restart answer")
         assert expected.encode() in caller.read_result(store, "later"), "continued answer lost the tool witness"
         caller.wait_for(lambda: bash.execution_custody_idle(store, session), "post-restart cleanup", timeout=30)
-        assert (workspace / "effect-count").read_bytes() == b"once\n"
+        assert (directory / "effect-count").read_bytes() == b"once\n"
         caller.wait_for(lambda: len(later_observations) >= 1, "fresh Host transport observation", timeout=10)
         assert len(later_observations) == 1 and int(later_observations[0]["new_connections"]) == 1
         stop()
         after = evidence(store)
-        assert len(after) == 4 and after[:3] == before
+        assert len(after) == 5 and after[:4] == before
         print(json.dumps({
             "revision": bash.source_revision(), "system": os_semantics.SYSTEM,
             "architecture": platform.machine(), "requested_model": model,
@@ -228,7 +244,7 @@ def run(model, external_credential=None):
             ],
             "transport": first_observations + later_observations,
             "host_resources_before_restart": resources,
-            "bash_effect_count": 1, "committed_recovery_model_requests": 0,
+            "shell_effect_count": 1, "committed_recovery_model_requests": 0,
             "post_restart_model_requests": 1, "private_reasoning_counts": reasoning_counts,
             "output_token_usage": output_tokens,
             "private_replay": "request bytes fixture-verified; live subsequent requests accepted",

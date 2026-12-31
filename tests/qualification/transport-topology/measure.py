@@ -150,6 +150,9 @@ def main():
             }
             assert set(requests) == {f"compare-{i}" for i in range(100)}, len(requests)
             assert all(user_text(body) == text for text, body in requests.items())
+            for index, session in enumerate(sessions):
+                request = json.loads(requests[f"compare-{index}"])
+                assert dispatch.request_system_prompt(request) == dispatch.model_instructions(store=store, session=session, model="gpt-6-luna")
             hashes = {text: hashlib.sha256(body).hexdigest() for text, body in sorted(requests.items())}
             (out / "request-hashes.json").write_text(json.dumps(hashes, sort_keys=True, indent=2) + "\n")
             live = sample(host.pid, out, "live")

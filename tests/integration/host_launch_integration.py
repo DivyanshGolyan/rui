@@ -332,11 +332,12 @@ def assert_configure_defaults(root, store, env):
             env=env, capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, result.stderr
         current = json.loads(result.stdout)["session"]
+        assert "workspace" not in current, current
         return current["model"], current["tools"], current["permission_mode"]
 
     module = (DEFAULTS.recommended_model, DEFAULTS.tools.split(","), DEFAULTS.permission_mode)
     assert settings(configure()) == module
-    addressed = configure("--workspace", root, "--connection", "codex", "--model", "gpt-6-sol")
+    addressed = configure("--connection", "codex", "--model", "gpt-6-sol")
     assert settings(addressed) == ("gpt-6-sol", *module[1:])
     configure("--session", addressed, "--tools", "none", "--permission-mode", "ask")
     configure("--session", addressed, "--compaction-trigger", "12345")
@@ -1109,19 +1110,20 @@ def saved_settings(root, env):
                 record = root / f"{name}-request.json"
                 command = subprocess.run([RUI, "session", "start",
                                           "--record", str(record), "--key", "placement-start",
-                                          "--connection", "codex", "--model", "gpt-5.5", "--workspace", str(root)],
+                                          "--connection", "codex", "--model", "gpt-5.5"],
                                          env=selected_env, input="Saved placement evidence", text=True, capture_output=True, timeout=COMMAND_TIMEOUT)
                 assert command.returncode == 0, command
                 receipt = json.loads(command.stdout)
                 expected_store = (moved / "data" if relocate_store else moved).resolve()
                 assert receipt["context"]["store"] == str(expected_store), receipt
+                assert "workspace" not in receipt["configuration"], receipt
                 observed = subprocess.run([RUI, "request", "inspect", "--store", str(moved), "--key", "placement-start"],
                                           env=selected_env, text=True, capture_output=True, timeout=COMMAND_TIMEOUT)
                 assert observed.returncode == 0, observed
                 replay = subprocess.run([RUI, "request", "recover", "--store", str(moved), "--record", str(record), "--kind", "message"],
                                         env=selected_env, text=True, capture_output=True, timeout=COMMAND_TIMEOUT)
                 assert replay.returncode == 0, replay
-                configured = subprocess.run([RUI, "session", "configure", "--store", moved, "--workspace", root,
+                configured = subprocess.run([RUI, "session", "configure", "--store", moved,
                                              "--connection", "codex", "--model", "gpt-5.5", "--tools", "none"],
                                             env=selected_env, text=True, capture_output=True, timeout=COMMAND_TIMEOUT)
                 assert configured.returncode == 0, configured
@@ -1254,7 +1256,7 @@ def saved_settings_served(root, env):
         saved = host_command(env, "set", "--store", store, path, value)
         assert saved.returncode == 0, saved
 
-    docs, clash = mcp_server(["search"]), mcp_server(["bash"])
+    docs, clash = mcp_server(["search"]), mcp_server(["shell"])
     mcp_store = root / "saved-mcp"
     try:
         token_env = {**env, "RUI_TEST_MCP_TOKEN": "t"}
@@ -1268,14 +1270,14 @@ def saved_settings_served(root, env):
         host_ok(env, "pause", "--store", mcp_store)
         wait_for_processes(mcp_store, 0)
         names = offered_tool_names(mcp_store)
-        assert {"bash", "clash__bash", "search"} <= names, sorted(names)
+        assert {"shell", "clash__shell", "search"} <= names, sorted(names)
         host_ok(env, "unset", "--store", mcp_store, "tools.mcp.clash")
         started = run_start(mcp_store, token_env)
         assert started.returncode == 0, started.stderr
         host_ok(env, "pause", "--store", mcp_store)
         wait_for_processes(mcp_store, 0)
         names = offered_tool_names(mcp_store)
-        assert "clash__bash" not in names and "bash" in names, sorted(names)
+        assert "clash__shell" not in names and "shell" in names, sorted(names)
     finally:
         forced_crash_cleanup(mcp_store)
         for server in (docs, clash):
@@ -1283,7 +1285,7 @@ def saved_settings_served(root, env):
             server.server_close()
 
     responses = []
-    bash_fixture.add_exchange(responses, "timeout", "printf before; sleep 30")
+    bash_fixture.add_exchange(responses, "timeout", "printf before; sleep 30", directory=state)
     endpoint = model_fixture.SuccessEndpoint(responses)
     endpoint.start()
     store = root / "saved-served"
@@ -1300,7 +1302,7 @@ def saved_settings_served(root, env):
         assert started.returncode == 0, started.stderr
         sock = str(store_endpoint(store))
         create = {"version": WIRE, "kind": "configure", "store": str(store.resolve()), "key": "preset:create",
-                  "session": "", "preset": "review", "configuration": {"label": None, "workspace": str(root)}}
+                  "session": "", "preset": "review", "configuration": {"label": None}}
         created = post(sock, "configure", create)
         assert created["answer"]["status"] == "accepted", created
         inspected = post(sock, "inspect-session", {"version": WIRE, "kind": "inspect_session",
@@ -1308,9 +1310,10 @@ def saved_settings_served(root, env):
         assert inspected["session"]["model"] == "gpt-6-sol" and inspected["session"]["reasoning_effort"] == "low", inspected
         session = bash_fixture.configure(state, store, "timeout-config")
         model_fixture.message(state, store, "timeout-message", session, "execute")
-        action = model_fixture.wait_for(lambda: bash_fixture.action_for(store, session), "timeout Action")
+        action = bash_fixture.allow_open(state, store, "timeout", session)
         bash_fixture.allow(state, store, "timeout-allow", session, action["action"])
         model_fixture.wait_for(lambda: model_fixture.completed_observation(store, "timeout-message"), "timeout continuation")
+        assert len(endpoint.requests) == 3, len(endpoint.requests)
         result = bash_fixture.result_text(store, session)
         assert result.startswith("Bash timed_out.") and "after a 500 ms total budget" in result, result
     finally:
@@ -1337,7 +1340,7 @@ def saved_settings_served(root, env):
         assert started.returncode == 0, started.stderr
         configured = model_fixture.command(
             "session", "configure", "--store", tls_store, "--record", state / "tls-config.json", "--key", "tls-config",
-            "--workspace", model_fixture.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
+            "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
         assert configured["answer"]["status"] == "accepted", configured
         tls_session = configured["answer"]["session"]
         model_fixture.message(state, tls_store, "tls-message", tls_session, "over-tls")
@@ -1868,7 +1871,7 @@ def main():
             assert os_semantics.user_termios(actual_terminal) == os_semantics.user_termios(original_terminal), (actual_terminal, original_terminal, output)
             assert b"host_status" not in output and b'"diagnostics"' not in output, output
             assert instance(status(bare_store, bare_env))
-            listed = subprocess.run([RUI, "session", "list", "--store", bare_store, "--all"],
+            listed = subprocess.run([RUI, "session", "list", "--store", bare_store],
                 env=bare_env, capture_output=True, text=True, timeout=5)
             assert listed.returncode == 0 and json.loads(listed.stdout)["sessions"] == [], listed
             assert_configure_defaults(root, bare_store, bare_env)

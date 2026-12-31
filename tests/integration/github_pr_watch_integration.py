@@ -323,8 +323,6 @@ def watch_arguments(mode):
 def prove_watch(state, mode):
     case = pathlib.Path(state) / f"watch-{mode}"
     case.mkdir(mode=0o700)
-    workspace = case / "workspace"
-    workspace.mkdir()
     home = case / "home"
     home.mkdir()
     gh = install_gh(case / "bin", ["alice", "bob"])
@@ -350,7 +348,7 @@ def prove_watch(state, mode):
         diagnostics = HostDiagnostics(host)
         session = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6.2-sol", "--tools", "watch_github",
+            "--connection", "codex", "--model", "gpt-6.2-sol", "--tools", "watch_github",
             "--permission-mode", "ask",
         )["context"]["session"]
         fixture.message(case, store, "message", session, "Watch GitHub")

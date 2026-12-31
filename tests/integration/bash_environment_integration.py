@@ -3,7 +3,7 @@ import http.server
 from contextlib import ExitStack
 import json
 import os
-import re
+import shlex
 import shutil
 import os_semantics
 import subprocess
@@ -18,23 +18,15 @@ from host_process import TestHTTPServer, canonical_fixture_root, dispose_all, re
 HOST_SECRET = "host-only-secret-5c1e"
 CLIENT_PATH = "/client/bin:/usr/bin:/bin"
 STARTUP_MARKER = "BASH_STARTUP_MARKER"
-SHOW = ('printf "ENV[%s|%s|%s|%s|%s]" "${CLIENT_MARK-unset}" "${HOST_SECRET-unset}" '
-        '"${RUI_FAKE-unset}" "$PATH" "$RUI_SENDER_HANDLE"')
-RESULT = re.compile(r"ENV\[([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]")
-
-
-def session_of(request):
-    return fixture.instructions_session(fixture.request_system_prompt(request))
-
-
-def last_user_text(request):
-    return next(item["content"] for item in reversed(request["input"]) if item.get("role") == "user")[-1]["text"]
+SHOW = ('test -n "$RUI_SENDER_HANDLE" && printf "%s\\n" "$PWD" "${CLIENT_MARK-unset}" '
+        '"${HOST_SECRET-unset}" "${RUI_FAKE-unset}" "${LARGE_VARIABLE-unset}" "${LOCAL_MARK-unset}" "$PATH"')
+LOST = "Shell unavailable. Open a new shell."
 
 
 def tool_outputs(request):
     items = request["input"]
     last_user = max(index for index, item in enumerate(items) if item.get("role") == "user")
-    return [item["output"] for item in items[last_user:] if item.get("type") == "function_call_output"]
+    return [item for item in items[last_user:] if item.get("type") == "function_call_output"]
 
 
 class Model(TestHTTPServer):
@@ -42,24 +34,31 @@ class Model(TestHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.lock = threading.Lock()
-        self.calls = 0
+        self.proposals = {}
+        self.requests = []
         self.results = {}
 
-    def respond(self, request):
-        session = session_of(request)
-        outputs = tool_outputs(request)
+    def propose(self, session, key, calls):
         with self.lock:
-            self.calls += 1
-            name = f"call-{self.calls}"
-            if outputs:
-                found = RESULT.search(outputs[-1])
-                if found:
-                    self.results.setdefault(session, []).append((found.groups(), outputs[-1]))
-                return fixture.sse_answer(f"{name}-answer", f"{name}-reasoning", f"{name}-message", "done")[0]
-        text = last_user_text(request)
-        command = SHOW if text == "show" else f"printf show | rui session send --session {text.removeprefix('relay ')}"
-        arguments = json.dumps({"cmd": command, "timeout_ms": 20000, "description": "Report the environment"}, separators=(",", ":"))
-        return fixture.sse_tool_calls(f"{name}-calls", [("bash", f"{name}-call", arguments)])
+            assert session not in self.proposals and key not in self.results
+            self.proposals[session] = key, calls
+
+    def respond(self, request):
+        session = fixture.instructions_session(fixture.request_system_prompt(request))
+        with self.lock:
+            self.requests.append(request)
+            key, calls = self.proposals[session]
+            if not tool_outputs(request):
+                return fixture.sse_tool_calls(f"{key}-calls", calls)
+            del self.proposals[session]
+            self.results[key] = request
+        return fixture.sse_answer(f"{key}-answer", f"{key}-reasoning", f"{key}-message", "done")[0]
+
+    def outputs(self, key, calls):
+        request = wait_for(lambda: self.results.get(key), f"{key} continuation", timeout=20)
+        outputs = tool_outputs(request)
+        assert [item["call_id"] for item in outputs] == [call[1] for call in calls], outputs
+        return [item["output"] for item in outputs]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -83,27 +82,31 @@ def terminal(home, **variables):
     return {"PATH": CLIENT_PATH, "HOME": str(home), "RUI_FAKE": "stripped", **variables}
 
 
-def run(environment, *args, expect=0, input=None):
+def run(environment, *args, input=None, cwd=None):
     completed = subprocess.run([str(fixture.RUI), *map(str, args)], text=True, capture_output=True,
-                            timeout=15, env=environment, input=input)
-    assert completed.returncode == expect, (args, completed)
+                               timeout=15, env=environment, input=input, cwd=cwd)
+    assert completed.returncode == 0, (args, completed)
     return completed
 
 
-def raw_message(socket_path, store, key, session, header, entries):
-    body = json.dumps({"version": host_process.WIRE_VERSION, "kind": "message", "store": str(store), "key": key, "session": session,
-                       "text": {"state": "value", "value": "show"}},
-                      separators=(",", ":")).encode()
+def raw_message(socket_path, store, key, session, header=b"", entries=b""):
+    body = entries + json.dumps({"version": host_process.WIRE_VERSION, "kind": "message", "store": str(store),
+                                 "key": key, "session": session, "text": {"state": "value", "value": "show"}},
+                                separators=(",", ":")).encode()
     with os_semantics.unix_stream() as connection:
         connection.settimeout(10)
         connection.connect(socket_path)
         connection.sendall(b"POST /v1/message HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n"
-                           + header + f"Content-Length: {65537 + len(body)}\r\n\r\n".encode() + entries)
+                           + header + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
         response = b""
         while part := connection.recv(65536):
             response += part
     head, reply = response.split(b"\r\n\r\n", 1)
     return int(head.split(b" ")[1]), json.loads(reply)
+
+
+def change(call_id, identity, directory):
+    return "shell", call_id, json.dumps({"operation": "configure", "id": identity, "directory": str(directory)})
 
 
 def main(placement="default"):
@@ -114,8 +117,10 @@ def main(placement="default"):
     try:
         home = state / "home"
         home.mkdir()
-        workspace = state / "workspace"
-        workspace.mkdir()
+        alpha, beta, other = (state / name for name in ("alpha", "beta", "unrelated"))
+        for directory in (alpha, beta, other):
+            directory.mkdir()
+            (directory / "AGENTS.md").write_text(f"guidance-{directory.name}-only")
         store = state / "store"
         installed = state / "bin" / "rui"
         installed.parent.mkdir()
@@ -132,72 +137,116 @@ def main(placement="default"):
             fixture.host_arguments(store, f"http://127.0.0.1:{endpoint.server_port}/responses"),
             env={"PATH": os.environ["PATH"], "HOME": str(home), "HOST_SECRET": HOST_SECRET},
             required_fields={"execution": "enabled"})
-        rui_dir = str(fixture.RUI.parent)
 
         def configure(environment):
-            reply = json.loads(run(environment, "session", "configure", "--store", store, "--workspace", workspace,
-                                   "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash",
-                                   "--permission-mode", "bypass").stdout)
+            reply = json.loads(run(environment, "session", "configure", "--store", store,
+                                   "--connection", "codex", "--model", "gpt-6-sol", "--tools", "shell",
+                                   "--permission-mode", "bypass", cwd=other).stdout)
             return reply["context"]["session"]
 
-        def send(environment, session, text, key, expect=0):
-            return run(environment, "session", "send", "--store", store, "--session", session,
-                       "--record", state / f"{key}.json", "--key", key, input=text, expect=expect)
+        def send(environment, session, key, calls, *, cwd=home):
+            endpoint.propose(session, key, calls)
+            record = state / f"{key}.json"
+            run(environment, "session", "send", "--store", store, "--session", session,
+                "--record", record, "--key", key, input=key, cwd=cwd)
+            saved = record.read_text()
+            assert all(part not in saved for part in ("terminal-", CLIENT_PATH, "xxxxxxxx", str(other))), saved
+            return endpoint.outputs(key, calls)
 
-        def next_result(session, count):
-            results = wait_for(lambda: endpoint.results.get(session, [])[count:] or None,
-                               f"Bash result {count + 1} of {session}", timeout=20)
-            fields, output = results[0]
-            assert STARTUP_MARKER not in output, output
-            assert fields[-1], output
-            return fields[:-1]
+        def check(output, directory):
+            status, stream, cwd, *values, path = output.splitlines()
+            assert status == "Bash succeeded. Exit code: 0." and stream == "stdout:", output
+            assert cwd == str(directory) and values == ["unset"] * 5, output
+            assert path.split(":")[0] == str(installed.parent) and "/client/bin" not in path, path
+            return path
 
         startup = state / "startup.bash"
-        startup.write_text(f"printf '{STARTUP_MARKER}\n'\n")
+        startup.write_text(f"printf '{STARTUP_MARKER}\\n'\n")
         a = terminal(home, CLIENT_MARK="terminal-a", BASH_ENV=str(startup))
+        b = terminal(home, CLIENT_MARK="terminal-b", PATH="/different-client/bin:/bin")
         session = configure(a)
-        send(a, session, "show", "first")
-        assert next_result(session, 0) == ("terminal-a", "unset", "unset", f"{rui_dir}:{CLIENT_PATH}")
-        saved = (state / "first.json").read_text()
-        assert "terminal-a" not in saved and CLIENT_PATH not in saved, saved
-
-        b = terminal(home, CLIENT_MARK="terminal-b")
-        send(b, session, "show", "second")
-        assert next_result(session, 1)[0] == "terminal-b"
-
-        relay = configure(a)
-        send(terminal(home, CLIENT_MARK="terminal-p"), relay, f"relay {session}", "relay-person")
-        assert next_result(session, 2)[0] == "terminal-p"
-        quiet = configure(a)
-        send(terminal(home, CLIENT_MARK="terminal-p"), relay, f"relay {quiet}", "relay-quiet")
-        assert next_result(quiet, 0)[0] == "terminal-p"
+        opened = send(a, session, "first", [fixture.shell_open("open-a", alpha), fixture.shell_open("open-b", beta)], cwd=other)
+        for result, directory in zip(opened, (alpha, beta), strict=True):
+            setup = json.loads(result)
+            assert setup["directory"] == str(directory) and f"guidance-{directory.name}-only" in setup["guidance"], setup
+        left = fixture.shell_id(endpoint.results["first"], "open-a")
+        right = fixture.shell_id(endpoint.results["first"], "open-b")
+        assert left != right
+        first, second = send(a, session, "show", [
+            fixture.shell_run("show-a", left, SHOW + f"; export LOCAL_MARK=dirty; cd {shlex.quote(str(other))}"),
+            fixture.shell_run("show-b", right, SHOW),
+        ], cwd=other)
+        path = check(first, alpha)
+        assert check(second, beta) == path
+        again, unchanged = send(b, session, "second", [fixture.shell_run("again-a", left, SHOW),
+                                                       fixture.shell_run("again-b", right, SHOW)])
+        assert check(again, alpha) == check(unchanged, beta) == path
 
         large = terminal(home, CLIENT_MARK="terminal-large", LARGE_VARIABLE="x" * (64 * 1024))
-        refused = send(large, session, "show", "large", expect=2)
-        assert "nothing was sent" in refused.stderr and "LARGE_VARIABLE" in refused.stderr, refused.stderr
-        unsent = json.loads(run(b, "request", "inspect", "--store", store, "--key", "large").stdout)
-        assert unsent["observation"]["status"] == "absent", unsent
-        recovered = json.loads(run(terminal(home, CLIENT_MARK="terminal-c"), "request", "recover", "--store", store,
+        output, = send(large, session, "large", [fixture.shell_run("large-call", left, SHOW)])
+        assert check(output, alpha) == path
+        recovered = json.loads(run(b, "request", "recover", "--store", store,
                                    "--record", state / "large.json", "--kind", "message").stdout)
-        assert recovered["answer"]["status"] == "accepted" and recovered["answer"]["replayed"] is False, recovered
-        assert next_result(session, 3)[0] == "terminal-c"
-        saved = (state / "large.json").read_text()
-        assert "terminal-" not in saved and "xxxxxxxx" not in saved, saved
+        assert recovered["answer"]["status"] == "accepted" and recovered["answer"]["replayed"] is True, recovered
 
-        socket_path = fields["socket"]
-        for key, header, entries, status, code in (
-            ("raw-missing", b"", b"", 400, "environment_required"),
-            ("raw-large", b"X-Rui-Environment-Bytes: 65537\r\n", b"", 413, "environment_too_large"),
-            ("raw-malformed", b"X-Rui-Environment-Bytes: 3\r\n", b"A=1", 400, "invalid_environment"),
-            ("raw-repeated", b"X-Rui-Environment-Bytes: 8\r\n", b"A=1\0A=2\0", 400, "invalid_environment"),
+        relay = configure(a)
+        send(b, relay, "relay-open", [fixture.shell_open("peer-open", beta)])
+        peer = fixture.shell_id(endpoint.results["relay-open"], "peer-open")
+        forbidden = state / "cross-session"
+        foreign, = send(a, relay, "foreign", [fixture.shell_run("peer-invalid", left, f"touch {shlex.quote(str(forbidden))}")])
+        assert foreign == LOST and not forbidden.exists(), foreign
+        quiet = configure(a)
+        for target, key, calls in ((session, "peer-existing", [fixture.shell_run("peer-show", left, SHOW)]),
+                                   (quiet, "peer-first", [fixture.shell_open("quiet-open", alpha)])):
+            endpoint.propose(target, key, calls)
+            command = f"printf show | rui session send --session {target}"
+            sent, = send(b, relay, f"relay-{key}", [fixture.shell_run(f"send-{key}", peer, command, timeout_ms=20000)])
+            assert sent.startswith("Bash succeeded. Exit code: 0."), sent
+            result, = endpoint.outputs(key, calls)
+            if target == session:
+                assert check(result, alpha) == path
+        quiet_id = fixture.shell_id(endpoint.results["peer-first"], "quiet-open")
+        output, = send(a, quiet, "quiet-show", [fixture.shell_run("quiet-call", quiet_id, SHOW)])
+        assert check(output, alpha) == path
+
+        failed, = send(b, session, "failed-change", [change("bad-directory", left, state / "absent")])
+        assert "Shell setup failed" in failed and str(state / "absent") not in failed, failed
+        output, = send(b, session, "unchanged", [fixture.shell_run("still-a", left, SHOW)])
+        assert check(output, alpha) == path
+        moved, = send(b, session, "change", [change("change-a", left, beta)])
+        changed = json.loads(moved)
+        assert changed["id"] == left and changed["directory"] == str(beta) and "guidance-beta-only" in changed["guidance"], moved
+        send(b, session, "close", [("shell", "close-b", json.dumps({"operation": "close", "id": right}))])
+        closed, = send(b, session, "closed", [fixture.shell_run("closed-b", right, f"touch {shlex.quote(str(forbidden))}")])
+        assert closed == LOST and not forbidden.exists(), closed
+        calls = [fixture.shell_run("raw-show", left, SHOW)]
+        endpoint.propose(session, "raw", calls)
+        status, reply = raw_message(fields["socket"], fields["store"], "raw", session)
+        assert status == 200 and reply["answer"]["status"] == "accepted", reply
+        output, = endpoint.outputs("raw", calls)
+        assert check(output, beta) == path
+
+        for key, header, entries in (
+            ("raw-zero", b"X-Rui-Environment-Bytes: 0\r\n", b""),
+            ("raw-large", b"X-Rui-Environment-Bytes: 65537\r\n", b""),
+            ("raw-malformed", b"X-Rui-Environment-Bytes: 3\r\n", b"A=1"),
+            ("raw-repeated", b"X-Rui-Environment-Bytes: 8\r\n", b"A=1\0A=2\0"),
         ):
-            answered, reply = raw_message(socket_path, fields["store"], key, session, header, entries)
-            assert (answered, reply["code"]) == (status, code), (key, answered, reply)
+            answered, reply = raw_message(fields["socket"], fields["store"], key, session, header, entries)
+            assert (answered, reply["code"]) == (400, "invalid_environment"), (key, answered, reply)
             absent = json.loads(run(b, "request", "inspect", "--store", store, "--key", key).stdout)
             assert absent["observation"]["status"] == "absent", absent
-        assert len(endpoint.results[session]) == 4, endpoint.results
+        assert len(endpoint.requests) == 2 * len(endpoint.results) and not endpoint.proposals
+        for request in endpoint.requests:
+            text = json.dumps(request)
+            assert all(token not in text for token in (HOST_SECRET, "terminal-", STARTUP_MARKER, "guidance-unrelated-only"))
+            for item in request["input"]:
+                if "guidance-" in json.dumps(item):
+                    assert item.get("type") == "function_call_output" and item["call_id"] in {
+                        "open-a", "open-b", "peer-open", "quiet-open", "change-a",
+                    }, item
         completed = True
-        print(f"bash environment {placement} passed: first Bash, later terminal, peer rank and fill, size refusal and recovery, Host refusals", flush=True)
+        print(f"shell isolation {placement} passed with explicit directories, guidance, peer sends and header refusals", flush=True)
     finally:
         incoming = sys.exc_info()[1]
         cleanups = []

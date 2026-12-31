@@ -40,15 +40,6 @@ class Call(NamedTuple):
     def paced(self, speed):
         return self._replace(first_s=self.first_s / speed, duration_s=self.duration_s / speed, delay=self.delay / speed)
 
-    @property
-    def arguments(self):
-        if self.tool == 'read_transcript':
-            return {'kinds': ['received'], 'limit': 2}
-        if self.tool == 'skill':
-            return {'operation': 'invoke', 'name': 'demo'}
-        pause = f'sleep {self.delay} && ' if self.delay else ''
-        return {'cmd': pause + f"printf '%0{self.output_bytes}d' 0", 'timeout_ms': None, 'description': 'Generate test output'}
-
 
 def turn(rng):
     length = rng.choices([1, 2, 4, 8, 16, 32, 64], weights=[28, 20, 20, 16, 8, 6, 2])[0]
@@ -58,8 +49,8 @@ def turn(rng):
         size = rng.choice([256, 512, 1024, 2048]) if length >= 8 else rng.choice([128, 256, 512])
         tool = None
         if index + 1 < length:
-            tool = rng.choices(['bash', 'read_transcript', 'skill'], weights=[8, 1, 1])[0]
-        delay = rng.choices([0, 1, 5, 25], weights=[5, 2, 2, 1])[0] if tool == 'bash' else 0
+            tool = rng.choices(['shell', 'read_transcript', 'read'], weights=[8, 1, 1])[0]
+        delay = rng.choices([0, 1, 5, 25], weights=[5, 2, 2, 1])[0] if tool == 'shell' else 0
         yield Call(first, duration, size, tool, delay, rng.choice([256, 1024, 2048, 8192, 16384]))
 
 
@@ -82,12 +73,8 @@ def schedule(agent, speed=1):
 def isolated():
     yield 0
     while True:
-        yield Call(.05, .25, 256, 'bash', 0, 1024)
+        yield Call(.05, .25, 256, 'shell', 0, 1024)
         yield Call(.05, .25, 256, None, 0, 0)
-
-
-def action_kind(tool):
-    return 'shell' if tool == 'bash' else tool
 
 
 def plan(agents, profile):
@@ -152,10 +139,10 @@ def agent_rows(agent, source, horizon):
 def action_of(call):
     if call.tool is None:
         return None
-    if call.tool == 'bash':
-        arguments = call.arguments
-        return {'kind': 'shell', 'command': arguments['cmd'], 'description': arguments['description'],
-                'sleep_ns': round(call.delay * NS), 'output_bytes': call.output_bytes}
+    if call.tool == 'shell':
+        pause = f'sleep {call.delay} && ' if call.delay else ''
+        return {'kind': 'shell', 'command': pause + f"printf '%0{call.output_bytes}d' 0",
+                'description': 'Generate test output', 'sleep_ns': round(call.delay * NS), 'output_bytes': call.output_bytes}
     return {'kind': call.tool, 'sleep_ns': 0, 'output_bytes': call.output_bytes}
 
 
@@ -178,7 +165,7 @@ def trace_view(run, calls):
     view = TraceView(begin / NS, end / NS, set(), {}, {})
     for row in rows:
         response_id = row['response_id']
-        if row['kind'] == 'shell':
+        if row['kind'] in ('shell', 'read'):
             view.all_bash.add(response_id)
         if row['kind'] is not None and begin <= row['sent_ns'] < end:
             view.flushed[response_id] = report_kind(row), row['sent_ns'] / NS, row['sleep_ns'] / NS

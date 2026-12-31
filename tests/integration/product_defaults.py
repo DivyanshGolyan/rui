@@ -82,8 +82,8 @@ def compaction_trigger(provider, model, *, catalog_provider=DEFAULT_CATALOG_PROV
     return min(provider_trigger, model_trigger, step_trigger)
 
 
-def codex_wait_configuration(workspace) -> dict:
-    return {"workspace": str(workspace), "connection": "codex", "model": "gpt-6-sol", "tools": ["bash"],
+def codex_wait_configuration() -> dict:
+    return {"connection": "codex", "model": "gpt-6-sol", "tools": [],
             "permissionMode": "ask", "effort": "medium"}
 
 

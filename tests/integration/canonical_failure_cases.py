@@ -62,7 +62,7 @@ def expect_mutation_error(result, saved, *, human=False, status=500,
 
 def producer_cases(state):
     commands = {
-        "configure": ["session", "configure", "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol"],
+        "configure": ["session", "configure", "--connection", "codex", "--model", "gpt-6-sol"],
         "message": ["session", "send"],
         "permission-decision": ["action", "allow", "--action", "7"],
         "permission-denial": ["action", "deny", "--action", "7"],
@@ -192,7 +192,7 @@ def committed_cases(state):
     host = fixture.start_host(store, None)
     try:
         configured = invoke(home, "session", "configure", "--store", store,
-            "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         assert configured.returncode == 0, configured
         session = json.loads(configured.stdout)["answer"]["session"]
         proxy = ReplyProxy(host, "/v1/message")
@@ -276,8 +276,9 @@ def interactive_cases(state, binding=False, null_code=False):
     home = state / ("null-interactive" if null_code else "binding-interactive" if binding else "interactive")
     home.mkdir()
     store = home / "store"
-    tool = fixture.sse_tool_calls("canonical-tool", [("bash", "canonical-call",
-        '{"cmd":"true","timeout_ms":null,"description":"Check successful shell exit"}')])
+    arguments = json.dumps({"cmd": "true", "operation": "run", "id": "0" * 32,
+                            "description": "Check successful shell exit"}, separators=(",", ":"))
+    tool = fixture.sse_tool_calls("canonical-tool", [("shell", "canonical-call", arguments)])
     release_tool = threading.Event()
     endpoint = fixture.SuccessEndpoint([(tool, release_tool) if binding else tool,
         fixture.sse_answer("canonical-answer", "canonical-reason", "canonical-message", "denied tool saved")[0],
@@ -287,7 +288,7 @@ def interactive_cases(state, binding=False, null_code=False):
     host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
     try:
         configured = invoke(home, "session", "configure", "--store", store,
-            "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         assert configured.returncode == 0, configured
         session = json.loads(configured.stdout)["answer"]["session"]
         codex.credentials(home / ".config/rui/codex.json")
@@ -330,7 +331,8 @@ def interactive_cases(state, binding=False, null_code=False):
                         proposal = human.keyed_frame(master, b"",
                             lambda frame, x, y: human.CHOICE in frame and title in frame)
                         rows = [row.strip() for row in proposal.splitlines()]
-                        assert rows.count(title) == 1 and "$ true" in rows, proposal
+                        assert rows.count(title) == 1 and "Tool: shell" in rows and "Arguments:" in rows, proposal
+                        assert '"operation":"run"' in proposal and '"cmd":"true"' in proposal, proposal
                         proposal += human.action_ready(ready_read, master)
                         proposal += human.pick_deny(master)
                     else:
@@ -529,14 +531,14 @@ def permission_read_cases(state):
     home = state / "permission-read"
     home.mkdir()
     store = home / "store"
-    endpoint = fixture.SuccessEndpoint([fixture.sse_tool_calls("permission-read", [("bash", "permission-call",
-        '{"cmd":"true","timeout_ms":null,"description":"Check successful shell exit"}')])])
+    endpoint = fixture.SuccessEndpoint([fixture.sse_tool_calls("permission-read", [
+        fixture.shell_open("permission-call", state)])])
     endpoint.start()
     host = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         configured = invoke(home, "session", "configure", "--store", store,
-            "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol",
+            "--connection", "codex", "--model", "gpt-6-sol",
             "--permission-mode", "ask")
         assert configured.returncode == 0, configured
         session = json.loads(configured.stdout)["answer"]["session"]
@@ -577,7 +579,7 @@ def permission_read_cases(state):
                 screen = ScreenCapture(COLUMNS, ROWS)
                 screen.listener = lambda shown, x, y: frames.append(shown)
                 screen.feed(output)
-                assert not any("Allow once" in frame or "\n  $ true\n" in frame for frame in frames), frames
+                assert not any("Allow once" in frame or '"operation":"open"' in frame for frame in frames), frames
                 assert len(proxy.exchanges) == 1 and proxy.mutations == [], proxy.mutations
                 assert {path.name: path.read_bytes() for path in records.glob("*.json")} == before
                 actual = termios.tcgetattr(slave)
@@ -600,13 +602,14 @@ def permission_read_cases(state):
                 close_pty(master)
                 close_pty(slave)
         configured = invoke(home, "session", "configure", "--store", store,
-            "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol")
+            "--connection", "codex", "--model", "gpt-6-sol")
         assert configured.returncode == 0, configured
         fold_session = json.loads(configured.stdout)["answer"]["session"]
         with endpoint.lock:
             endpoint.responses.extend([
-                fixture.sse_tool_calls("fold-read", [("bash", "fold-read-call",
-                    '{"cmd":"printf saved-output","timeout_ms":null,"description":"Read saved fold output"}')]),
+                fixture.sse_tool_calls("fold-setup", [fixture.shell_open("fold-open", state)]),
+                lambda request: fixture.sse_tool_calls("fold-read", [fixture.shell_run("fold-read-call",
+                    fixture.shell_id(request, "fold-open"), "printf saved-output", description="Read saved fold output")]),
                 fixture.sse_answer("fold-answer", "fold-reason", "fold-message", "saved fold ready")[0],
             ])
         sent = invoke(home, "session", "send", "--store", store, "--session", fold_session,
@@ -624,9 +627,9 @@ def permission_read_cases(state):
             position="0", ordinal=None, direction="forward", kinds=["tool_result"], limit="2")
         assert head.startswith(b"HTTP/1.1 200 "), (head, page)
         items = json.loads(page)["items"]
-        assert len(items) == 1, items
+        assert len(items) == 2, items
         fold_content = {"session": fold_session,
-            **{field: items[0][field] for field in ("position", "ordinal")}}
+            **{field: items[1][field] for field in ("position", "ordinal")}}
         armed = threading.Event()
         proxy = ReplyProxy(host, "/v1/activity-content", lambda reply: response if armed.is_set() else reply,
             match_record=fold_content)
@@ -640,6 +643,11 @@ def permission_read_cases(state):
             before_fold = len(proxy.exchanges)
             armed.set()
             os.write(master, b"\x1b[Z\x1b[A\r")
+            human.read_terminal(master, "Read saved fold output")
+            rows = human.current_screen(master).splitlines()
+            row, line = next((i, line) for i, line in enumerate(rows, 1) if "Read saved fold output" in line)
+            column = line.index("Read saved fold output") + 1
+            os.write(master, f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m".encode())
             human.read_terminal(master, "host_busy", timeout=10)
             output = human.current_screen(master)
             from terminal_screen import footer_text
@@ -720,7 +728,7 @@ def keyed_observation_cases(state, only="keyed"):
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         kinds = ("configure", "message", "session_stop", "model_interruption", "permission_decision")
-        commands = (["session", "configure", "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol"],
+        commands = (["session", "configure", "--connection", "codex", "--model", "gpt-6-sol"],
             ["session", "send"], ["session", "stop"],
             ["session", "interrupt-model", "--turn", "733", "--operation", "911"], ["action", "allow", "--action", "721"])
         keys = {}

@@ -150,6 +150,7 @@ class Exchange(socketserver.BaseRequestHandler):
         head, body = data.split(b"\r\n\r\n", 1)
         rule = self.server.rule()
         fields = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:])
+        assert all(key.lower() != b"x-rui-environment-bytes" for key in fields), "retired environment header"
         if b"Upgrade" in fields:
             return self.splice(head + b"\r\n\r\n" + body)
         length = int(fields[b"Content-Length"])
@@ -158,7 +159,7 @@ class Exchange(socketserver.BaseRequestHandler):
             assert part, "truncated request body"
             body += part
         route = head.split(b" ")[1].decode()
-        record = body[int(fields.get(b"X-Rui-Environment-Bytes", b"0")):]
+        record = body
         if route in ("/v1/message", "/v1/control/permission-decision"):
             rule.mutations.append((route, record))
         gate, after = rule.beside.get(route, (None, None))

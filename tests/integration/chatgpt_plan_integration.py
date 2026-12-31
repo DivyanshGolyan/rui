@@ -182,7 +182,7 @@ def run():
         assert host_process.capability_routes(status["capabilities"])["chatgpt"] == "chatgpt_plan", status
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", fixture.fixture_workspace(),
+            "--key", "configure",
             "--connection", "chatgpt", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted", configured
@@ -251,6 +251,8 @@ def run():
         assert limited["result"] == {"status": "failed", "code": "provider_quota"}, limited
         assert limited["binding"]["attempt"] == "1" and len(endpoint.requests) == 5, (limited, len(endpoint.requests))
 
+        prompt = fixture.model_instructions(store=store, session=session, model="gpt-6-sol")
+        assert all(fixture.request_system_prompt(json.loads(body)) == prompt for body in endpoint.requests)
         for status, body in ((500, b'{"error":"unavailable"}'), (401, b"stale token")):
             with endpoint.lock:
                 endpoint.models = (200, PLAN_MODELS)

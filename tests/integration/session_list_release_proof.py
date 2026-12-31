@@ -96,7 +96,7 @@ def remaining(invocation):
 def listing(client, store):
     began_ns = time.monotonic_ns()
     deadline = time.monotonic() + 10
-    result = subprocess.run([client, store, "-", "0"], capture_output=True, timeout=10)
+    result = subprocess.run([client, store, "0"], capture_output=True, timeout=10)
     invocation = (began_ns, time.monotonic_ns(), deadline)
     assert result.returncode == 0, (result.returncode, result.stderr)
     fixture.assert_empty_full(json.loads(result.stdout))

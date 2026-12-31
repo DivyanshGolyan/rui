@@ -502,11 +502,13 @@ class StreamHandler(socketserver.BaseRequestHandler):
         return polling
 
 
-def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, environment=b"", profile=None, **fields):
+def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, profile=None, **fields):
     if deadline is not None:
         deadline = min(deadline, time.monotonic() + timeout)
     identity = store if isinstance(store, str) else str(store.resolve())
-    payload = environment + json.dumps({"version": host_process.WIRE_VERSION, "kind": kind, "store": identity,
+    if "environment" in fields:
+        raise TypeError("closed_host_request does not accept an environment")
+    payload = json.dumps({"version": host_process.WIRE_VERSION, "kind": kind, "store": identity,
                           **fields}, separators=(",", ":")).encode()
     with os_semantics.unix_stream() as connection:
         def set_timeout():
@@ -520,7 +522,6 @@ def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, 
         connection.sendall(
             f"POST /v1/{kind.replace('_', '-')} HTTP/1.1\r\n".encode()
             + b"Content-Type: application/json\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n"
-            + (f"X-Rui-Environment-Bytes: {len(environment)}\r\n".encode() if kind == "message" else b"")
             + (b"X-Rui-Profile: 1\r\nX-Rui-Memory: 1\r\n" if profile is not None else b"")
             + f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
         )

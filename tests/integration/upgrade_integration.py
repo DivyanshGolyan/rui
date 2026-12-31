@@ -758,8 +758,10 @@ class TerminalScreen:
         facts = report["session"]
         assert facts["reference"] == session, report
         assert report["selected_message"] is None and report["recent_messages"] == [], report
-        listing = case.json("session", "list", "--store", case.store, "--all")
+        assert "workspace" not in facts, report
+        listing = case.json("session", "list", "--store", case.store)
         assert {row["reference"] for row in listing["sessions"]} == {session}, listing
+        assert all("workspace" not in row for row in listing["sessions"]), listing
         return facts
 
     def empty_overview(self, case, session, *, ready=False):
@@ -1325,12 +1327,18 @@ def tool_custody_cases(root, binary, releases, operation):
                 command += " 2>" + shlex.quote(str(diagnostic))
                 if not leader:
                     command += "; printf installer-shell-retained"
-                arguments = json.dumps({"cmd": command, "description": "Upgrade from a Host Bash tool", "timeout_ms": 90000})
-                endpoint.responses.append(fixture.sse_tool_calls(name, [("bash", name, arguments)]))
+
+                def run_upgrade(request):
+                    shell = fixture.shell_id(request, "setup")
+                    call = fixture.shell_run(name, shell, command, description="Upgrade from a Host shell", timeout_ms=90000)
+                    return fixture.sse_tool_calls(name, [call])
+
+                endpoint.responses.append(fixture.sse_tool_calls("open", [fixture.shell_open("setup", origin.root)]))
+                endpoint.responses.append(run_upgrade)
                 endpoint.responses.append(fixture.sse_answer(name + "-after", "reason", "message", "done")[0])
                 session = origin.json("session", "configure", "--store", origin.store,
-                    "--workspace", origin.root, "--connection", "codex", "--model", "gpt-6-luna",
-                    "--tools", "bash", "--permission-mode", "bypass")["answer"]["session"]
+                    "--connection", "codex", "--model", "gpt-6-luna",
+                    "--tools", "shell", "--permission-mode", "bypass")["answer"]["session"]
                 origin.json("session", "send", "--store", origin.store, "--session", session, input="upgrade now")
 
                 if operation == "restart":
@@ -1379,7 +1387,7 @@ def terminal_setup(c):
     credentials(credential)
     c.run("defaults", "configure", "--connection", "codex", "--model", "gpt-6-luna")
     configured = c.json("session", "configure", "--store", c.store,
-        "--workspace", c.root, "--connection", "codex", "--model", "gpt-6-luna")
+        "--connection", "codex", "--model", "gpt-6-luna")
     return configured["answer"]["session"], credential.read_bytes()
 
 
@@ -1543,8 +1551,9 @@ def conversation_case(root, binary, releases, artifacts):
             screen.send(info_click(screen.observe()).decode())
             screen.until(lambda: "unavailable" not in screen.capture.completed
                          and all(value in screen.capture.completed for value in
-                                 ("Copy last answer", "Model", "Folder", "gpt-6-luna")),
+                                 ("Copy last answer", "Model", "Allowed tools", "gpt-6-luna")),
                          "ready chat info reads the relaunched Host")
+            assert "Folder" not in screen.capture.completed, screen.capture.completed
             screen.until(lambda: "conXversation β draft" in (composer_text(screen.capture.completed) or "").split("\n"),
                          "chat info keeps the draft in the composer")
             screen.save(artifacts, "conversation-returned")
@@ -1583,7 +1592,7 @@ def browsing_case(root, binary, releases, artifacts):
         old_host, previous = c.start_host(extra=args[5:])
         session, _ = terminal_setup(c)
         c.json("session", "configure", "--store", c.store, "--session", session, "--label", "OtherNode")
-        parent = c.json("session", "configure", "--store", c.store, "--workspace", c.root, "--connection", "codex",
+        parent = c.json("session", "configure", "--store", c.store, "--connection", "codex",
                         "--model", name, "--label", "RootNode", "--permission-mode", "bypass", "--tools", "start_agent")["answer"]["session"]
 
         def send(reference, text):
@@ -1994,7 +2003,7 @@ def first_click_watch_cases(root, binary, releases):
                         credential = directory / "codex.json"
                         credentials(credential)
                         c.run("defaults", "configure", "--connection", "codex", "--model", "gpt-6-terra")
-                        session = c.json("session", "configure", "--store", c.store, "--workspace", c.root,
+                        session = c.json("session", "configure", "--store", c.store,
                                          "--connection", "codex", "--model", "gpt-6-terra")["answer"]["session"]
                         before_session = c.json("session", "inspect", "--store", c.store, "--session", session)["session"]
                         credential_before = credential.read_bytes()

@@ -229,10 +229,11 @@ class MatrixTest(unittest.TestCase):
         mocks = {name: Mock() for name in names}
         mocks["refused_child_routes"] = Mock()
         mocks["model_choice_refresh"] = Mock()
-        mocks["child_choice_preserves_ambiguity"] = Mock()
-        with patch.object(cases, "profile_worlds", worlds), patch.multiple(cases, **mocks):
+        inherited = Mock()
+        with patch.object(cases, "profile_worlds", worlds), patch.object(cases, "inherited_choice_does_not_seed", inherited), \
+                patch.multiple(cases, **mocks):
             cases.main()
-        mocks.pop("child_choice_preserves_ambiguity").assert_called_once_with()
+        inherited.assert_called_once_with()
         mocks.pop("refused_child_routes").assert_called_once_with()
         self.assertEqual(mocks.pop("model_choice_refresh").call_args_list, [call(), call(prewarm=True)])
         for name, scenario in mocks.items():

@@ -56,7 +56,7 @@ class World:
         return result.stdout
 
     def session(self, *args):
-        reply = json.loads(self.run("session", "configure", "--store", self.store, "--workspace", self.workspace,
+        reply = json.loads(self.run("session", "configure", "--store", self.store,
                                     "--connection", "codex", "--model", "gpt-6-luna", *args))
         return reply["answer"]["session"]
 

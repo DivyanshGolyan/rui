@@ -71,7 +71,7 @@ def actor_after_classification(diagnostics, began_ns, deadline, pending_phase, s
 
 
 def instance(store):
-    match = re.fullmatch(r"ready ([0-9a-f]{32}) \d+ true [a-z_]+ [1-9]\d* \d+", status(store))
+    match = re.fullmatch(r"ready ([0-9a-f]{32}) \d+ [a-z_]+ [1-9]\d* \d+", status(store))
     assert match, status(store)
     return match.group(1)
 
@@ -109,13 +109,18 @@ def mixed_effect_drain(provider_first):
             f"printf ready > {shlex.quote(str(ready))}; "
             f"for ((i=0; i<600; i++)); do printf 'alive\\n' >> {quoted_events}; sleep 0.05; done"
         )
-        proposal = fixture.sse_tool_calls("bash-proposal", [
-            ("bash", "bash-call", json.dumps({"cmd": command, "timeout_ms": None, "description": "Write Host stop lifecycle events"}))
-        ])
+
+        def propose(request):
+            if any(item.get("type") == "function_call_output" for item in request["input"]):
+                call = fixture.shell_run("bash-call", fixture.shell_id(request, "stop-open"), command,
+                                         description="Write Host stop lifecycle events")
+                return fixture.sse_tool_calls("bash-proposal", [call])
+            return fixture.sse_tool_calls("stop-setup", [fixture.shell_open("stop-open", state)])
+
         large = fixture.sse_answer("held-provider", "private-reason", "answer", "x" * (125 * 1024))[0]
         provider_release = threading.Event()
         endpoint = fixture.SuccessEndpoint([], responses_by_input={
-            "bash": proposal, "provider": (fixture.ResponseSpec(large, {}), provider_release)})
+            "bash": propose, "provider": (fixture.ResponseSpec(large, {}), provider_release)})
         endpoint.start()
         host = None
         diagnostics = None
@@ -129,8 +134,8 @@ def mixed_effect_drain(provider_first):
             diagnostics = HostDiagnostics(host)
             bash_session = bash_fixture.configure(state, store, "configure-bash")
             fixture.message(state, store, "message-bash", bash_session, "bash")
-            action = fixture.wait_for(lambda: bash_fixture.action_for(store, bash_session), "Bash proposal")
-            proposal_cleanup = diagnostics.wait("cleanup_completed")[0]["operation"]
+            action = bash_fixture.allow_open(state, store, "mixed-stop", bash_session)
+            proposals = diagnostics.wait("cleanup_completed", count=2, action=None)
             provider_session = fixture.configure(state, store, "configure-provider", None, "gpt-6-sol")
 
             def launch_bash():
@@ -140,7 +145,7 @@ def mixed_effect_drain(provider_first):
 
             def hold_provider():
                 fixture.message(state, store, "message-provider", provider_session, "provider")
-                fixture.wait_for(lambda: len(endpoint.requests) == 2, "peer-held provider request")
+                fixture.wait_for(lambda: len(endpoint.requests) == 3, "peer-held provider request")
 
             if provider_first:
                 hold_provider()
@@ -168,13 +173,15 @@ def mixed_effect_drain(provider_first):
             stop_process(host)
             assert len(diagnostics.matching("cleanup_completed", action=action["action"])) == 1
             model_cleanups = [record for record in diagnostics.matching("cleanup_completed") if "action" not in record]
-            assert len(model_cleanups) == 2 and len({record["operation"] for record in model_cleanups}) == 2
-            assert proposal_cleanup in {record["operation"] for record in model_cleanups}
+            assert len(model_cleanups) == 3 and len({record["operation"] for record in model_cleanups}) == 3
+            assert {record["operation"] for record in proposals} < {record["operation"] for record in model_cleanups}
             assert status(store) == "unavailable"
             assert list((store / "scratch").iterdir()) == [], "mixed shutdown retained scratch"
-            assert bash_fixture.rows(store, "SELECT attempt_ordinal,resolution_code FROM action_operation") == [(1, "infrastructure_shutdown")]
+            assert bash_fixture.rows(store, "SELECT attempt_ordinal,resolution_code FROM action_operation ORDER BY action_id") == [
+                (1, "succeeded"), (1, "infrastructure_shutdown"),
+            ]
             assert bash_fixture.rows(store, "SELECT session_ref,attempt_ordinal,resolution_code FROM model_call ORDER BY session_ref") == sorted([
-                (bash_session, 1, "tool_proposals"), (provider_session, 1, None),
+                (bash_session, 1, "tool_proposals"), (bash_session, 1, "tool_proposals"), (provider_session, 1, None),
             ])
             print(f"mixed Host stop passed: {order}, TERM and exactly-once Bash cleanup; Host exited with the peer still holding, scratch=0")
         finally:
@@ -229,13 +236,12 @@ def drain_stop():
         state = canonical_fixture_root(root)
         released = threading.Event()
         held = threading.Event()
-        proposal = fixture.sse_tool_calls("bash-proposal", [
-            ("bash", "bash-call", json.dumps({"cmd": "true", "timeout_ms": None, "description": "Wait for approval"}))])
+        proposal = fixture.sse_tool_calls("setup-proposal", [fixture.shell_open("setup", state)])
         endpoint = fixture.SuccessEndpoint([], responses_by_input={
             "finish": (fixture.ResponseSpec(fixture.sse_answer("finish", "r", "answer", "finished")[0], {}), released),
             "hang": (fixture.ResponseSpec(fixture.sse_answer("hang", "r", "answer", "never")[0], {}), held),
             "yield": (fixture.ResponseSpec(fixture.sse_answer("yield", "r", "answer", "never")[0], {}), held),
-            "bash": proposal})
+            "open": proposal})
         endpoint.start()
         hosts = []
         pauses = []
@@ -252,15 +258,15 @@ def drain_stop():
 
             expected = {"finish": "finished", "deadline": "deadline", "idle": "finished", "approval": "finished", "superseded": "superseded"}
             for name, prompt, seconds in (("finish", "finish", 60), ("deadline", "hang", 2), ("idle", None, 60),
-                                          ("approval", "bash", 60), ("superseded", "yield", 60)):
+                                          ("approval", "open", 60), ("superseded", "yield", 60)):
                 store = state / name
                 host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
                 hosts.append(host)
                 requests = len(endpoint.requests)
-                if prompt == "bash":
+                if prompt == "open":
                     session = bash_fixture.configure(state, store, f"configure-{name}")
                     fixture.message(state, store, f"message-{name}", session, prompt)
-                    fixture.wait_for(lambda: bash_fixture.action_for(store, session), f"{name}: Bash waiting on approval")
+                    fixture.wait_for(lambda: bash_fixture.action_for(store, session), f"{name}: shell setup waiting on approval")
                 elif prompt is not None:
                     session = fixture.configure(state, store, f"configure-{name}", None, "gpt-6-sol")
                     fixture.message(state, store, f"message-{name}", session, prompt)
@@ -307,7 +313,7 @@ def main():
         gate.write_text("held")
         reply_gate = state / "reply-gate"
         responses = []
-        bash_fixture.add_exchange(responses, "host-stop", "printf stopped")
+        bash_fixture.add_exchange(responses, "host-stop", "printf stopped", directory=state)
         endpoint = fixture.SuccessEndpoint(responses)
         endpoint.start()
         host = None
@@ -337,7 +343,7 @@ def main():
 
             session = bash_fixture.configure(state, store, "stop-config")
             fixture.message(state, store, "stop-message", session, "run Bash")
-            action = fixture.wait_for(lambda: bash_fixture.action_for(store, session), "Bash Action")
+            action = bash_fixture.allow_open(state, store, "host-stop", session)
             bash_fixture.allow(state, store, "stop-allow", session, action["action"])
             diagnostics.wait("cleanup_started", action=str(action["action"]))
             assert not diagnostics.matching("cleanup_completed", action=str(action["action"]))
@@ -358,7 +364,6 @@ def main():
                         "key": f"late-{kind}-{phase}", "session": session, **fields}).encode()
                     header = (f"POST /v1/{kind} HTTP/1.1\r\nHost: local\r\n".encode()
                         + b"Content-Type: application/json\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n"
-                        + (b"X-Rui-Environment-Bytes: 0\r\n" if kind == "message" else b"")
                         + f"Content-Length: {len(body)}\r\n\r\n".encode())
                     upload = os_semantics.unix_stream()
                     uploads.append((upload, b"\r\n" + body if phase == "header" else body[-3:]))

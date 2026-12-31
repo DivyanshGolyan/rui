@@ -5,10 +5,12 @@
     loop_cost.py measure --rui BIN --engine mysql --mysql-url URL --mysql-sql CMD --out run.json
     loop_cost.py compare --base a.json [b.json] --head c.json [d.json]
 
-With --profile isolated-trace --agents 1, a single Session alternates a no-delay Bash call and an answer.
+With --profile isolated-trace --agents 1, a single Session alternates a no-delay shell command and an answer.
 With --profile mixed, agents continuously submit seeded turns for a timed diagnostic.
 For the fixed profiles every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
-Bash tool that sleeps TOOL_SLEEP seconds. The provider is the Go load generator in harness-bench/loadgen (built from
+shell command that sleeps TOOL_SLEEP seconds. The model opens one shell for each agent that needs one.
+The report counts these requests in shell_opens. The calls field counts the workload, and CPU totals include setup.
+The provider is the Go load generator in harness-bench/loadgen (built from
 ./cmd/loadgen, or RUI_LOADGEN names a built binary). It streams each reply at 34 tokens/s after a first token
 at 2.4 s. Profile "bench" (the default, what the gate compares)
 sends ~430 B replies and ~350 B tool output. Profile "real" sends 1.5 KB replies and 12 KiB tool
@@ -578,6 +580,46 @@ def fixed_plan(agents: int, turns: int, profile_name: str) -> tuple[dict, list]:
     return header, rows
 
 
+def prepare_tools(root, rows):
+    tools, directories = set(), {}
+    for row in rows:
+        if row['action'] is None:
+            continue
+        kind = row['action']['kind']
+        if kind in ('shell', 'read'):
+            directories.setdefault(row['agent'], set()).add(kind)
+            tools.add('shell')
+        else:
+            tools.add(kind)
+    for agent, actions in directories.items():
+        directory = root / f'agent-{agent}'
+        directory.mkdir()
+        if 'read' in actions:
+            demo = directory / 'demo'
+            demo.mkdir()
+            (demo / 'SKILL.md').write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
+    return sorted(tools)
+
+
+def workload_calls(calls, total, expected=None):
+    if len(calls) != total:
+        raise AssertionError(f"{len(calls)} ledger rows, expected {total}")
+    opened, planned = set(), []
+    for call in calls:
+        agent = call['agent']
+        if call['kind'] == 'shell_open':
+            if agent in opened or call['proof'] != 'verified':
+                raise AssertionError(f"invalid shell setup for agent {agent}")
+            opened.add(agent)
+            continue
+        if call['kind'] in ('shell', 'read') and agent not in opened:
+            raise AssertionError(f"missing shell setup for agent {agent}")
+        planned.append(call)
+    if expected is not None and len(planned) != expected:
+        raise AssertionError(f"{len(planned)} workload calls, expected {expected}")
+    return planned
+
+
 def check_store(text: str, calls: list) -> None:
     lines = text.splitlines()
     got = dict(line.split("\t", 1) for line in lines)
@@ -611,6 +653,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             plan_rows = list(plan_rows)
         else:
             header, plan_rows = fixed_plan(agents, turns, profile)
+        tools = prepare_tools(root, plan_rows)
+        work_dir = ["--work-dir", str(root)] if "shell" in tools else []
         (root / "plan").mkdir()
         plan_digest = mixed_workload.write_plan(root / "plan", header, plan_rows)
         ledger = root / "ledger"
@@ -622,7 +666,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         defer(errors.close)
         generator = subprocess.Popen([binary, "run", "--plan", str(root / "plan"), "--harness",
                                       str(ROOT / "harness-bench/loadgen/harness/rui.json"), "--out", str(ledger),
-                                      "--cpus", str(generator_cpus)],
+                                      "--cpus", str(generator_cpus), *work_dir],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1)
         defer(generator.stdout.close)
         defer(lambda: host_process.close_stdin(generator))
@@ -676,13 +720,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             stopped = threading.Event()
             with worker("Host memory", stopped.set, measure_memory,
                         lambda: smaps_rollup(host.pid, "Private_Dirty"), stopped.wait) as memory:
-                configuration = {**codex_wait_configuration(root), "permissionMode": "bypass"}
-                if timed:
-                    (root / '.git').mkdir()
-                    configuration['tools'] = ['bash', 'skill', 'read_transcript']
-                    demo = root / '.agents/skills/demo'
-                    demo.mkdir(parents=True)
-                    (demo / 'SKILL.md').write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
+                configuration = {**codex_wait_configuration(), "permissionMode": "bypass", "tools": tools}
                 identity = ready["store"] if isinstance(ready["store"], str) else str(Path(ready["store"]).resolve())
 
                 def baseline():
@@ -733,15 +771,14 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 refusal = generator_refusal(generator_health["verdict"], generator_health["reasons"], timing_claim)
                 if refusal:
                     raise AssertionError(refusal)
-                calls = [json.loads(line) for line in (ledger / "calls.ndjson").read_text().splitlines()]
-                if not timed:
-                    expected = agents * turns * PROFILES[profile].calls_per_turn
-                    if run_json["calls"] != expected:
-                        raise AssertionError(f"{run_json['calls']} model calls, expected {expected}")
+                all_calls = [json.loads(line) for line in (ledger / "calls.ndjson").read_text().splitlines()]
+                expected = None if timed else agents * turns * PROFILES[profile].calls_per_turn
+                calls = workload_calls(all_calls, run_json["calls"], expected)
                 used = {tid: after_threads[tid] - before["threads"].get(tid, 0.0) for tid in after_threads}
                 tid, loop_cpu = loop_thread(used)
                 run = {"engine": engine, "profile": profile, "agents": agents, "turns": turns, "rui": str(rui),
-                       "calls": run_json["calls"], "elapsed_s": elapsed, "loop_cpu_s": loop_cpu,
+                       "calls": len(calls), "shell_opens": len(all_calls) - len(calls),
+                       "elapsed_s": elapsed, "loop_cpu_s": loop_cpu,
                        "host_cpu_s": sum(used.values()), "loop_tid_rank": sorted(after_threads, key=int).index(tid),
                        "request_kb_p50": round(statistics.median(c["request_bytes"] for c in calls) / 1024, 1),
                        "request_kb_max": round(max(c["request_bytes"] for c in calls) / 1024, 1),
@@ -773,12 +810,12 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                     if timed:
                         run['window_cost'] = mysql_cost.window_intervals(*samples, run['window']['calls'])
                 if timed:
-                    check_store(mysql.sql(outcomes_sql(f"{mysql.database}.")), calls)
+                    check_store(mysql.sql(outcomes_sql(f"{mysql.database}.")), all_calls)
                 if trace:
                     rows = mysql.sql(f"SELECT request_id,operation_id FROM {mysql.database}.model_call")
                     operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
         if timed and not mysql:
-            check_store(sqlite_rows(store / "rui.sqlite3", outcomes_sql()), calls)
+            check_store(sqlite_rows(store / "rui.sqlite3", outcomes_sql()), all_calls)
         if trace:
             run['bash_timing'] = bash_timing.checked(host.rui_observations.records,
                                                      mixed_workload.trace_view(run_json, calls), operations,

@@ -1,111 +1,33 @@
 import ast
 from pathlib import Path
 import sys
-import tempfile
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
-with patch.object(sys, "argv", [__file__, "/candidate/rui"]):
-    import model_fixture
-
-
-SOURCE = '''pub const BuiltinInstructions = enum {
-    generic,
-    first,
-    second,
-
-    pub fn bytes(self: BuiltinInstructions) []const u8 {
-        return switch (self) {
-            .generic => "",
-            .first, .second => @embedFile("model_instructions/shared.txt"),
-        };
-    }
-};
-
-pub fn builtinInstructions(model: []const u8) BuiltinInstructions {
-    const reviewed = .{
-        .{ "fixture-model", BuiltinInstructions.first },
-        .{ "other-model", BuiltinInstructions.second },
-    };
-    inline for (reviewed) |entry| if (std.mem.eql(u8, model, entry[0])) return entry[1];
-    return .generic;
-}
-'''
+import model_fixture
 
 
 class ModelInstructionFixtureTest(unittest.TestCase):
-    def test_selection_and_shared_asset_follow_source(self):
-        self.assertEqual(model_fixture._builtin_instruction_paths(SOURCE), {
-            "fixture-model": "model_instructions/shared.txt",
-            "other-model": "model_instructions/shared.txt",
-        })
-        changed = SOURCE.replace('"fixture-model"', '"new-model"').replace("shared.txt", "changed.txt")
-        self.assertEqual(model_fixture._builtin_instruction_paths(changed), {
-            "new-model": "model_instructions/changed.txt",
-            "other-model": "model_instructions/changed.txt",
-        })
-
-        smaller = SOURCE.replace('        .{ "other-model", BuiltinInstructions.second },', "")
-        self.assertEqual(model_fixture._builtin_instruction_paths(smaller), {
-            "fixture-model": "model_instructions/shared.txt"})
-
-    def test_unsupported_source_never_falls_back_to_generic(self):
-        changes = (
-            ("BuiltinInstructions = enum", "BuiltinInstructions = struct"),
-            ("return switch (self)", "return switch (other)"),
-            (".generic => \"\"", '.generic => @embedFile("model_instructions/shared.txt")'),
-            (".first, .second =>", ".first =>"),
-            ("    second,", "    first,"),
-            (".first, .second =>", ".first, .second, .missing =>"),
-            ("shared.txt", "../shared.txt"),
-            ("BuiltinInstructions.second },", "BuiltinInstructions.missing },"),
-            ('"other-model"', '"fixture-model"'),
-            ("return entry[1]", "return .generic"),
-            ("return .generic;", "return .first;"),
-            ("    const reviewed", "    // unsupported shape\n    const reviewed"),
-        )
-        for before, after in changes:
-            with self.subTest(before=before, after=after):
-                changed = SOURCE.replace(before, after)
-                with self.assertRaisesRegex(ValueError, "src/model_catalog.zig"):
-                    model_fixture._builtin_instruction_paths(changed)
-        for changed in ("", SOURCE + SOURCE, SOURCE.replace("            .generic => \"\",", ""),
-                        SOURCE.replace('        .{ "fixture-model", BuiltinInstructions.first },', "")
-                        .replace('        .{ "other-model", BuiltinInstructions.second },', "")):
-            with self.subTest(source=changed):
-                with self.assertRaisesRegex(ValueError, "src/model_catalog.zig"):
-                    model_fixture._builtin_instruction_paths(changed)
-
-    def test_composition_uses_known_model_and_independent_encoding(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "model_instructions").mkdir()
-            body = 'Literal {} "body"\\\n雪'
-            (root / "model_instructions/shared.txt").write_text(body)
-            paths = model_fixture._builtin_instruction_paths(SOURCE)
-            with patch.object(model_fixture, "_INSTRUCTION_ROOT", root), patch.object(model_fixture, "_INSTRUCTION_PATHS", paths):
-                self.assertEqual(model_fixture.builtin_instructions("fixture-model"), body)
-                for model in ("unknown-model", "FIXTURE-MODEL", "fixture-model-extra", "namespace/fixture-model"):
-                    self.assertEqual(model_fixture.builtin_instructions(model), "")
-                workspace = '/workspace/"quoted"\\雪\n'
-                prefix, address, middle, suffix = model_fixture.MODEL_CONTEXT_PARTS
-                expected = prefix + '/workspace/\\"quoted\\"\\\\雪\\n' + address + "k7m2qx" + middle + body + suffix + "caller rules"
-                self.assertEqual(model_fixture.model_instructions(
-                    workspace, "caller rules", store=None, session="k7m2qx", model="fixture-model"), expected)
-                with self.assertRaises(TypeError):
-                    model_fixture.model_instructions(workspace, store=None, session="k7m2qx")
-
-    def test_every_model_gets_one_diagram_preference_with_format_and_plain_text_exceptions(self):
-        for model in (*model_fixture._INSTRUCTION_PATHS, "unknown-model"):
+    def test_all_models_get_only_the_session_frame_and_literal_caller_instructions(self):
+        baseline = 'Caller rules {} "quoted"\n雪'
+        frame = ("You are Rui.\nThis Session's ID is k7m2qx.\n\n"
+                 "Always end with a non-empty final answer. Continue the current task after context compaction.\n\n"
+                 "Session instructions:\n")
+        for model in ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol",
+                      "gpt-6.2-astra", "gpt-6.3-astra", "openai/gpt-6-luna", "unknown-model"):
             with self.subTest(model=model):
-                prompt = model_fixture.model_instructions("/workspace", store=None, session="k7m2qx", model=model)
-                self.assertEqual(prompt.lower().count("mermaid"), 1)
-                rule = next(line for line in prompt.splitlines() if "mermaid" in line.lower())
-                self.assertIn("prefer a compact fenced `mermaid` block over an ASCII diagram", rule)
-                self.assertIn("unless the user requests another format", rule)
-                self.assertIn("can't view the diagram, explain it in plain text", rule)
+                prompt = model_fixture.model_instructions(baseline, store="/ignored", session="k7m2qx", model=model)
+                self.assertEqual(prompt, frame + baseline)
+                self.assertEqual(model_fixture.instructions_session(prompt), "k7m2qx")
+                self.assertEqual(model_fixture.model_instructions(store=None, session="k7m2qx", model=model), frame)
+
+    def test_prompt_requires_a_model_and_a_valid_session_id(self):
+        with self.assertRaises(TypeError):
+            model_fixture.model_instructions(store=None, session="k7m2qx")
+        for session in ("", "12345i", "1234567", "12345\n"):
+            with self.subTest(session=session), self.assertRaises(AssertionError):
+                model_fixture.model_instructions(store=None, session=session, model="example")
 
     def test_every_python_caller_supplies_its_model(self):
         for path in (ROOT / "tests/integration").glob("*.py"):
