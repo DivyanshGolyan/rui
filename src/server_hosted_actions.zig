@@ -60,7 +60,7 @@ const Arguments = struct {
                 const parsed = @import("timer_arguments.zig").parse(bytes) orelse return error.CorruptStore;
                 try server_timer.launchTimer(timer, results.io, input, parsed, ticket);
             },
-            .read_image => |image| return server_read_image.startLocal(results, image, input.imageRead(), bytes, ticket),
+            .read_image => |image| return server_read_image.startLocal(results, image, input.timeout_ms, bytes, ticket),
             .github_pr_watch => |active| return active.startLocal(results, watch_config, input, bytes, ticket),
         }
         return null;
@@ -376,7 +376,7 @@ const TestHome = struct {
     probes: @import("server_host.zig").Probes,
     records: [1]execution.CustodyRecord,
     custody: execution.CustodyPool,
-    root_buffer: [@import("workspace_path.zig").max_bytes]u8,
+    root_buffer: [std.Io.Dir.max_path_bytes]u8,
     used: std.atomic.Value(u64),
     entries: [2]retention.Entry,
     queue: retention.Queue,
@@ -385,25 +385,32 @@ const TestHome = struct {
     wake: Wake,
     unit: store.LaneUnit,
 
-    fn open(self: *TestHome, engine: *const testing.Case, tool: []const u8, arguments: []const u8) !void {
-        return self.openWithMode(engine, tool, arguments, .bypass);
+    fn open(self: *TestHome, engine: *const testing.Case, tool: []const u8, json_or_image_name: []const u8) !void {
+        return self.openWithMode(engine, tool, json_or_image_name, .bypass);
     }
 
     const Mode = enum { ask, bypass };
 
-    fn openWithMode(self: *TestHome, engine: *const testing.Case, tool: []const u8, arguments: []const u8, mode: Mode) !void {
+    fn openWithMode(self: *TestHome, engine: *const testing.Case, tool: []const u8, json_or_image_name: []const u8, mode: Mode) !void {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try testing.testingStoreLanes(engine, &self.storage, &self.tmp, io);
         errdefer self.storage.close() catch unreachable;
         const root = self.root_buffer[0..try self.tmp.dir.realPath(io, &self.root_buffer)];
-        var config = try testing.completeConfiguration("config", "", root, "gpt-6.2-sol");
+        var config = try testing.completeConfiguration("config", "", "gpt-6.2-sol");
         config.configuration.tools = try .of(&.{tool});
         config.configuration.permission_mode.state = .value;
         try config.configuration.permission_mode.value.set(@tagName(mode));
         self.session = (try self.storage.configure(&config, .{})).accepted.session;
         try testing.submitTestMessage(&self.storage, &self.tmp, "message", "input", self.session.slice(), "Run the tool.");
         const model = (try self.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const image_arguments = if (std.mem.eql(u8, tool, "read_image")) image: {
+            const path = try std.fs.path.join(allocator, &.{ root, json_or_image_name });
+            defer allocator.free(path);
+            break :image try std.json.Stringify.valueAlloc(allocator, .{ .path = path }, .{});
+        } else null;
+        defer if (image_arguments) |json| allocator.free(json);
+        const arguments = image_arguments orelse json_or_image_name;
         const encoded = try std.json.Stringify.valueAlloc(allocator, arguments, .{});
         defer allocator.free(encoded);
         try store.settleCallsForTesting(&self.storage, &self.tmp, model, "call", &.{.{
@@ -603,8 +610,8 @@ test "hosted home proves timer publications and image and watch results before r
     for ([_]Case{
         .{ .tool = "timer", .arguments = TestHome.timer_arguments, .code = "timed_out" },
         .{ .tool = "timer", .arguments = TestHome.timer_arguments, .code = "cancelled", .stop = true },
-        .{ .tool = "read_image", .arguments = "{\"path\":\"pixel.png\"}", .code = "succeeded" },
-        .{ .tool = "read_image", .arguments = "{\"path\":\"missing.png\"}", .code = "failed" },
+        .{ .tool = "read_image", .arguments = "pixel.png", .code = "succeeded" },
+        .{ .tool = "read_image", .arguments = "missing.png", .code = "failed" },
         .{ .tool = "watch_github", .arguments = "{\"describe\":{\"event\":\"check_run\"}}", .code = "succeeded" },
     }) |case| for ([_]TestHome.Mode{ .bypass, .ask }) |mode| {
         var home: TestHome = undefined;
@@ -880,7 +887,7 @@ const ImageTest = struct {
 
     fn open(home: *TestHome, engine: *const store.testing.Case, bytes: ?[]const u8) !void {
         if (!@import("os/read_image_file.zig").available) return error.SkipZigTest;
-        try home.open(engine, "read_image", "{\"path\":\"image.png\"}");
+        try home.open(engine, "read_image", "image.png");
         errdefer home.close();
         if (bytes) |data| try home.tmp.dir.writeFile(io, .{ .sub_path = "image.png", .data = data });
     }

@@ -581,6 +581,7 @@ const stored_rows = [_]StoredTool{
     .init("read_image", .read_image, .ask),
     .init("read_transcript", .core, .automatic),
     .init("search_sessions", .core, .automatic),
+    .init("shell", .bash, .ask),
     .init("skill", .core, .automatic),
     .init("start_agent", .core, .automatic),
     .init("stop_action", .core, .automatic),
@@ -789,6 +790,7 @@ test "the clock is a core Action only when present in the frozen Rui offer" {
 test "stored call names keep their runner and approval display even after retirement" {
     const cases = [_]struct { name: []const u8, runner: Runner, asks: bool }{
         .{ .name = "bash", .runner = .bash, .asks = true },
+        .{ .name = "shell", .runner = .bash, .asks = true },
         .{ .name = "configure_mcp_server", .runner = .core, .asks = true },
         .{ .name = "curr_time", .runner = .core, .asks = false },
         .{ .name = "read_image", .runner = .read_image, .asks = true },
@@ -1053,8 +1055,8 @@ test "result profiles follow runner and frozen Bash offer" {
 test "approval follows the offered record including MCP server changes" {
     for (built_in_tool_set.records) |item| {
         const asks = switch (builtIn(item.name).?) {
-            .bash, .configure_mcp_server, .read_image, .timer, .watch_github, .web_search => true,
-            .find_tools, .list_mcp_servers, .list_models, .message_agent, .read_transcript, .search_sessions, .skill, .start_agent, .stop_action => false,
+            .shell, .configure_mcp_server, .read_image, .timer, .watch_github, .web_search => true,
+            .find_tools, .list_mcp_servers, .list_models, .message_agent, .read_transcript, .search_sessions, .start_agent, .stop_action => false,
         };
         try std.testing.expectEqual(asks, asksFirst(&item));
     }
@@ -1262,7 +1264,7 @@ pub const app_tools = struct {
             .{ .document = "[{\"name\":\"a\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":5,\"wait_ms\":2000}]", .want = null },
             .{ .document = "[{\"name\":\"has.dot\",\"description\":\"d\",\"input_schema\":{}}]", .want = .invalid_app_tool_name },
             .{ .document = "[" ++ ok ++ "," ++ ok ++ "]", .want = .duplicate_app_tool_name },
-            .{ .document = "[{\"name\":\"bash\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
+            .{ .document = "[{\"name\":\"shell\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
             .{ .document = "[{\"name\":\"list_models\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
             .{ .document = "[{\"name\":\"web_search\",\"description\":\"d\",\"input_schema\":{}}]", .want = .app_tool_built_in_clash },
             .{ .document = "[{\"name\":\"a\",\"description\":\"d\",\"input_schema\":{},\"wait_ms\":0}]", .want = .invalid_app_tool_policy },

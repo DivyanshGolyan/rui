@@ -328,7 +328,7 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
             } else try spec.put(arena, entry.key_ptr.*, entry.value_ptr.*);
         }
     }
-    const checked = try parseAgentSpecFor(arena, spec, &out.configuration, true);
+    const checked = try parseAgentSpec(arena, spec, &out.configuration);
     if (checked == .rejected) return checked;
     out.task = task;
     out.attached = attached;
@@ -348,10 +348,6 @@ fn tidyLabel(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}
     }
 }
 
-pub fn parseAgentSpec(arena: std.mem.Allocator, spec: std.json.ObjectMap, configuration: *wire_request.Configuration) error{OutOfMemory}!StartAgentCheck {
-    return parseAgentSpecFor(arena, spec, configuration, false);
-}
-
 const effort_choices = blk: {
     const names = std.meta.fieldNames(protocol.ReasoningEffort);
     var text: []const u8 = "";
@@ -359,20 +355,15 @@ const effort_choices = blk: {
     break :blk text;
 };
 
-fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configuration: *wire_request.Configuration, comptime starting_agent: bool) error{OutOfMemory}!StartAgentCheck {
+pub fn parseAgentSpec(arena: std.mem.Allocator, spec: std.json.ObjectMap, configuration: *wire_request.Configuration) error{OutOfMemory}!StartAgentCheck {
     if (spec.contains("parent")) return refused("spec.parent: parent is only valid on Session creation");
-    if (starting_agent) {
-        if (spec.contains("workspace")) return refused("spec.workspace is not a child setting");
-        if (spec.contains("provider")) return refused("spec.provider: use spec.connection to select a connection");
-    }
+    if (spec.contains("provider")) return refused("spec.provider: use spec.connection to select a connection");
     if (try protocol.parseAgentSpec(wire_request.Custody, arena, spec, configuration)) |reason|
         return .{ .rejected = reason };
     if (protocol.missingCreatingSetting(configuration)) |name|
         return .{ .rejected = try std.fmt.allocPrint(arena, "spec.{s} is required", .{name}) };
     if (configuration.provider.state == .value and connection.Name.parse(configuration.provider.value.slice()) == null)
         return refused("spec.connection must be a connection name");
-    if (configuration.workspace.state == .value and configuration.workspace.value.len == 0)
-        return refused("spec.workspace must be a Workspace path");
     if (configuration.model.state == .value and configuration.model.value.len == 0) return refused("spec.model must be a model name");
     if (configuration.reasoning_effort.state == .value and std.meta.stringToEnum(protocol.ReasoningEffort, configuration.reasoning_effort.value.slice()) == null)
         return refused("spec.effort must be null, " ++ effort_choices);
@@ -502,7 +493,7 @@ test "a message_agent text over its bound is rejected, across chunk boundaries" 
 }
 
 test "a start_agent call's arguments carry a task and a whole spec without a provider or Workspace" {
-    const spec = "\"spec\":{\"model\":\"gpt-6.1-sol\",\"effort\":\"low\",\"compactAt\":100000,\"tools\":[\"start_agent\",\"bash\"],\"permissionMode\":\"ask\",\"label\":null}";
+    const spec = "\"spec\":{\"model\":\"gpt-6.1-sol\",\"effort\":\"low\",\"compactAt\":100000,\"tools\":[\"start_agent\",\"shell\"],\"permissionMode\":\"ask\",\"label\":null}";
     const Case = struct { arguments: []const u8, refusal: ?[]const u8 = null };
     for ([_]Case{
         .{ .arguments = "{\"task\":\"read\",\"attached\":true," ++ spec ++ "}" },
@@ -510,10 +501,10 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
         .{ .arguments = "{\"attached\":true," ++ spec ++ "}", .refusal = "task is required" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":1," ++ spec ++ "}", .refusal = "attached must be true or false" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"edit.file\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"bash\",\"bash\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
+        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"shell\",\"shell\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":0,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.compactAt must be a positive number of tokens" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"never\",\"label\":null}}", .refusal = "spec.permissionMode must be ask or bypass" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace is not a child setting" },
+        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace: invalid agent spec (UnexpectedField)" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"provider\":\"codex\"}}", .refusal = "spec.provider: use spec.connection to select a connection" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"note\":1," ++ spec ++ "}", .refusal = "note is not a start_agent field" },
         .{ .arguments = "{\"task\":\"read\",\"task\":\"again\",\"attached\":true," ++ spec ++ "}", .refusal = "a field appears more than once" },
@@ -532,8 +523,8 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
             try std.testing.expect(start.attached);
             try std.testing.expectEqualStrings("gpt-6.1-sol", start.configuration.model.value.slice());
             try std.testing.expectEqualStrings("100000", start.configuration.compaction_trigger.value.slice());
-            try std.testing.expectEqualStrings("bash start_agent", start.configuration.tools.names.slice());
-            try std.testing.expect(start.configuration.workspace.state != .value and start.configuration.provider.state != .value and start.configuration.label.state != .value);
+            try std.testing.expectEqualStrings("shell start_agent", start.configuration.tools.names.slice());
+            try std.testing.expect(start.configuration.provider.state != .value and start.configuration.label.state != .value);
         }
     }
 }
@@ -727,9 +718,9 @@ test "core_tools sparse specs require a model and leave connection selection to 
         .{ .spec = "{\"model\":null}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"\"}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"custom\"}" },
-        .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"]}" },
-        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model", .agent = "spec.model" },
-        .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"],\"workspace\":\"/\"}", .agent = "spec.workspace" },
+        .{ .spec = "{\"model\":\"custom\",\"tools\":[\"shell\"]}" },
+        .{ .spec = "{\"tools\":[\"shell\"]}", .direct = "spec.model", .agent = "spec.model" },
+        .{ .spec = "{\"model\":\"custom\",\"tools\":[\"shell\"],\"workspace\":\"/\"}", .direct = "spec.workspace", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"workspace\":\"\"}", .direct = "spec.workspace", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"connection\":\"openai\"}" },
         .{ .spec = "{\"model\":\"custom\",\"parent\":\"k7m2qx\"}", .direct = "spec.parent", .agent = "spec.parent" },
@@ -1011,7 +1002,7 @@ test "presets resolve start_agent overrides including explicit null before check
     defer memory.deinit();
     const arena = memory.allocator();
     const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
-        \\{"model":"model-a","connection":"openai","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"ask","instructions":"Preset text","outputSchema":{"type":"object"},"label":"Preset label"}
+        \\{"model":"model-a","connection":"openai","effort":"low","compactAt":1000,"tools":["shell"],"permissionMode":"ask","instructions":"Preset text","outputSchema":{"type":"object"},"label":"Preset label"}
     , .{})).object;
     const presets = [_]Preset{.{ .name = "review", .spec = spec }};
     const start = try arena.create(StartAgent);
@@ -1058,7 +1049,7 @@ test "start_agent presets cannot supply workspace even with overrides" {
     const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"model":"model-a","workspace":"/"}
     , .{})).object;
-    try std.testing.expect(try parseAgentSpec(arena, spec, configuration) == .accepted);
+    try std.testing.expect(try parseAgentSpec(arena, spec, configuration) == .rejected);
     const presets = [_]Preset{.{ .name = "review", .spec = spec }};
     for ([_][]const u8{ "", ",\"spec\":{\"tools\":[]}", ",\"spec\":{\"workspace\":null}" }) |overrides| {
         const arguments = try std.fmt.allocPrint(arena, "{{\"task\":\"read\",\"attached\":true,\"preset\":\"review\"{s}}}", .{overrides});
@@ -1066,48 +1057,6 @@ test "start_agent presets cannot supply workspace even with overrides" {
         try std.testing.expect(result == .rejected);
         try std.testing.expect(std.mem.startsWith(u8, result.rejected, "spec.workspace"));
     }
-}
-
-pub const skill_description = @import("tool_record.zig").catalog.skill_description;
-pub const skill_schema = @import("tool_record.zig").catalog.skill_schema;
-
-pub const skill_max_argument_bytes = 4096;
-
-pub fn checkSkill(arena: std.mem.Allocator, bytes: []const u8, out: *protocol.SkillRequest) error{OutOfMemory}!StartAgentCheck {
-    if (bytes.len > skill_max_argument_bytes) return refused("the arguments take more than 4096 bytes");
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return refused("the arguments are not one well-formed JSON object"),
-    };
-    if (root != .object) return refused("the arguments are not one JSON object");
-    if (unknownField(root.object, &.{ "operation", "name" })) |name| return refusedField(arena, name, "is not a skill field");
-    const operation = root.object.get("operation") orelse return refused("operation is required");
-    if (operation != .string) return refused("operation must be invoke or reload");
-    out.* = .{ .operation = std.meta.stringToEnum(@FieldType(protocol.SkillRequest, "operation"), operation.string) orelse return refused("operation must be invoke or reload") };
-    if (root.object.get("name")) |name| {
-        if (name != .string or name.string.len == 0) return refused("name must be a nonempty skill name");
-        out.name = .{};
-        out.name.?.set(name.string) catch return refused("name must be at most 64 UTF-8 bytes");
-    }
-    if ((out.operation == .invoke) != (out.name != null)) return refused("invoke requires name; reload accepts no name");
-    return .accepted;
-}
-
-test "skills model arguments separate invoke and reload without authority fields" {
-    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer memory.deinit();
-    const allocator = memory.allocator();
-    var out: protocol.SkillRequest = .{};
-    try std.testing.expect(try checkSkill(allocator, "{\"operation\":\"invoke\",\"name\":\"demo\"}", &out) == .accepted);
-    try std.testing.expectEqual(@as(@FieldType(protocol.SkillRequest, "operation"), .invoke), out.operation);
-    try std.testing.expectEqualStrings("demo", out.name.?.slice());
-    try std.testing.expect(try checkSkill(allocator, "{\"operation\":\"reload\"}", &out) == .accepted);
-    try std.testing.expect(out.name == null);
-    for ([_][]const u8{
-        "{}",                                             "{\"operation\":\"invoke\"}",                      "{\"operation\":\"invoke\",\"name\":\"\"}",
-        "{\"operation\":\"reload\",\"name\":\"demo\"}",   "{\"operation\":\"reload\",\"tools\":[\"bash\"]}", "{\"operation\":\"reload\",\"operation\":\"reload\"}",
-        "{\"operation\":\"activate\",\"name\":\"demo\"}",
-    }) |invalid| try std.testing.expect(try checkSkill(allocator, invalid, &out) == .rejected);
 }
 
 test "start_agent and configure parse the same plain agent spec into the same Configuration" {
@@ -1193,13 +1142,14 @@ test "start_agent spec schema covers every noninherited Session setting" {
     try std.testing.expect(!properties.contains("workspace") and !properties.contains("provider"));
     try std.testing.expect(properties.contains("loadedTools") and properties.contains("outputReservation"));
     inline for (@import("session_settings.zig").entries) |entry| {
-        if (comptime !std.mem.eql(u8, entry.field, "workspace") and !std.mem.eql(u8, entry.field, "app_tools"))
+        if (comptime !std.mem.eql(u8, entry.field, "app_tools"))
             try std.testing.expect(properties.contains(entry.spec));
     }
     const preferences = properties.get("preferences").?.object;
     try std.testing.expect(preferences.get("properties").?.object.contains("reasoning_effort"));
     try std.testing.expect(preferences.get("properties").?.object.contains("permission_mode"));
-    try std.testing.expectEqual(@import("session_settings.zig").entries.len - 1, properties.count());
+    try std.testing.expect(!properties.contains("appTools"));
+    try std.testing.expectEqual(@import("session_settings.zig").entries.len, properties.count());
 }
 
 test "stop_action accepts only an own-Session canonical decimal action" {

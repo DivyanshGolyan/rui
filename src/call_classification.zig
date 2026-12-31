@@ -28,6 +28,15 @@ comptime {
     }
 }
 
+pub const ShellOperation = union(enum) {
+    open: []const u8,
+    configure: struct { id: Id, directory: []const u8 },
+    run: Id,
+    close: Id,
+
+    pub const Id = [16]u8;
+};
+
 pub const BashArguments = struct {
     timeout_ms: ?u64 = null,
     description: Bounded(max_bash_description_bytes) = .{},
@@ -45,7 +54,6 @@ pub const CallFacts = struct {
     github_pr_watch: ?bool = null,
     timer: ?bool = null,
     find_tools: bool = false,
-    skill: bool = false,
     read_transcript: bool = false,
     transcript_id: ?Bounded(session_id.bytes) = null,
 
@@ -102,6 +110,10 @@ pub const BashProblem = enum {
     malformed_json,
     unknown_field,
     duplicate_field,
+    operation_invalid,
+    id_invalid,
+    directory_invalid,
+    unexpected_field,
     missing_cmd,
     cmd_invalid,
     stdin_invalid,
@@ -110,7 +122,11 @@ pub const BashProblem = enum {
     pub fn text(self: BashProblem) []const u8 {
         return switch (self) {
             .malformed_json => "the arguments are not one well-formed JSON object",
-            .unknown_field => "only cmd, description, stdin and timeout_ms are accepted",
+            .unknown_field => "only operation, id, directory, cmd, description, stdin and timeout_ms are accepted",
+            .operation_invalid => "operation must be open, configure, run or close",
+            .id_invalid => "id must be 32 lowercase hexadecimal digits",
+            .directory_invalid => std.fmt.comptimePrint("directory must be an absolute UTF-8 path of at most {d} bytes with no NUL characters", .{std.posix.PATH_MAX}),
+            .unexpected_field => "a field is not allowed for this operation",
             .duplicate_field => "a field appears more than once",
             .missing_cmd => "cmd is required",
             .cmd_invalid => "cmd must be a string of UTF-8 text with no NUL characters",
@@ -127,10 +143,9 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
         while (length < name_length) : (length += 1) name[length] = (try name_source.next()) orelse break;
     }
     const complete = name_length <= name.len and length == name_length and try name_source.next() == null;
-    const named = complete and std.mem.eql(u8, name[0..length], @tagName(Tool.bash));
+    const named = complete and std.mem.eql(u8, name[0..length], "shell");
     const core = if (complete) records.coreTool(name[0..length]) else null;
     const finding = core == .find_tools;
-    const skill = core == .skill;
     const transcript = core == .read_transcript;
     const messaging = core == .message_agent;
     const provider = complete and std.mem.eql(u8, name[0..length], records.web_search_record.name);
@@ -150,7 +165,6 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
         .read_transcript = transcript and (runner == null or runner == .core),
         .transcript_id = if (transcript and (runner == null or runner == .core)) try transcriptDescriptionId(arguments) else null,
         .find_tools = finding and (runner == null or runner == .core),
-        .skill = skill and (runner == null or runner == .core),
     };
 }
 
@@ -250,13 +264,13 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
             if (facts.cut_off) return std.fmt.bufPrint(buffer, "Your reply reached its length limit, so this call to '{s}' was cut off and did not run. Send the content in several smaller calls.", .{facts.tool.?.name});
             if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
             if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github': provide a supported GitHub.com URL with optional watch settings, or describe alone.";
-            if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
+            if (facts.read_image == false) return @import("read_image_arguments.zig").invalid_text;
             if (facts.invalid_json_arguments) return std.fmt.bufPrint(buffer, "Invalid arguments for tool '{s}': the arguments are not one well-formed JSON object.", .{facts.tool.?.name});
             if (facts.message_agent) |check| return switch (check.rejected) {
                 inline else => |value| "Invalid arguments for tool 'message_agent': " ++ comptime value.text() ++ ".",
             };
             return switch (facts.bash.?.rejected) {
-                inline else => |value| "Invalid arguments for tool 'bash': " ++ comptime value.text() ++ ".",
+                inline else => |value| "Invalid arguments for tool 'shell': " ++ comptime value.text() ++ ".",
             };
         },
         .unknown_tool => {
@@ -361,7 +375,7 @@ fn parseBashArguments(source: anytype, writer: anytype, input: anytype) !?BashAr
 }
 
 fn checkBash(source: anytype, writer: anytype, input: anytype) !BashCheck {
-    var parser: BashParser = .{};
+    var parser: ShellParser(false) = .{};
     while (true) {
         const progress = parser.advance(source, writer, input, 4096) catch |err| {
             if (isBashDescriptorError(err)) return .{ .rejected = .malformed_json };
@@ -565,284 +579,311 @@ const StringDecoder = struct {
     }
 };
 
-pub const BashParser = struct {
-    const Phase = enum {
-        object_start,
-        key_start,
-        string,
-        colon,
-        value_start,
-        skip_value,
-        timeout_digits,
-        null_literal,
-        after_value,
-        after_object,
-    };
-    const StringTarget = enum { key, command, description, stdin };
-    const Field = enum { command, timeout, description, stdin };
-    const Consumed = union(enum) { taken, untaken, invalid: BashProblem };
+pub const BashParser = ShellParser(true);
 
-    phase: Phase = .object_start,
-    string_target: StringTarget = .key,
-    value_target: Field = .command,
-    seen: std.EnumSet(Field) = .{},
-    decoder: StringDecoder = .{},
-    skip: SkipValue = .{},
-    key: Bounded(16) = .{},
-    result: BashArguments = .{},
-    description_text: [saved_label.max_bytes]u8 = undefined,
-    description_len: usize = 0,
-    description_cut: bool = false,
-    timeout_value: u64 = 0,
-    null_index: u3 = 0,
-    stdin_utf8: utf8_validation.State = .{},
+fn ShellParser(comptime retain_directory: bool) type {
+    return struct {
+        const Self = @This();
+        const Phase = enum {
+            object_start,
+            key_start,
+            string,
+            colon,
+            value_start,
+            skip_value,
+            timeout_digits,
+            null_literal,
+            after_value,
+            after_object,
+            complete,
+        };
+        const Field = enum { operation, id, directory, cmd, timeout_ms, description, stdin };
+        const Kind = std.meta.Tag(ShellOperation);
+        const Step = union(enum) {
+            taken,
+            untaken,
+            command: StringDecoder.Decoded,
+            stdin: StringDecoder.Decoded,
+            invalid: BashProblem,
+            complete,
+        };
 
-    pub fn advance(self: *BashParser, source: anytype, writer: anytype, input: anytype, maximum_bytes: usize) !BashParseProgress {
-        std.debug.assert(maximum_bytes != 0);
-        var consumed: usize = 0;
-        while (consumed < maximum_bytes) {
-            const next = try source.peek() orelse return self.finishAtEof();
-            switch (try self.consume(next, writer, input)) {
-                .taken => {
-                    _ = try source.take();
-                    consumed += 1;
-                },
-                .untaken => {},
-                .invalid => |problem| return .{ .invalid = problem },
-            }
+        phase: Phase = .object_start,
+        field: ?Field = null,
+        seen: std.EnumSet(Field) = .{},
+        decoder: StringDecoder = .{},
+        skip: SkipValue = .{},
+        word: Bounded(32) = .{},
+        kind: ?Kind = null,
+        id: ShellOperation.Id = undefined,
+        directory: [if (retain_directory) std.posix.PATH_MAX else 0]u8 = undefined,
+        directory_len: usize = 0,
+        result: BashArguments = .{},
+        description_text: [saved_label.max_bytes]u8 = undefined,
+        description_len: usize = 0,
+        description_cut: bool = false,
+        timeout_value: u64 = 0,
+        null_index: u3 = 0,
+        utf8: utf8_validation.State = .{},
+
+        pub fn operation(self: *const Self) ShellOperation {
+            comptime std.debug.assert(retain_directory);
+            std.debug.assert(self.phase == .complete);
+            return switch (self.kind.?) {
+                .open => .{ .open = self.directory[0..self.directory_len] },
+                .configure => .{ .configure = .{ .id = self.id, .directory = self.directory[0..self.directory_len] } },
+                .run => .{ .run = self.id },
+                .close => .{ .close = self.id },
+            };
         }
-        return .pending;
-    }
 
-    fn consume(self: *BashParser, byte: u8, writer: anytype, input: anytype) !Consumed {
-        switch (self.phase) {
-            .object_start => {
-                if (isSpace(byte)) return .taken;
-                if (byte != '{') return .{ .invalid = .malformed_json };
-                self.phase = .key_start;
-            },
-            .key_start => {
-                if (isSpace(byte)) return .taken;
-                if (byte != '"') return .{ .invalid = .malformed_json };
-                self.key.len = 0;
-                self.string_target = .key;
-                self.decoder = .{};
-                self.phase = .string;
-            },
-            .string => {
-                const step = self.decoder.step(byte, policyFor(self.string_target));
-                switch (step.out) {
-                    .none => {},
-                    .bytes => |decoded| self.emitString(writer, input, decoded.slice()) catch |err| return self.emitFailure(err),
-                    .end => switch (self.string_target) {
-                        .key => {
-                            self.value_target = if (self.key.eql("cmd"))
-                                .command
-                            else if (self.key.eql("timeout_ms"))
-                                .timeout
-                            else if (self.key.eql("description"))
-                                .description
-                            else if (self.key.eql("stdin"))
-                                .stdin
-                            else
-                                return .{ .invalid = .unknown_field };
+        pub fn advance(self: *Self, source: anytype, writer: anytype, input: anytype, maximum_bytes: usize) !BashParseProgress {
+            std.debug.assert(maximum_bytes != 0);
+            var consumed: usize = 0;
+            while (consumed < maximum_bytes) {
+                switch (self.consume(try source.peek())) {
+                    .taken => {},
+                    .untaken => continue,
+                    .command => |bytes| writer.writeAll(bytes.slice()) catch |err| {
+                        if (isBashDescriptorError(err)) return .{ .invalid = .cmd_invalid };
+                        return err;
+                    },
+                    .stdin => |bytes| input.writeAll(bytes.slice()) catch |err| {
+                        if (isBashDescriptorError(err)) return .{ .invalid = .stdin_invalid };
+                        return err;
+                    },
+                    .invalid => |problem| return .{ .invalid = problem },
+                    .complete => return .{ .complete = self.result },
+                }
+                _ = try source.take();
+                consumed += 1;
+            }
+            return .pending;
+        }
+
+        fn consume(self: *Self, next: ?u8) Step {
+            const byte = next orelse {
+                if (self.phase != .after_object) return .{ .invalid = .malformed_json };
+                if (self.finishOperation()) |problem| return .{ .invalid = problem };
+                self.phase = .complete;
+                return .complete;
+            };
+            switch (self.phase) {
+                .object_start => {
+                    if (isSpace(byte)) return .taken;
+                    if (byte != '{') return .{ .invalid = .malformed_json };
+                    self.phase = .key_start;
+                },
+                .key_start => {
+                    if (isSpace(byte)) return .taken;
+                    if (byte == '}' and self.seen.count() == 0) return .{ .invalid = .operation_invalid };
+                    if (byte != '"') return .{ .invalid = .malformed_json };
+                    self.field = null;
+                    self.startString();
+                    self.phase = .string;
+                },
+                .string => {
+                    const step = self.decoder.step(byte, .{
+                        .lenient = self.field == .description,
+                        .allow_nul = self.field == .description or self.field == .stdin,
+                    });
+                    switch (step.out) {
+                        .none => {},
+                        .bytes => |decoded| if (self.emitString(decoded)) |effect| return effect,
+                        .end => if (self.field) |field| {
+                            if (self.finishString(field)) |problem| return .{ .invalid = problem };
+                            self.phase = .after_value;
+                        } else {
+                            self.field = std.meta.stringToEnum(Field, self.word.slice()) orelse return .{ .invalid = .unknown_field };
                             self.phase = .colon;
                         },
-                        .command => self.phase = .after_value,
-                        .stdin => {
-                            if (!self.stdin_utf8.complete()) return .{ .invalid = .stdin_invalid };
-                            self.result.stdin_present = true;
-                            self.phase = .after_value;
-                        },
-                        .description => {
-                            self.finishDescription();
-                            self.phase = .after_value;
-                        },
+                        .malformed => return .{ .invalid = .malformed_json },
+                        .invalid => return .{ .invalid = self.stringProblem() },
+                    }
+                    return if (step.taken) .taken else .untaken;
+                },
+                .colon => {
+                    if (isSpace(byte)) return .taken;
+                    if (byte != ':') return .{ .invalid = .malformed_json };
+                    self.phase = .value_start;
+                },
+                .value_start => {
+                    if (isSpace(byte)) return .taken;
+                    const field = self.field.?;
+                    if (self.seen.contains(field)) return .{ .invalid = .duplicate_field };
+                    self.seen.insert(field);
+                    if (byte == 'n' and (field == .description or field == .stdin or field == .timeout_ms)) {
+                        self.null_index = 1;
+                        self.phase = .null_literal;
+                    } else if (field == .timeout_ms) {
+                        if (byte < '1' or byte > '9') return .{ .invalid = .timeout_invalid };
+                        self.timeout_value = byte - '0';
+                        self.phase = .timeout_digits;
+                    } else if (byte == '"') {
+                        self.startString();
+                        self.phase = .string;
+                    } else if (field == .description) {
+                        self.skip = .{};
+                        self.phase = .skip_value;
+                        return .untaken;
+                    } else return .{ .invalid = self.stringProblem() };
+                },
+                .skip_value => switch (self.skip.feed(byte)) {
+                    .inside => {},
+                    .ends_before => {
+                        self.phase = .after_value;
+                        return .untaken;
                     },
                     .malformed => return .{ .invalid = .malformed_json },
-                    .invalid => return .{ .invalid = self.stringProblem() },
-                }
-                return if (step.taken) .taken else .untaken;
-            },
-            .colon => {
-                if (isSpace(byte)) return .taken;
-                if (byte != ':') return .{ .invalid = .malformed_json };
-                self.phase = .value_start;
-            },
-            .value_start => {
-                if (isSpace(byte)) return .taken;
-                const field = self.value_target;
-                if (self.seen.contains(field)) return .{ .invalid = .duplicate_field };
-                self.seen.insert(field);
-                switch (field) {
-                    .command => {
-                        if (byte != '"') return .{ .invalid = .cmd_invalid };
-                        self.string_target = .command;
-                        self.decoder = .{};
-                        self.phase = .string;
-                    },
-                    .description => {
-                        if (byte == '"') {
-                            self.string_target = .description;
-                            self.decoder = .{};
-                            self.phase = .string;
-                        } else if (byte == 'n') {
-                            self.null_index = 1;
-                            self.phase = .null_literal;
-                        } else {
-                            self.skip = .{};
-                            self.phase = .skip_value;
-                            return .untaken;
-                        }
-                    },
-                    .stdin => {
-                        if (byte == '"') {
-                            self.string_target = .stdin;
-                            self.decoder = .{};
-                            self.phase = .string;
-                        } else if (byte == 'n') {
-                            self.null_index = 1;
-                            self.phase = .null_literal;
-                        } else return .{ .invalid = .stdin_invalid };
-                    },
-                    .timeout => {
-                        if (byte == 'n') {
-                            self.null_index = 1;
-                            self.phase = .null_literal;
-                        } else {
-                            if (byte < '1' or byte > '9') return .{ .invalid = .timeout_invalid };
-                            self.timeout_value = byte - '0';
-                            self.phase = .timeout_digits;
-                        }
-                    },
-                }
-            },
-            .skip_value => switch (self.skip.feed(byte)) {
-                .inside => {},
-                .ends_before => {
-                    self.phase = .after_value;
-                    return .untaken;
                 },
-                .malformed => return .{ .invalid = .malformed_json },
-            },
-            .timeout_digits => {
-                if (byte == '.' or byte == 'e' or byte == 'E') return .{ .invalid = .timeout_invalid };
-                if (byte < '0' or byte > '9') {
-                    self.result.timeout_ms = self.timeout_value;
-                    self.phase = .after_value;
-                    return .untaken;
-                }
-                self.timeout_value = std.math.mul(u64, self.timeout_value, 10) catch return .{ .invalid = .timeout_invalid };
-                self.timeout_value = std.math.add(u64, self.timeout_value, byte - '0') catch return .{ .invalid = .timeout_invalid };
-                if (self.timeout_value > std.math.maxInt(i64)) return .{ .invalid = .timeout_invalid };
-            },
-            .null_literal => {
-                if (byte != "null"[self.null_index]) return .{ .invalid = switch (self.value_target) {
-                    .stdin => .stdin_invalid,
-                    .description => .malformed_json,
-                    else => .timeout_invalid,
-                } };
-                self.null_index += 1;
-                if (self.null_index == "null".len) {
-                    if (self.value_target == .timeout) self.result.timeout_ms = null;
-                    self.phase = .after_value;
-                }
-            },
-            .after_value => {
-                if (isSpace(byte)) return .taken;
-                if (byte == ',') {
-                    self.phase = .key_start;
-                } else if (byte == '}') {
-                    self.phase = .after_object;
-                } else return .{ .invalid = .malformed_json };
-            },
-            .after_object => if (!isSpace(byte)) return .{ .invalid = .malformed_json },
-        }
-        return .taken;
-    }
-
-    fn policyFor(target: StringTarget) StringDecoder.Policy {
-        return switch (target) {
-            .key, .command => .{ .lenient = false, .allow_nul = false },
-            .stdin => .{ .lenient = false, .allow_nul = true },
-            .description => .{ .lenient = true, .allow_nul = true },
-        };
-    }
-
-    fn finishAtEof(self: *const BashParser) BashParseProgress {
-        if (self.phase != .after_object) return .{ .invalid = .malformed_json };
-        if (!self.seen.contains(.command)) return .{ .invalid = .missing_cmd };
-        return .{ .complete = self.result };
-    }
-
-    fn emitFailure(self: *const BashParser, err: anyerror) !Consumed {
-        if (isBashDescriptorError(err)) return .{ .invalid = self.stringProblem() };
-        return err;
-    }
-
-    fn stringProblem(self: *const BashParser) BashProblem {
-        return switch (self.string_target) {
-            .key => .unknown_field,
-            .command => .cmd_invalid,
-            .description => unreachable,
-            .stdin => .stdin_invalid,
-        };
-    }
-
-    fn emitString(self: *BashParser, writer: anytype, input: anytype, bytes: []const u8) !void {
-        switch (self.string_target) {
-            .key => try emit(&self.key, null, bytes),
-            .command => try emit(null, writer, bytes),
-            .stdin => {
-                try self.stdin_utf8.feed(bytes);
-                try input.writeAll(bytes);
-            },
-            .description => {
-                var rest = bytes;
-                while (rest.len != 0) {
-                    if (self.description_len == self.description_text.len) {
-                        const held = self.description_text[0..self.description_len];
-                        const tail = incompleteTail(held);
-                        if (saved_label.readWords(max_bash_description_bytes, held[0 .. held.len - tail]) != null) {
-                            self.description_cut = true;
-                            return;
-                        }
-                        var kept: [3]u8 = undefined;
-                        @memcpy(kept[0..tail], held[held.len - tail ..]);
-                        @memcpy(self.description_text[0..tail], kept[0..tail]);
-                        self.description_len = tail;
+                .timeout_digits => {
+                    if (byte == '.' or byte == 'e' or byte == 'E') return .{ .invalid = .timeout_invalid };
+                    if (byte < '0' or byte > '9') {
+                        self.result.timeout_ms = self.timeout_value;
+                        self.phase = .after_value;
+                        return .untaken;
                     }
-                    const room = self.description_text.len - self.description_len;
-                    const taken = @min(rest.len, room);
-                    @memcpy(self.description_text[self.description_len..][0..taken], rest[0..taken]);
-                    self.description_len += taken;
-                    rest = rest[taken..];
-                }
-            },
+                    self.timeout_value = std.math.mul(u64, self.timeout_value, 10) catch return .{ .invalid = .timeout_invalid };
+                    self.timeout_value = std.math.add(u64, self.timeout_value, byte - '0') catch return .{ .invalid = .timeout_invalid };
+                    if (self.timeout_value > std.math.maxInt(i64)) return .{ .invalid = .timeout_invalid };
+                },
+                .null_literal => {
+                    if (byte != "null"[self.null_index]) return .{ .invalid = switch (self.field.?) {
+                        .stdin => .stdin_invalid,
+                        .description => .malformed_json,
+                        else => .timeout_invalid,
+                    } };
+                    self.null_index += 1;
+                    if (self.null_index == "null".len) {
+                        if (self.field.? == .timeout_ms) self.result.timeout_ms = null;
+                        self.phase = .after_value;
+                    }
+                },
+                .after_value => {
+                    if (isSpace(byte)) return .taken;
+                    if (byte == ',') {
+                        self.phase = .key_start;
+                    } else if (byte == '}') {
+                        self.phase = .after_object;
+                    } else return .{ .invalid = .malformed_json };
+                },
+                .after_object => if (!isSpace(byte)) return .{ .invalid = .malformed_json },
+                .complete => unreachable,
+            }
+            return .taken;
         }
-    }
 
-    fn finishDescription(self: *BashParser) void {
-        var text: []const u8 = self.description_text[0..self.description_len];
-        if (self.description_cut) text = text[0 .. text.len - incompleteTail(text)];
-        self.result.description = saved_label.readWords(max_bash_description_bytes, text) orelse .{};
-    }
-};
+        fn finishOperation(self: *Self) ?BashProblem {
+            const kind = self.kind orelse return .operation_invalid;
+            const allowed: std.EnumSet(Field) = switch (kind) {
+                .open => .initMany(&.{ .operation, .directory }),
+                .configure => .initMany(&.{ .operation, .id, .directory }),
+                .run => .initMany(&.{ .operation, .id, .cmd, .description, .stdin, .timeout_ms }),
+                .close => .initMany(&.{ .operation, .id }),
+            };
+            if (!self.seen.subsetOf(allowed)) return .unexpected_field;
+            if (allowed.contains(.id) and !self.seen.contains(.id)) return .id_invalid;
+            if (allowed.contains(.directory) and !self.seen.contains(.directory)) return .directory_invalid;
+            if (kind == .run and !self.seen.contains(.cmd)) return .missing_cmd;
+            const label: ?[]const u8 = switch (kind) {
+                .open => "Open shell",
+                .configure => "Configure shell",
+                .close => "Close shell",
+                .run => null,
+            };
+            if (label) |words| self.result.description.set(words) catch unreachable;
+            return null;
+        }
+
+        fn startString(self: *Self) void {
+            self.word.len = 0;
+            self.decoder = .{};
+            self.utf8 = .{};
+        }
+
+        fn finishString(self: *Self, field: Field) ?BashProblem {
+            if (!self.utf8.complete()) return self.stringProblem();
+            switch (field) {
+                .operation => self.kind = std.meta.stringToEnum(Kind, self.word.slice()) orelse return .operation_invalid,
+                .id => self.id = @import("hex_value.zig").decodeLowerExact(16, self.word.slice()) catch return .id_invalid,
+                .directory => if (self.directory_len == 0) return .directory_invalid,
+                .cmd => {},
+                .stdin => self.result.stdin_present = true,
+                .description => self.finishDescription(),
+                .timeout_ms => unreachable,
+            }
+            return null;
+        }
+
+        fn stringProblem(self: *const Self) BashProblem {
+            return switch (self.field orelse return .unknown_field) {
+                .operation => .operation_invalid,
+                .id => .id_invalid,
+                .directory => .directory_invalid,
+                .cmd => .cmd_invalid,
+                .stdin => .stdin_invalid,
+                .description, .timeout_ms => unreachable,
+            };
+        }
+
+        fn emitString(self: *Self, decoded: StringDecoder.Decoded) ?Step {
+            const bytes = decoded.slice();
+            if (self.field == null or self.field == .operation or self.field == .id) {
+                if (bytes.len > self.word.bytes.len - self.word.len) return .{ .invalid = self.stringProblem() };
+                @memcpy(self.word.bytes[self.word.len..][0..bytes.len], bytes);
+                self.word.len += bytes.len;
+                return null;
+            }
+            if (self.field != .description) self.utf8.feed(bytes) catch return .{ .invalid = self.stringProblem() };
+            switch (self.field.?) {
+                .operation, .id, .timeout_ms => unreachable,
+                .directory => {
+                    if (self.directory_len == 0 and bytes[0] != '/') return .{ .invalid = self.stringProblem() };
+                    if (bytes.len > std.posix.PATH_MAX - self.directory_len) return .{ .invalid = self.stringProblem() };
+                    if (retain_directory) @memcpy(self.directory[self.directory_len..][0..bytes.len], bytes);
+                    self.directory_len += bytes.len;
+                },
+                .cmd => return .{ .command = decoded },
+                .stdin => return .{ .stdin = decoded },
+                .description => {
+                    var rest = bytes;
+                    while (rest.len != 0) {
+                        if (self.description_len == self.description_text.len) {
+                            const held = self.description_text[0..self.description_len];
+                            const tail = incompleteTail(held);
+                            if (saved_label.readWords(max_bash_description_bytes, held[0 .. held.len - tail]) != null) {
+                                self.description_cut = true;
+                                return null;
+                            }
+                            var kept: [3]u8 = undefined;
+                            @memcpy(kept[0..tail], held[held.len - tail ..]);
+                            @memcpy(self.description_text[0..tail], kept[0..tail]);
+                            self.description_len = tail;
+                        }
+                        const room = self.description_text.len - self.description_len;
+                        const taken = @min(rest.len, room);
+                        @memcpy(self.description_text[self.description_len..][0..taken], rest[0..taken]);
+                        self.description_len += taken;
+                        rest = rest[taken..];
+                    }
+                },
+            }
+            return null;
+        }
+
+        fn finishDescription(self: *Self) void {
+            var text: []const u8 = self.description_text[0..self.description_len];
+            if (self.description_cut) text = text[0 .. text.len - incompleteTail(text)];
+            self.result.description = saved_label.readWords(max_bash_description_bytes, text) orelse .{};
+        }
+    };
+}
 
 fn isSpace(byte: u8) bool {
     return switch (byte) {
         ' ', '\t', '\r', '\n' => true,
         else => false,
     };
-}
-
-fn emit(destination: ?*Bounded(16), writer: anytype, bytes: []const u8) !void {
-    if (destination) |value| {
-        if (value.len + bytes.len > value.bytes.len) return error.InvalidDescriptorShape;
-        @memcpy(value.bytes[value.len .. value.len + bytes.len], bytes);
-        value.len += bytes.len;
-    }
-    if (@TypeOf(writer) != @TypeOf(null)) try writer.writeAll(bytes);
 }
 
 const replacement = "\u{fffd}";
@@ -883,9 +924,9 @@ test "a saved call's line comes from its tool's name, its foreign description or
         .{ .owner = .app, .name = "open_tab", .invalid_json = true, .line = .{ .text = "open_tab" } },
         .{ .owner = .provider, .name = "web_search", .line = .none },
         .{ .owner = .rui, .name = "search_sessions", .line = .{ .text = "Search sessions" } },
-        .{ .owner = .rui, .name = "bash", .bash = .{ .accepted = described }, .line = .{ .text = "list the tree" } },
-        .{ .owner = .rui, .name = "bash", .bash = .{ .accepted = .{} }, .line = .none },
-        .{ .owner = .rui, .name = "bash", .invalid_json = true, .line = .none },
+        .{ .owner = .rui, .name = "shell", .bash = .{ .accepted = described }, .line = .{ .text = "list the tree" } },
+        .{ .owner = .rui, .name = "shell", .bash = .{ .accepted = .{} }, .line = .none },
+        .{ .owner = .rui, .name = "shell", .invalid_json = true, .line = .none },
     };
     for (cases) |case| {
         const facts: CallFacts = .{
@@ -916,8 +957,11 @@ test "MCP argument validation preserves source read failures" {
     try std.testing.expectError(error.InjectedReadFailure, checkJsonObjectArguments(&source));
 }
 
-test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejection whether fed one byte at a time or all at once" {
+test "CM-83 a shell descriptor gives the same arguments, output bytes and rejection whether fed one byte at a time or all at once" {
+    const id = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    const run = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",";
     const Accepted = struct {
+        operation: ShellOperation = .{ .run = id },
         command: []const u8,
         stdin: []const u8,
         stdin_present: bool,
@@ -927,76 +971,84 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
     const Expect = union(enum) { accepted: Accepted, rejected: BashProblem };
     const Row = struct { descriptor: []const u8, expect: Expect };
     const rows = [_]Row{
-        .{ .descriptor = "\n \t{ \"cmd\" :\r\n \"ls\" ,\t\"timeout_ms\" : 5 ,\"description\" : \"List\" }\r\n\t ", .expect = .{ .accepted = .{ .command = "ls", .stdin = "", .stdin_present = false, .timeout_ms = 5, .description = "List" } } },
-        .{ .descriptor = "{\"stdin\":\"in\",\"timeout_ms\":null,\"description\":\"D\",\"cmd\":\"c\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "in", .stdin_present = true, .timeout_ms = null, .description = "D" } } },
-        .{ .descriptor = "{\"cmd\":\"ls\",\"stdin\":null,\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "ls", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"cat\",\"stdin\":\"\",\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = true, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}", .expect = .{ .accepted = .{ .command = "\"\\/\x08\x0c\n\r\t", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"\\u20ac\"}", .expect = .{ .accepted = .{ .command = "€", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "😀", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "😀", .stdin_present = true, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83d\\ude00 x\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "😀 x" } } },
-        .{ .descriptor = "{\"cmd\":\"a\\u0000b\"}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"a\\u0000b\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "a\x00b", .stdin_present = true, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"a\\u0000b\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "a\u{fffd}b" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83dX\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}X" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83d\\nx\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd} x" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83dA\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}A" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83d\\u0041\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}A" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83d\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}😀" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\udc00\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"\\ud83d\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}" } } },
-        .{ .descriptor = "{\"cmd\":\"\\ud83dX\"}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"\\ud83d\\n\"}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"\\ud83dA\"}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"\\ud83d\\u0041\"}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"\\udc00\"}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\\udc00\"}", .expect = .{ .rejected = .stdin_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\\ud83dA\"}", .expect = .{ .rejected = .stdin_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":42}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":{\"a\":[1,{\"b\":null}]}}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":[1,2],\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":true}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":{\"k\":\"a\\\"}b{\"},\"stdin\":\"s\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "s", .stdin_present = true, .timeout_ms = null, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":,\"timeout_ms\":null}", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":}", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"descriptionXXXXXXXXX\":\"x\"}", .expect = .{ .rejected = .unknown_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"foo\":\"x\"}", .expect = .{ .rejected = .unknown_field } },
-        .{ .descriptor = "{\"cmd\":\"a\",\"cmd\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":1,\"timeout_ms\":2}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"a\",\"description\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":null,\"description\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":null,\"stdin\":\"x\"}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"x\",\"stdin\":null}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":0}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":01}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":1.5}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":1e3}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":9223372036854775808}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":9223372036854775807}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = 9223372036854775807, .description = "" } } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":nul}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":-5}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"cmd\":42}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":42}", .expect = .{ .rejected = .stdin_invalid } },
-        .{ .descriptor = "{\"description\":\"x\",\"timeout_ms\":null}", .expect = .{ .rejected = .missing_cmd } },
-        .{ .descriptor = "{\"cmd\":\"a\x01\"}", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c\"}x", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"timeout_ms\":12", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c\"", .expect = .{ .rejected = .malformed_json } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\xff\"}", .expect = .{ .rejected = .stdin_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\xe2\x82\"}", .expect = .{ .rejected = .stdin_invalid } },
-        .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } },
-        .{ .descriptor = " \n{\"description\":\"Read \\u20ac\\ud83d\\ude00\",\"timeout_ms\":123,\"cmd\":\"a\\n\\u20ac\\ud83d\\ude00\\\\z\"}\t", .expect = .{ .accepted = .{ .command = "a\n€😀\\z", .stdin = "", .stdin_present = false, .timeout_ms = 123, .description = "Read €😀" } } },
-        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"\\ud83dX\",\"timeout_ms\":null}", .expect = .{ .rejected = .cmd_invalid } },
-        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":9223372036854775808}", .expect = .{ .rejected = .timeout_invalid } },
-        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"cmd\":\"again\"}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"stdin\":null,\"stdin\":\"again\"}", .expect = .{ .rejected = .duplicate_field } },
-        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"stdin\":42}", .expect = .{ .rejected = .stdin_invalid } },
-        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Read input" } } },
-        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Read input" } } },
-        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
-        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"`x` $(y) 'z' \\\"q\\\"\\n\\u0000\\u20ac\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "`x` $(y) 'z' \"q\"\n\x00€😀", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = "{\"directory\":\"\\/tmp/\\u00e9\\ud83d\\ude00\",\"operation\":\"op\\u0065n\"}", .expect = .{ .accepted = .{ .operation = .{ .open = "/tmp/é😀" }, .command = "", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Open shell" } } },
+        .{ .descriptor = "{\"id\":\"0123456789abcdef0123456789abcde\\u0066\",\"directory\":\"/work/other\",\"operation\":\"configure\"}", .expect = .{ .accepted = .{ .operation = .{ .configure = .{ .id = id, .directory = "/work/other" } }, .command = "", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Configure shell" } } },
+        .{ .descriptor = "{\"operation\":\"close\",\"id\":\"0123456789abcdef0123456789abcdef\"}", .expect = .{ .accepted = .{ .operation = .{ .close = id }, .command = "", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Close shell" } } },
+        .{ .descriptor = "{\"stdin\":\"x\\u0000y\",\"cmd\":\"printf 'it'\",\"id\":\"0123456789abcdef0123456789abcdef\",\"operation\":\"run\"}", .expect = .{ .accepted = .{ .command = "printf 'it'", .stdin = "x\x00y", .stdin_present = true, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = "{\"cmd\":\"true\"}", .expect = .{ .rejected = .operation_invalid } },
+        .{ .descriptor = "{\"operation\":\"run\",\"cmd\":\"true\"}", .expect = .{ .rejected = .id_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"\xe2\x82\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"\xff\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = "\n \t" ++ run ++ " \"cmd\" :\r\n \"ls\" ,\t\"timeout_ms\" : 5 ,\"description\" : \"List\" }\r\n\t ", .expect = .{ .accepted = .{ .command = "ls", .stdin = "", .stdin_present = false, .timeout_ms = 5, .description = "List" } } },
+        .{ .descriptor = run ++ "\"stdin\":\"in\",\"timeout_ms\":null,\"description\":\"D\",\"cmd\":\"c\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "in", .stdin_present = true, .timeout_ms = null, .description = "D" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"ls\",\"stdin\":null,\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "ls", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"cat\",\"stdin\":\"\",\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = true, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}", .expect = .{ .accepted = .{ .command = "\"\\/\x08\x0c\n\r\t", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\u20ac\"}", .expect = .{ .accepted = .{ .command = "€", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "😀", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "😀", .stdin_present = true, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83d\\ude00 x\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "😀 x" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"a\\u0000b\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"a\\u0000b\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "a\x00b", .stdin_present = true, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"a\\u0000b\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "a\u{fffd}b" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83dX\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}X" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83d\\nx\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd} x" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83dA\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}A" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83d\\u0041\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}A" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83d\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}😀" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\udc00\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"\\ud83d\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "\u{fffd}" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\ud83dX\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\ud83d\\n\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\ud83dA\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\ud83d\\u0041\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"\\udc00\"}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"\\udc00\"}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"\\ud83dA\"}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":42}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":{\"a\":[1,{\"b\":null}]}}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":[1,2],\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":true}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":{\"k\":\"a\\\"}b{\"},\"stdin\":\"s\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "s", .stdin_present = true, .timeout_ms = null, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":,\"timeout_ms\":null}", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":}", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"descriptionXXXXXXXXX\":\"x\"}", .expect = .{ .rejected = .unknown_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"foo\":\"x\"}", .expect = .{ .rejected = .unknown_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"a\",\"cmd\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":1,\"timeout_ms\":2}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"a\",\"description\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":null,\"description\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":null,\"stdin\":\"x\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"x\",\"stdin\":null}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":0}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":01}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":1.5}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":1e3}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":9223372036854775808}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":9223372036854775807}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = 9223372036854775807, .description = "" } } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":nul}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":-5}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":42}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":42}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = run ++ "\"description\":\"x\",\"timeout_ms\":null}", .expect = .{ .rejected = .missing_cmd } },
+        .{ .descriptor = run ++ "\"cmd\":\"a\x01\"}", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\"}x", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"timeout_ms\":12", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\"", .expect = .{ .rejected = .malformed_json } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"\xff\"}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"stdin\":\"\xe2\x82\"}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = run ++ "\"cmd\":\"c\",\"description\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } },
+        .{ .descriptor = " \n" ++ run ++ "\"description\":\"Read \\u20ac\\ud83d\\ude00\",\"timeout_ms\":123,\"cmd\":\"a\\n\\u20ac\\ud83d\\ude00\\\\z\"}\t", .expect = .{ .accepted = .{ .command = "a\n€😀\\z", .stdin = "", .stdin_present = false, .timeout_ms = 123, .description = "Read €😀" } } },
+        .{ .descriptor = run ++ "\"description\":\"Run command\",\"cmd\":\"\\ud83dX\",\"timeout_ms\":null}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = run ++ "\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":9223372036854775808}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = run ++ "\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"cmd\":\"again\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"stdin\":null,\"stdin\":\"again\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = run ++ "\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"stdin\":42}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = run ++ "\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = run ++ "\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = run ++ "\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = run ++ "\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"`x` $(y) 'z' \\\"q\\\"\\n\\u0000\\u20ac\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "`x` $(y) 'z' \"q\"\n\x00€😀", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
     };
     const Feed = struct {
         bytes: []const u8,
@@ -1041,6 +1093,7 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
                         .complete => |arguments| arguments,
                         else => return error.TestExpectedAccepted,
                     };
+                    try std.testing.expectEqualDeep(want.operation, parser.operation());
                     try std.testing.expectEqualStrings(want.command, command.slice());
                     try std.testing.expectEqualStrings(want.stdin, stdin.slice());
                     try std.testing.expectEqual(want.stdin_present, got.stdin_present);
@@ -1057,7 +1110,7 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
 }
 
 test "a settled call is rejected, or an Action authorized unless its runner asks first outside permission mode" {
-    const bash: Record = .{ .name = "bash", .owner = .rui };
+    const shell: Record = .{ .name = "shell", .owner = .rui };
     const core: Record = .{ .name = "stop_action", .owner = .rui };
     const mcp: Record = .{ .name = "lookup", .owner = .mcp };
     const app: Record = .{ .name = "notes", .owner = .app };
@@ -1075,11 +1128,11 @@ test "a settled call is rejected, or an Action authorized unless its runner asks
     const cases = [_]struct { facts: CallFacts, permission_mode: bool, expected: CallSettlement }{
         .{ .facts = .{ .tool = null, .bash = null }, .permission_mode = false, .expected = .{ .rejected = .unknown_tool } },
         .{ .facts = .{ .tool = null, .bash = null }, .permission_mode = true, .expected = .{ .rejected = .unknown_tool } },
-        .{ .facts = .{ .tool = bash, .bash = .{ .rejected = .missing_cmd } }, .permission_mode = true, .expected = .{ .rejected = .invalid_arguments } },
+        .{ .facts = .{ .tool = shell, .bash = .{ .rejected = .missing_cmd } }, .permission_mode = true, .expected = .{ .rejected = .invalid_arguments } },
         .{ .facts = .{ .tool = mcp, .bash = null, .invalid_json_arguments = true }, .permission_mode = false, .expected = .{ .rejected = .invalid_arguments } },
-        .{ .facts = .{ .tool = bash, .bash = timed }, .permission_mode = false, .expected = waits.at(7, 5, false) },
-        .{ .facts = .{ .tool = bash, .bash = untimed }, .permission_mode = false, .expected = waits.at(7, null, false) },
-        .{ .facts = .{ .tool = bash, .bash = timed }, .permission_mode = true, .expected = waits.not(5, false) },
+        .{ .facts = .{ .tool = shell, .bash = timed }, .permission_mode = false, .expected = waits.at(7, 5, false) },
+        .{ .facts = .{ .tool = shell, .bash = untimed }, .permission_mode = false, .expected = waits.at(7, null, false) },
+        .{ .facts = .{ .tool = shell, .bash = timed }, .permission_mode = true, .expected = waits.not(5, false) },
         .{ .facts = .{ .tool = mcp, .bash = null }, .permission_mode = false, .expected = waits.at(7, null, false) },
         .{ .facts = .{ .tool = mcp, .bash = null }, .permission_mode = true, .expected = waits.not(null, false) },
         .{ .facts = .{ .tool = app, .bash = null }, .permission_mode = false, .expected = waits.at(7, null, true) },
@@ -1104,7 +1157,7 @@ test "a cut call's length text outranks every tool's own refusal and fits the lo
     } = .{};
     const cases = [_]CallFacts{
         .{ .tool = .{ .name = &long, .owner = .mcp }, .bash = null, .invalid_json_arguments = true },
-        .{ .tool = record(.bash).*, .bash = .{ .rejected = .malformed_json } },
+        .{ .tool = records.catalog.shell_record, .bash = .{ .rejected = .malformed_json } },
         .{ .tool = record(.message_agent).*, .bash = null, .message_agent = .{ .rejected = .malformed_json } },
         .{ .tool = record(.read_image).*, .bash = null, .read_image = false },
         .{ .tool = record(.watch_github).*, .bash = null, .github_pr_watch = false },

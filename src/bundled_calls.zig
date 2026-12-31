@@ -4,16 +4,13 @@ const tool_record = @import("tool_record.zig");
 const bash = @import("bash.zig");
 const codecs = @import("codecs.zig");
 const model_observation = @import("model_observation.zig");
-const protocol = @import("protocol.zig");
 const store_module = @import("store.zig");
 const ModelLists = @import("ModelLists.zig");
 const tools = @import("tools.zig");
 const child_model_choice = @import("child_model_choice.zig");
-const child_environment = @import("child_environment.zig");
 const find_tools = @import("find_tools.zig");
 const read_transcript = @import("read_transcript.zig");
 const search_sessions = @import("search_sessions_tool.zig");
-const session_skills = @import("session_skills.zig");
 const session_id = @import("session_id.zig");
 const stop_tool = @import("stop_action_tool.zig");
 const action_page = @import("action_read.zig");
@@ -29,8 +26,6 @@ const AgentSpawn = struct {
     choice: store_module.LaneRead = undefined,
     candidates: [connection.max_served]model_observation.Availability = undefined,
     route: ?store_module.Store.ModelConnectionChoice = null,
-    inheritance: ?child_environment.Inheritance = null,
-    prepared: session_skills.PreparedMessage = .{},
     birth: ?store_module.Birth = null,
     key: [128]u8 = undefined,
     result: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined,
@@ -50,7 +45,6 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
             input: store_module.CoreActionInput,
             bytes: []u8 = &.{},
             reader: ?store_module.ContentReader = null,
-            skill: protocol.SkillRequest = .{},
             snapshot: ModelLists.Snapshot = undefined,
             transcript: ?*read_transcript.Reading = null,
             remote: ?*store_module.LaneUnit.TranscriptLoan = null,
@@ -61,7 +55,6 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
             pub fn deinit(call: *CoreCall) void {
                 if (call.reader) |*reader| reader.close();
                 const allocator = call.memory.child_allocator;
-                if (call.spawn) |spawn| if (spawn.inheritance) |*inheritance| inheritance.deinit(allocator);
                 call.memory.deinit();
                 allocator.destroy(call);
             }
@@ -74,7 +67,6 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                     .search_sessions => search_sessions.max_argument_bytes,
                     .read_transcript => tools.core_tools.read_transcript_max_argument_bytes,
                     .list_models => 4096,
-                    .skill => tools.core_tools.skill_max_argument_bytes,
                     .find_tools => tools.core_tools.find_tools_max_argument_bytes,
                     .list_mcp_servers, .configure_mcp_server => @import("host_settings.zig").max_document_bytes,
                     .start_agent => tools.core_tools.start_agent_max_argument_bytes,
@@ -144,11 +136,6 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                         call.snapshot = try ListModels.snapshotFor(run, arena, &call.input, request);
                         _ = try unit.submit(.{ .catalog = .{ .arena = arena, .need = try call.snapshot.selection(arena) } });
                     },
-                    .skill => {
-                        const check: tools.core_tools.StartAgentCheck = if (too_long) .{ .rejected = "the arguments take more than 4096 bytes" } else try tools.core_tools.checkSkill(arena, bytes, &call.skill);
-                        if (check == .rejected) return call.settleSkill(run, unit, .{ .failed = .{ .code = .skills_unavailable, .bytes = check.rejected } });
-                        _ = try unit.submit(.{ .skill_context = .{ .arena = arena, .session = call.input.session.slice(), .reload = call.skill.operation == .reload } });
-                    },
                     .find_tools => {
                         const query = try arena.create(find_tools.Call);
                         query.* = if (too_long) .{ .refusal = tools.core_tools.find_tools_too_long } else try find_tools.parse(arena, bytes);
@@ -211,7 +198,7 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                         call.snapshot = try run.shared.model_lists.capture(arena, .{ .discovery = .{ .model = spawn.args.requestedModel() } });
                         _ = try unit.submit(.{ .catalog = .{ .arena = arena, .need = try call.snapshot.selection(arena) } });
                     },
-                    .find_tools, .list_models, .search_sessions, .skill, .stop_action, .curr_time, .list_mcp_servers, .configure_mcp_server => unreachable,
+                    .find_tools, .list_models, .search_sessions, .stop_action, .curr_time, .list_mcp_servers, .configure_mcp_server => unreachable,
                 }
                 return .pending;
             }
@@ -239,7 +226,7 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                 if (accepted.remember) |name| {
                     spawn.route = .{ .model = model, .connection = try spawn.args.useProvider(name) };
                 }
-                _ = try unit.submit(.{ .skill_context = .{ .arena = call.memory.allocator(), .session = call.input.session.slice(), .reload = false } });
+                try call.birthAgent(run);
             }
 
             fn refuseStart(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, reason: []const u8) !void {
@@ -247,14 +234,10 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                 try call.resolve(run, unit, false, text);
             }
 
-            fn birthAgent(call: *CoreCall, run: *Run, workspace: []const u8) !void {
-                const arena = call.memory.allocator();
+            fn birthAgent(call: *CoreCall, run: *Run) !void {
                 const spawn = call.spawn.?;
                 const store = run.shared.store;
                 const session = call.input.session.slice();
-                spawn.inheritance = try child_environment.Inheritance.init(run.shared.environments, session, run.shared.allocator, arena);
-                const committed = spawn.inheritance.?.messageCallback();
-                spawn.prepared = try session_skills.prepareCreation(arena, run.shared.allocator, run.shared.io, workspace, run.settings.bash_facts.home, .{ .bytes = spawn.args.task });
                 var input: store_module.BirthInput = .{
                     .io = store.io,
                     .served = undefined,
@@ -264,10 +247,7 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                     .task = undefined,
                     .attached = undefined,
                     .configuration = undefined,
-                    .committed = committed,
-                    .legacy_workspace = .{ .parent = session },
-                    .initial_skills = spawn.prepared.initial,
-                    .captured = if (spawn.prepared.captured) |*value| value else null,
+                    .committed = null,
                     .choice = spawn.route,
                     .result_buffer = &spawn.result,
                 };
@@ -310,13 +290,6 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
 
             fn resolve(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, succeeded: bool, text: []const u8) !void {
                 _ = try unit.submit(.{ .core_write = .{ .faults = run.shared.probes.storeFaults(.action_result), .input = .{ .resolve_core = .{ .binding = call.input.binding, .code = if (succeeded) .succeeded else .failed, .result = text } } } });
-            }
-
-            fn settleSkill(call: *CoreCall, run: *Run, unit: *store_module.LaneUnit, value: store_module.CapturedSkill) !void {
-                const arena = call.memory.allocator();
-                const captured = try arena.create(store_module.CapturedSkill);
-                captured.* = value;
-                _ = try unit.submit(.{ .core_write = .{ .faults = run.shared.probes.storeFaults(.action_result), .input = .{ .settle_skill = .{ .binding = call.input.binding, .allocator = arena, .captured = captured } } } });
             }
         };
 
@@ -442,21 +415,12 @@ pub fn Bind(comptime Run: type, comptime NativeTurn: type, comptime Home: type) 
                     try home.core_call.?.resumeTranscript(run, unit, completed);
                     return home.park();
                 },
-                .skill_context => |result| {
-                    const call = home.core_call.?;
-                    const context = try result;
-                    if (call.input.tool == .start_agent) {
-                        try call.birthAgent(run, context.workspace);
-                        return home.park();
-                    }
-                    const capture = try session_skills.captureFrom(call.memory.allocator(), run.shared.allocator, run.shared.io, context.workspace, context.catalog, &call.skill, run.settings.bash_facts.home, .{ .latest = context.latest });
-                    return call.settleSkill(run, unit, capture);
-                },
                 .catalog => |result| {
                     const call = home.core_call.?;
                     if (call.input.tool == .start_agent) {
                         const spawn = call.spawn.?;
-                        return call.chooseModel(run, unit, .{ .lookup = .{ .saved = spawn.savedProvider(), .candidates = call.snapshot.observeModel(try result, run.shared.usage, &spawn.candidates) } });
+                        try call.chooseModel(run, unit, .{ .lookup = .{ .saved = spawn.savedProvider(), .candidates = call.snapshot.observeModel(try result, run.shared.usage, &spawn.candidates) } });
+                        return home.park();
                     }
                     const text = try ListModels.render(run, call.memory.allocator(), call.snapshot, try result);
                     return call.resolve(run, unit, true, text);

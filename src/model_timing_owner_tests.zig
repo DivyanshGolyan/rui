@@ -67,8 +67,7 @@ test "model resolution owner captures timings for success failure interruption s
                 try fixture.testingStore(case, &storage, &tmp, io);
                 var storage_open = true;
                 defer if (storage_open) storage.close() catch unreachable;
-                var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-                var configuration = try fixture.completeConfiguration("timing-owner-create", "", try fixture.canonicalCwd(io, &workspace), "model-a");
+                var configuration = try fixture.completeConfiguration("timing-owner-create", "", "model-a");
                 const session = (try storage.configure(&configuration, .{})).accepted.session;
                 try fixture.submitTestMessage(&storage, &tmp, "timing-owner-input", "timing-owner-input", session.slice(), "input");
                 var admitted = (try storage.admitNextModelAttempt(.{})).?;

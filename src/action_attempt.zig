@@ -160,6 +160,22 @@ pub const Attempt = struct {
         return .started;
     }
 
+    pub fn resumeEffect(self: *const Attempt, context: anytype, comptime perform: anytype) !void {
+        std.debug.assert(self.stage == .began);
+        const parts = self.parts;
+        if (parts.store.independentHome(&self.binding.session)) {
+            try parts.lifecycle.tryLaunch();
+            defer parts.lifecycle.endLaunch();
+            try parts.custody.checkAttached(self.token, .{ .action = self.binding });
+            return parts.store.withActionDispatchHandoff(self.binding, context, perform);
+        }
+        try parts.store.withActionDispatchHandoff(self.binding, .{ .lifecycle = parts.lifecycle, .input = context }, struct {
+            fn resumeLaunch(c: anytype) !void {
+                try c.lifecycle.withEffectLaunch(c.input, perform);
+            }
+        }.resumeLaunch);
+    }
+
     pub fn dispatch(self: *Attempt, context: anytype, comptime send: anytype) !@TypeOf(send(context)) {
         std.debug.assert(self.stage == .opened);
         const Write = struct {
@@ -255,9 +271,7 @@ const Fixture = struct {
         errdefer self.tmp.cleanup();
         try store.testing.testingSqliteStore(&self.storage, &self.tmp, std.testing.io);
         errdefer self.storage.close() catch unreachable;
-        var root_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const root = root_buffer[0..try self.tmp.dir.realPath(std.testing.io, &root_buffer)];
-        var configure = try store.testing.completeConfiguration("attempt-config", "", root, "model-a");
+        var configure = try store.testing.completeConfiguration("attempt-config", "", "model-a");
         configure.configuration.tools = try .of(&.{"read_image"});
         configure.configuration.permission_mode.state = .value;
         try configure.configuration.permission_mode.value.set("bypass");
@@ -269,8 +283,8 @@ const Fixture = struct {
             .name = "read_image",
             .encoded_call_id = "attempt-call",
             .decoded_call_id = "attempt-call",
-            .encoded_arguments = "{\\\"path\\\":\\\"image.png\\\"}",
-            .decoded_arguments = "{\"path\":\"image.png\"}",
+            .encoded_arguments = "{\\\"path\\\":\\\"/image.png\\\"}",
+            .decoded_arguments = "{\"path\":\"/image.png\"}",
         }});
         self.records = @splat(.{});
         self.custody = .initialize(&self.records);

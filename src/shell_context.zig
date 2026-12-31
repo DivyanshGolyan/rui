@@ -12,13 +12,7 @@ pub const max_contexts = 128;
 pub const max_pending = 32;
 pub const guidance_bytes = 256 * 1024;
 
-pub const Operation = union(enum) {
-    open: []const u8,
-    configure: struct { id: Id, directory: []const u8 },
-    run: Id,
-    close: Id,
-};
-
+pub const Operation = @import("tools.zig").ShellOperation;
 pub const Ticket = struct { id: Id, binding: Binding };
 pub const Setup = struct { id: Id, directory: []const u8, guidance: []const u8 };
 pub const Stop = union(enum) { cancelled, running: bash.Execution.TerminationAttempt };
@@ -142,31 +136,20 @@ pub const Owner = struct {
         var opened = try std.Io.Dir.openDirAbsolute(self.io, directory, .{});
         defer opened.close(self.io);
         try opened.access(self.io, ".", .{ .execute = true });
-        const files = try agents_md.candidates(arena, self.io, &.{directory}, .{ .bytes = guidance_bytes });
-        var guidance: std.ArrayList(u8) = .empty;
-        for (files) |file| {
-            if (file.text.len + 1 > guidance_bytes - guidance.items.len) break;
-            try guidance.appendSlice(arena, file.text);
-            try guidance.append(arena, '\n');
-        }
+        const guidance = try agents_md.guidance(arena, self.io, directory, guidance_bytes);
         const saved = try self.allocator.dupe(u8, directory);
         if (context.directory) |old| self.allocator.free(old);
         context.directory = saved;
-        return .{ .id = ticket.id, .directory = directory, .guidance = guidance.items };
+        return .{ .id = ticket.id, .directory = directory, .guidance = guidance };
     }
 
     pub fn run(self: *Owner, ticket: Ticket, prepared: *bash.Prepared, execution: *bash.Execution, refused: *bash.ArgumentSizes, pad: *const bash.LaunchPad) !void {
         const context = try self.head(ticket);
         const entry = &context.queue.items[0];
         if (entry.work != .run) return error.WrongOperation;
-        const binding = prepared.binding orelse return error.WrongAction;
-        if (!std.meta.eql(binding, ticket.binding) or !std.mem.eql(u8, prepared.session.slice(), &binding.session)) return error.WrongAction;
+        if (!prepared.isRun(ticket.binding, ticket.id)) return error.WrongAction;
         errdefer self.remove(ticket.id, context, 0);
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        var plan = try prepared.planShell(arena.allocator(), .{ .directory = context.directory.?, .facts = self.facts, .runtime_dir = self.runtime_dir });
-        defer plan.deinit();
-        execution.* = try plan.spawn(refused, pad);
+        execution.* = try prepared.launch(.{ .directory = context.directory.?, .facts = self.facts, .runtime_dir = self.runtime_dir }, refused, pad);
         entry.work = .{ .running = execution };
     }
 
@@ -242,7 +225,7 @@ const ShellFixture = struct {
         defer prepared.cleanup() catch unreachable;
         prepared.binding = ticket.binding;
         try prepared.session.set(&ticket.binding.session);
-        prepared.base = try std.testing.allocator.dupe(u8, "PATH=/client/bin\x00SENDER_ONLY=private-value\x00");
+        prepared.operation = .{ .run = ticket.id };
         var refused: bash.ArgumentSizes = .{};
         try self.owner.run(ticket, &prepared, execution, &refused, &self.pad);
     }
@@ -410,17 +393,9 @@ test "explicit shell gets bounded guidance only at setup and ignores command sta
     try std.testing.expect(std.mem.indexOf(u8, shell.guidance, "alpha-guidance") != null);
     try std.testing.expect(std.mem.indexOf(u8, shell.guidance, "inner-guidance") == null);
     const command = "cd ./inner && export LOCAL=set && printf '%s' \"${PWD##*/}\"";
-    const paths = @import("bash_paths.zig");
-    const legacy = try arena.create(paths.Places);
-    legacy.scan(command, shell.directory, null);
-    var named: [paths.max_paths][]const u8 = undefined;
-    const places = legacy.list(&named);
-    try std.testing.expectEqual(1, places.len);
-    try std.testing.expectEqualStrings(try fixture.path("alpha/inner"), places[0]);
     const run = try fixture.accept(.{ .run = shell.id });
     var execution: bash.Execution = undefined;
     try fixture.start(run, command, &execution);
-    try std.testing.expectEqual(0, execution.named.list(&named).len);
     const done = try fixture.finish(run, &execution);
     try std.testing.expectEqualStrings("Bash succeeded. Exit code: 0.\nstdout:\ninner", done.text());
     try fixture.run(shell.id, "printf '%s' \"${PWD##*/} ${LOCAL-none} ${SENDER_ONLY-none} $PATH\"", "alpha none none " ++ bash.default_facts.system_path);
@@ -467,6 +442,7 @@ test "explicit shell rejects foreign and stale tickets and leaves its directory 
     other.binding.?.turn_id += 1;
     try std.testing.expectError(error.WrongAction, fixture.owner.run(run, &other, &execution, &refused, &fixture.pad));
     other.binding = run.binding;
+    other.operation = .{ .run = run.id };
     other.faults.spawn = true;
     try std.testing.expectError(error.BashSpawnFailed, fixture.owner.run(run, &other, &execution, &refused, &fixture.pad));
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);

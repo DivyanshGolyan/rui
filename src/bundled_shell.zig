@@ -1,12 +1,10 @@
 const DispatchWake = @import("DispatchWake.zig");
 const action_attempt = @import("action_attempt.zig");
-const agents_md = @import("agents_md.zig");
+const shell = @import("shell_context.zig");
 const bash = @import("bash.zig");
 const bash_group_scan = @import("bash_group_scan.zig");
 const bash_lanes = @import("bash_lanes.zig");
-const bash_paths = @import("bash_paths.zig");
 const diagnostics = @import("diagnostic.zig");
-const environment = @import("environment.zig");
 const pages = @import("os/pages.zig");
 const process = @import("os/process.zig");
 const result_fault = @import("result_fault.zig");
@@ -25,13 +23,13 @@ pub fn Bind(comptime Host: type) type {
             ready: ?bash.ReadySet = null,
             groups: ?*bash_group_scan.Scanner = null,
             thread: ?std.Thread = null,
-            scan: @import("os").reserved.Reserved(bash_paths.Places) = .empty,
+            contexts: shell.Owner = undefined,
             pad: bash.LaunchPad = .unopened,
 
-            pub fn open(self: *Runtime, allocator: std.mem.Allocator, io: std.Io, wake: DispatchWake.Sender) !void {
-                self.scan = try .reserve(1);
-                errdefer self.scan.release();
-                try self.scan.grow(1);
+            pub fn open(self: *Runtime, run: *Host.Run, wake: DispatchWake.Sender) void {
+                const allocator = run.shared.allocator;
+                const io = run.shared.io;
+                self.contexts = .{ .allocator = allocator, .io = io, .facts = run.settings.bash_facts, .runtime_dir = run.shared.lease.paths.runtimeHint() };
                 self.pad = .init();
                 self.ready = bash.ReadySet.open() catch null;
                 self.monitor(allocator, io, wake);
@@ -42,7 +40,7 @@ pub fn Bind(comptime Host: type) type {
                 lanes.releaseAll();
                 if (self.ready) |set| set.close();
                 self.pad.deinit();
-                self.scan.release();
+                self.contexts.deinit();
             }
 
             fn monitor(self: *Runtime, allocator: std.mem.Allocator, io: std.Io, wake: DispatchWake.Sender) void {
@@ -142,7 +140,7 @@ pub fn Bind(comptime Host: type) type {
             return switch (active.stage) {
                 .queued => .{},
                 .preparing => workspace.bash_lanes.at(active.lane).preparation.cancel(),
-                .parked => workspace.bash_lanes.at(active.lane).prepared.takeCleanup(),
+                .parked, .accepted => workspace.bash_lanes.at(active.lane).prepared.takeCleanup(),
             };
         }
 
@@ -336,6 +334,10 @@ pub fn Bind(comptime Host: type) type {
                     if (service.fault) |err| {
                         made_progress = failBash(run, slot, "Bash process service", err) or made_progress;
                     }
+                    if (service.retired) if (active.context) |id| {
+                        run.shell.contexts.retire(.{ .id = id, .binding = active.attempt.binding }) catch unreachable;
+                        active.context = null;
+                    };
                     if (active.delivery == .open and service.retired) {
                         if (run.homes.len != 0) {
                             if (comptime test_pause.enabled) {
@@ -429,7 +431,7 @@ pub fn Bind(comptime Host: type) type {
 
         fn advanceBashLane(run: *Host.Run, workspace: *Host.Workspace, slot: *Host.ExecutionSlot) bool {
             const active = &slot.bash_preparing;
-            if (!run.canPrepareBash(active.attempt.binding)) return false;
+            if (active.stage != .accepted and !run.canPrepareBash(active.attempt.binding)) return false;
             const buffer = workspace.bash_lanes.at(active.lane);
             const prepared = &buffer.prepared;
             if (!run.mayPrepare()) {
@@ -438,6 +440,7 @@ pub fn Bind(comptime Host: type) type {
             }
             switch (active.stage) {
                 .queued => return false,
+                .accepted => return advanceAccepted(run, slot, prepared),
                 .parked => {
                     const ticket = active.awaiting_sync orelse unreachable;
                     switch (bashLaunchStep(run, slot, ticket)) {
@@ -497,6 +500,12 @@ pub fn Bind(comptime Host: type) type {
             slot: *Host.ExecutionSlot,
             resources: bash.PreparedCleanup,
         ) void {
+            const active = &slot.bash_preparing;
+            if (active.context) |id| {
+                const stopped = run.shell.contexts.stop(.{ .id = id, .binding = active.attempt.binding }) catch unreachable;
+                std.debug.assert(stopped == .cancelled);
+                active.context = null;
+            }
             var cleanup = resources;
             if (cleanup.reclaim(bashScratch(run))) |failed| {
                 retainBashPreparedCleanup(run, slot, cleanup, failed);
@@ -513,11 +522,6 @@ pub fn Bind(comptime Host: type) type {
                 discardBashResources(run, slot, prepared.takeCleanup());
                 return;
             }
-            prepared.copyEnvironment(run.shared.environments) catch {
-                settleActionFailure(run, slot, .prepare, "Bash was not started: the Host could not copy the Session's environment.");
-                discardBashResources(run, slot, prepared.takeCleanup());
-                return;
-            };
             const ticket = Host.launchTicket(run, &action_binding.session, "Bash dispatch handoff", run.shared.probes.hooks.observation_plan == .mixed_timing) orelse {
                 discardBashResources(run, slot, prepared.takeCleanup());
                 return;
@@ -546,69 +550,117 @@ pub fn Bind(comptime Host: type) type {
         pub fn startDurableBash(run: *Host.Run, slot: *Host.ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
             const action_binding = slot.bash_preparing.attempt.binding;
             run.shared.probes.traceAction("bash_durable", action_binding);
-            var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
-            defer arena.deinit();
-            var plan = prepared.planSpawn(arena.allocator(), run.settings.bash_facts, run.shared.lease.paths.runtimeHint(), &run.shell.scan.usable()[0]) catch {
-                settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
-                discardBashResources(run, slot, prepared.takeCleanup());
-                return;
-            };
-            defer plan.deinit();
-            const created = run.shared.allocator.create(bash.Execution) catch {
-                settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
-                discardBashResources(run, slot, prepared.takeCleanup());
-                return;
-            };
-            var refused: bash.ArgumentSizes = .{};
-            switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
-                .plan = &plan,
-                .created = created,
-                .pad = &run.shell.pad,
-                .refused = &refused,
-            }, startBash)) {
-                .started => {},
-                .authority => |err| {
-                    run.shared.allocator.destroy(created);
-                    run.shared.lifecycle.fenceDispatch("Bash launch authority", err);
-                    discardBashResources(run, slot, prepared.takeCleanup());
+            const active = &slot.bash_preparing;
+            switch (active.attempt.launchDurable(.effect, .now(run.shared.io, .awake), ticket, .{
+                .owner = &run.shell.contexts,
+                .binding = action_binding,
+                .operation = prepared.operation,
+                .id = &active.context,
+            }, accept)) {
+                .started => {
+                    active.stage = .accepted;
+                    const unit = if (run.homes.len == 0) null else &run.homeOf(&action_binding.session).unit;
+                    active.attempt.acknowledge(unit) catch |err| run.storeFailure("shell handoff", err);
+                    run.shared.probes.traceAction("bash_handoff_committed", action_binding);
                     return;
                 },
+                .authority => |err| run.shared.lifecycle.fenceDispatch("shell launch authority", err),
                 .handoff => |err| {
-                    run.shared.allocator.destroy(created);
                     if (run.shared.lifecycle.retryLaunch(err)) {
-                        slot.bash_preparing.awaiting_sync = ticket;
-                        slot.bash_preparing.stage = .parked;
+                        active.awaiting_sync = ticket;
+                        active.stage = .parked;
                         return;
                     }
                     switch (err) {
-                        error.BashSpawnFailed => settleActionFailure(run, slot, .spawn, "Bash process creation failed."),
-                        error.BashArgumentsTooLarge => settleArgumentsTooLarge(run, slot, refused),
-                        else => switch (result_fault.storeFailure(run.shared.store.isFenced(), err)) {
-                            .fence, .unproven => run.storeFailure("Bash dispatch handoff", err),
-                            .unsettled => {},
-                            .stopped => settleActionFailure(run, slot, .cancelled, "Bash was stopped before launch."),
-                        },
+                        error.ShellLost, error.ShellClosing => settleActionFailure(run, slot, .spawn, "Shell unavailable. Open a new shell."),
+                        error.ShellLimit => settleActionFailure(run, slot, .prepare, "Shell limit reached. Close an unused shell."),
+                        error.ShellQueueFull => settleActionFailure(run, slot, .prepare, "Shell queue full. Wait for a command to finish."),
+                        error.OutOfMemory, error.ShellIdCollision, error.InvalidDirectory => settleActionFailure(run, slot, .prepare, "Shell setup failed."),
+                        else => handoffFailure(run, slot, err),
                     }
-                    discardBashResources(run, slot, prepared.takeCleanup());
-                    return;
                 },
             }
-            run.slots.startBash(run.shared.lifecycle, slot, created, run.shell.ready);
-            const unit = if (run.homes.len == 0) null else &run.homeOf(&action_binding.session).unit;
-            slot.bash.attempt.acknowledge(unit) catch |err| run.storeFailure("Bash handoff", err);
-            run.shared.probes.traceAction("bash_handoff_committed", action_binding);
-            const deadline_ns = slot.bash.execution.deadlineNs();
-            run.shared.probes.traceActionDeadline("bash_deadline_established", deadline_ns, false, action_binding);
+            discardBashResources(run, slot, prepared.takeCleanup());
         }
 
-        fn startBash(context: anytype) !void {
-            context.created.* = try context.plan.spawn(context.refused, context.pad);
+        fn accept(c: anytype) !void {
+            c.id.* = (try c.owner.accept(c.binding, c.operation)).id;
+        }
+
+        fn handoffFailure(run: *Host.Run, slot: *Host.ExecutionSlot, err: anyerror) void {
+            switch (result_fault.storeFailure(run.shared.store.isFenced(), err)) {
+                .fence, .unproven => run.storeFailure("shell dispatch handoff", err),
+                .unsettled => {},
+                .stopped => settleActionFailure(run, slot, .cancelled, "Bash was stopped before launch."),
+            }
+        }
+
+        const Launch = struct {
+            allocator: std.mem.Allocator,
+            owner: *shell.Owner,
+            ticket: shell.Ticket,
+            prepared: *bash.Prepared,
+            pad: *const bash.LaunchPad,
+            created: ?*bash.Execution = null,
+            refused: bash.ArgumentSizes = .{},
+
+            fn start(self: *Launch) !void {
+                if (self.prepared.operation != .run) return;
+                const created = try self.allocator.create(bash.Execution);
+                errdefer self.allocator.destroy(created);
+                try self.owner.run(self.ticket, self.prepared, created, &self.refused, self.pad);
+                self.created = created;
+            }
+
+            fn setup(self: *Launch, arena: std.mem.Allocator) ![]const u8 {
+                if (self.prepared.operation == .close) {
+                    try self.owner.close(self.ticket);
+                    return "Shell closed.";
+                }
+                const state = try self.owner.setup(self.ticket, arena);
+                const id = std.fmt.bytesToHex(state.id, .lower);
+                return std.json.Stringify.valueAlloc(arena, .{ .id = @as([]const u8, &id), .directory = state.directory, .guidance = state.guidance }, .{});
+            }
+        };
+
+        fn advanceAccepted(run: *Host.Run, slot: *Host.ExecutionSlot, prepared: *bash.Prepared) bool {
+            const active = &slot.bash_preparing;
+            const binding = active.attempt.binding;
+            const ticket: shell.Ticket = .{ .id = active.context.?, .binding = binding };
+            if (!(run.shell.contexts.ready(ticket) catch unreachable)) return false;
+            if (run.homes.len != 0 and !run.shared.store.bindTo(&binding.session).available()) return false;
+            var launch: Launch = .{ .allocator = run.shared.allocator, .owner = &run.shell.contexts, .ticket = ticket, .prepared = prepared, .pad = &run.shell.pad };
+            active.attempt.resumeEffect(&launch, Launch.start) catch |err| {
+                if (run.shared.lifecycle.retryLaunch(err)) return false;
+                switch (err) {
+                    error.BashSpawnFailed, error.BashArgumentsTooLarge => {
+                        active.context = null;
+                        if (err == error.BashArgumentsTooLarge) settleArgumentsTooLarge(run, slot, launch.refused) else settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
+                    },
+                    error.OutOfMemory => settleActionFailure(run, slot, .spawn, "Bash process creation failed."),
+                    else => handoffFailure(run, slot, err),
+                }
+                discardBashResources(run, slot, prepared.takeCleanup());
+                return true;
+            };
+            if (launch.created) |created| {
+                run.slots.startBash(run.shared.lifecycle, slot, created, run.shell.ready);
+                run.shared.probes.traceActionDeadline("bash_deadline_established", created.deadlineNs(), false, binding);
+                return true;
+            }
+            active.context = null;
+            var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
+            defer arena.deinit();
+            if (launch.setup(arena.allocator())) |text| {
+                settleText(run, slot, .succeeded, text, null);
+            } else |_| settleActionFailure(run, slot, .spawn, "Shell setup failed. Check the absolute directory.");
+            discardBashResources(run, slot, prepared.takeCleanup());
+            return true;
         }
 
         pub const BashCompletion = struct {
             slot: *Host.ExecutionSlot,
             result: *tool_result.Result,
-            instructions: agents_md.Unshown,
 
             pub fn submit(self: *BashCompletion, run: *Host.Run, slot: *Host.ExecutionSlot, unit: *store_module.LaneUnit, more: bool) !void {
                 const output = try self.prepare(run, slot) orelse return;
@@ -641,12 +693,11 @@ pub fn Bind(comptime Host: type) type {
                         return null;
                     },
                 };
-                self.* = .{ .slot = slot, .result = result, .instructions = .init(run.shared.allocator) };
+                self.* = .{ .slot = slot, .result = result };
                 return .{
                     .binding = binding,
                     .code = code,
-                    .faults = run.shared.probes.storeFaults(.action_result),
-                    .reached = reachedAgentsMd(run, &self.instructions, &active.execution.named),
+                    .faults = run.shared.probes.storeFaults(.bash_result),
                     .result = .{ .value = value, .evidence = bashResultEvidence(code) },
                 };
             }
@@ -658,7 +709,6 @@ pub fn Bind(comptime Host: type) type {
             }
 
             pub fn finish(self: *BashCompletion, run: *Host.Run, settled: anyerror!store_module.ActionSettlement) void {
-                defer self.instructions.deinit();
                 defer self.result.destroy();
                 self.result.settleRetention(if (settled) |answer| answer.kept else |_| false);
                 run.shared.probes.traceAction("bash_result_returned", self.slot.bash.attempt.binding);
@@ -668,10 +718,7 @@ pub fn Bind(comptime Host: type) type {
 
         pub noinline fn completeBash(run: *Host.Run, slot: *Host.ExecutionSlot) void {
             var completion: BashCompletion = undefined;
-            var item = (completion.prepare(run, slot) catch return) orelse return;
-            if (item.reached != null) {
-                item.result.agents_md = completion.instructions.collect(run.shared.store, slot.bash.execution.session.slice()) catch &.{};
-            }
+            const item = (completion.prepare(run, slot) catch return) orelse return;
             run.shared.probes.holdAt(.{ .action_result = item.binding });
             if (comptime test_pause.enabled) Host.reachAction(run, .action_result_ready, item.binding);
             if (!completion.claim(run)) return;
@@ -679,14 +726,6 @@ pub fn Bind(comptime Host: type) type {
             completion.finish(run, settled);
             _ = settled catch |err| return run.storeFailure(bash_labels.result, err);
             if (comptime test_pause.enabled) Host.reachAction(run, .action_result_committed, item.binding);
-        }
-
-        fn reachedAgentsMd(run: *Host.Run, instructions: *agents_md.Unshown, named: *const bash_paths.Named) ?*store_module.ReachedAgentsMd {
-            var out: [bash_paths.max_paths][]const u8 = undefined;
-            const places = named.list(&out);
-            if (places.len == 0 or !run.mayPrepare()) return null;
-            const io = run.shared.io;
-            return instructions.prepare(io, places, agents_md.bashLimits(io)) catch null;
         }
 
         fn failBash(run: *Host.Run, slot: *Host.ExecutionSlot, phase: []const u8, err: anyerror) bool {
@@ -713,7 +752,7 @@ pub fn Bind(comptime Host: type) type {
                 closed.reclaim_at = retry_at;
                 return false;
             }
-            if (active.execution.reclaimCaptures(bashScratch(run), run.shared.allocator)) |failed| {
+            if (active.execution.reclaimCaptures(bashScratch(run))) |failed| {
                 const first_failure = !closed.reclaim_failed;
                 closed.reclaim_failed = true;
                 closed.reclaim_at = retry_at;
@@ -761,19 +800,23 @@ pub fn Bind(comptime Host: type) type {
                 .storage_failed => .storage_failed,
                 .cancelled => .cancelled,
             };
+            settleText(run, slot, code, result, bashBeforeLaunch(failure));
+        }
+
+        fn settleText(run: *Host.Run, slot: *Host.ExecutionSlot, code: store_module.ActionResolutionCode, result: []const u8, evidence: ?diagnostics.Evidence) void {
             if (run.homes.len != 0) {
                 const attempt = &slot.bash_preparing.attempt;
                 if (!run.slots.claimTerminalDelivery(attempt.token)) return;
                 const unit = &run.homeOf(&attempt.binding.session).unit;
-                unit.queueFailure(run.shared.allocator, .{ .action = .{
+                unit.queueTerminal(run.shared.allocator, .{ .action = .{
                     .binding = attempt.binding,
                     .code = code,
-                    .result = .{ .value = .{ .text = result }, .evidence = bashBeforeLaunch(failure) },
+                    .result = .{ .value = .{ .text = result }, .evidence = evidence },
                     .faults = run.shared.probes.storeFaults(.action_result),
                 } }) catch |err| run.storeFailure("Bash failure delivery", err);
                 return;
             }
-            _ = slot.bash_preparing.attempt.settleText(.{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) });
+            _ = slot.bash_preparing.attempt.settleText(.{ .code = code, .text = result, .evidence = evidence });
         }
 
         pub fn bashReservationOf(run: *Host.Run, workspace: *Host.Workspace, entry: *Host.SettleEntry) @FieldType(store_module.Store.SettleItem, "bash") {

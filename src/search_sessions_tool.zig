@@ -99,8 +99,7 @@ pub const testing = if (@import("builtin").is_test) struct {
                 defer database.close() catch unreachable;
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
-                var workspace: [@import("protocol.zig").max_workspace_bytes]u8 = undefined;
-                var cmd = try storage.testing.completeConfiguration("search-capability", "", try storage.testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+                var cmd = try storage.testing.completeConfiguration("search-capability", "", "model-a");
                 cmd.configuration.tools = try .of(&.{"search_sessions"});
                 const caller = (try database.configure(&cmd, .{})).accepted.session;
                 try storage.testing.submitTestMessage(&database, &tmp, "find", "find", caller.slice(), "Look in past sessions");

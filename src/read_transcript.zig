@@ -643,9 +643,7 @@ fn checkTranscriptWindows(comptime runCoreAction: RunCoreAction) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("transcript-caller", "", workspace, "model-a");
+    var command = try completeConfiguration("transcript-caller", "", "model-a");
     command.configuration.tools = try .of(&.{"read_transcript"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
@@ -783,9 +781,7 @@ fn checkDamagedTranscript(comptime runCoreAction: RunCoreAction, damage: enum { 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("damaged-caller", "", workspace, "model-a");
+    var command = try completeConfiguration("damaged-caller", "", "model-a");
     command.configuration.tools = try .of(&.{"read_transcript"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
@@ -822,8 +818,7 @@ fn checkTranscriptParts(comptime runCoreAction: RunCoreAction, engine: *storage.
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try storage.testingCompleteConfiguration("parts-caller", "", try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try storage.testingCompleteConfiguration("parts-caller", "", "model-a");
     command.configuration.tools = try .of(&.{"read_transcript"});
     const caller = (try database.configure(&command, .{})).accepted.session;
     try storage.testingSubmitMessage(&database, &tmp, "parts-task", "parts-task", caller.slice(), "read the parts");
@@ -889,10 +884,8 @@ fn checkPublicTranscript(comptime runCoreAction: RunCoreAction) !void {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var source_command = try completeConfiguration("transcript-source", "", workspace, "model-a");
-    source_command.configuration.tools = try .of(&.{ "bash", "message_agent" });
+    var source_command = try completeConfiguration("transcript-source", "", "model-a");
+    source_command.configuration.tools = try .of(&.{ "message_agent", "shell" });
     const source_reply = try database.configure(&source_command, .{});
     try std.testing.expect(source_reply == .accepted);
     const source = source_reply.accepted.session;
@@ -900,12 +893,12 @@ fn checkPublicTranscript(comptime runCoreAction: RunCoreAction) !void {
     const source_model = (try database.admitNextModelAttempt(.{})).?.permit.binding;
     const source_arguments = "{\"id\":\"zzzzzz\",\"text\":\"hello\"}";
     const quoted = try std.json.Stringify.valueAlloc(arena, source_arguments, .{});
-    const sender_arguments = "{\"cmd\":\"true\",\"description\":\"Send peer Messages\",\"timeout_ms\":null}";
+    const sender_arguments = "{\"operation\":\"run\",\"id\":\"0123456789abcdef0123456789abcdef\",\"cmd\":\"true\",\"description\":\"Send peer Messages\",\"timeout_ms\":null}";
     const quoted_sender = try std.json.Stringify.valueAlloc(arena, sender_arguments, .{});
     const source_calls = [_]TestingCall{
         .{ .item_id = "unknown", .name = "not_offered", .encoded_call_id = "unknown", .decoded_call_id = "unknown", .encoded_arguments = "{}", .decoded_arguments = "{}" },
         .{ .item_id = "message", .name = "message_agent", .encoded_call_id = "message", .decoded_call_id = "message", .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = source_arguments },
-        .{ .item_id = "sender", .name = "bash", .encoded_call_id = "sender", .decoded_call_id = "sender", .encoded_arguments = quoted_sender[1 .. quoted_sender.len - 1], .decoded_arguments = sender_arguments },
+        .{ .item_id = "sender", .name = "shell", .encoded_call_id = "sender", .decoded_call_id = "sender", .encoded_arguments = quoted_sender[1 .. quoted_sender.len - 1], .decoded_arguments = sender_arguments },
     };
     try settleCallsForTesting(&database, &tmp, source_model, "transcript-source-calls", &source_calls);
     const work = try runCoreAction(&database, source.slice());
@@ -928,7 +921,7 @@ fn checkPublicTranscript(comptime runCoreAction: RunCoreAction) !void {
         else => {},
     };
     try std.testing.expect(call_address != 0 and stop_address != 0);
-    var command = try completeConfiguration("transcript-reader", "", workspace, "model-a");
+    var command = try completeConfiguration("transcript-reader", "", "model-a");
     command.configuration.tools = try .of(&.{"read_transcript"});
     const reader_reply = try database.configure(&command, .{});
     try std.testing.expect(reader_reply == .accepted);
@@ -1018,7 +1011,6 @@ fn checkCallSearch(comptime runCoreAction: RunCoreAction, engine: *storage.testi
     const Store = storage.Store;
     const submitTestMessage = storage.testingSubmitMessage;
     const settleCallsForTesting = storage.settleCallsForTesting;
-    const canonicalCwd = storage.testingCanonicalCwd;
     const completeConfiguration = storage.testingCompleteConfiguration;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1028,9 +1020,7 @@ fn checkCallSearch(comptime runCoreAction: RunCoreAction, engine: *storage.testi
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("search-calls", "", workspace, "model-a");
+    var command = try completeConfiguration("search-calls", "", "model-a");
     command.configuration.tools = try .of(&.{ "read_transcript", "start_agent" });
     const session = (try database.configure(&command, .{})).accepted.session;
     try submitTestMessage(&database, &tmp, "search-call-task", "search-call-task", session.slice(), "make calls");
@@ -1238,12 +1228,10 @@ test "read_transcript lists instruction rows with their text and first line" {
             var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer memory.deinit();
             const arena = memory.allocator();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try storage.testing.canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try storage.testing.completeConfiguration("instruction-transcript-create", "", workspace, "model-a");
+            var create = try storage.testing.completeConfiguration("instruction-transcript-create", "", "model-a");
             const session = (try database.configure(&create, .{})).accepted.session;
             const text = "You are the release steward.\nSecond line.";
-            var update = try storage.testing.completeConfiguration("instruction-transcript-update", session.slice(), workspace, "model-a");
+            var update = try storage.testing.completeConfiguration("instruction-transcript-update", session.slice(), "model-a");
             update.configuration.instructions = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
             try std.testing.expect(try database.configure(&update, .{}) == .accepted);
             try storage.testing.answerTestTurn(&database, &tmp, session.slice(), "instruction-transcript", &.{.{ .encoded = "ok", .decoded = "ok" }});
@@ -1328,8 +1316,7 @@ fn checkTranscriptDiagnostic(comptime runCoreAction: RunCoreAction, engine: *sto
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try storage.testingCompleteConfiguration("diagnostic-transcript", "", try storage.testingCanonicalCwd(std.testing.io, &workspace), "model-a");
+    var command = try storage.testingCompleteConfiguration("diagnostic-transcript", "", "model-a");
     command.configuration.tools = try .of(&.{"read_transcript"});
     const session = (try database.configure(&command, .{})).accepted.session;
     try storage.testingSubmitMessage(&database, &tmp, "input", "input", session.slice(), "private-sentinel");

@@ -55,7 +55,7 @@ pub fn Catalog(comptime defs: type) type {
         const agent_spec_properties = blk: {
             var properties: []const u8 = "";
             for (@import("session_settings.zig").entries) |entry| {
-                if (std.mem.eql(u8, entry.field, "workspace") or entry.kind == .app_tools) continue;
+                if (entry.kind == .app_tools) continue;
                 const kind = switch (entry.kind) {
                     .tools => "array",
                     .decimal_policy => "integer",
@@ -79,18 +79,21 @@ pub fn Catalog(comptime defs: type) type {
             break :blk properties ++ ",\"preferences\":{\"type\":\"object\",\"properties\":{\"reasoning_effort\":{\"type\":\"string\",\"enum\":[" ++ agent_effort_values ++ "]},\"permission_mode\":{\"type\":\"string\",\"enum\":[\"ask\",\"bypass\"]}},\"additionalProperties\":false}";
         };
 
-        pub const skill_description = "Invoke an advertised skill by name to read its complete raw SKILL.md and absolute path. Reload rescans this Session's repository and Host-home .agents/skills roots, appending only changed catalog entries. Skills are ordinary conversation content, grant no tools or permissions, and execute nothing on load.";
-        pub const skill_schema = "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"invoke\",\"reload\"]},\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64}},\"required\":[\"operation\"],\"additionalProperties\":false}";
-
-        pub const bash_record: Record = .{
-            .name = "bash",
+        pub const shell_record: Record = .{
+            .name = "shell",
             .owner = .rui,
-            .description = "Run Bash on the local machine. Each call starts in the Session Workspace; relative paths resolve there, while absolute paths can access outside it. Start filesystem exploration there and broaden searches only as needed. Put text payloads in stdin, never inside cmd. Bash has no terminal: no one can type into a running call, so password prompts (sudo, including installers that run it) and interactive programs fail. When flags or stdin cannot answer a prompt, give the command to the user to run in their own terminal: before running it when you can tell it will prompt, otherwise after its first such failure. Do not retry it here.",
-            .input_schema = "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}," ++
+            .description = "Run noninteractive Bash commands on the Host. Open a shell with an absolute directory. Use the returned id to run a cmd, configure a different directory, or close the shell. " ++
+                "Only open and configure read project guidance. Commands on one id run in order, each in a fresh process in the configured directory. A command cannot change later commands' directory or environment. Other ids can run independently. " ++
+                "An id belongs to this Session and expires on Host restart. Open a new shell if it is lost. Use stdin for text payloads. There is no terminal for interactive prompts.",
+            .input_schema = "{\"type\":\"object\",\"properties\":{" ++
+                "\"operation\":{\"type\":\"string\",\"enum\":[\"open\",\"configure\",\"run\",\"close\"]}," ++
+                "\"id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\",\"description\":\"Required except on open.\"}," ++
+                "\"directory\":{\"type\":\"string\",\"description\":\"Absolute Host directory. Required only on open and configure.\"}," ++
+                "\"cmd\":{\"type\":\"string\",\"description\":\"Required only on run. Only run accepts stdin, description or timeout_ms.\"}," ++
                 std.fmt.comptimePrint("\"stdin\":{{\"type\":\"string\",\"description\":\"Optional. Literal UTF-8 text, at most {d} decoded bytes, read exactly then EOF. Omitted, stdin is /dev/null.\"}},", .{defs.bash_max_stdin_bytes}) ++
                 "\"description\":{\"type\":\"string\",\"description\":\"Optional. A short human-facing activity label: base verb + concrete target + useful scope, in sentence case with no trailing punctuation. Describe the intended work, not its status, success or safety. Aim for 40–60 characters; the Host shows at most 100 bytes of one line and never refuses a call over it. Example: Run parser regression tests\"}," ++
                 "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional. Omit it for the Host default unless the work needs a different budget. A positive integer replaces it with a total elapsed execution budget in milliseconds from process start; output does not reset it. Allow enough time for searches, builds and tests. Expiry ends the call through process-group termination, not a background handle; partial effects may remain.\",\"minimum\":1,\"maximum\":9223372036854775807}}," ++
-                "\"required\":[\"cmd\"],\"additionalProperties\":false}",
+                "\"required\":[\"operation\"],\"additionalProperties\":false}",
         };
 
         pub const find_tools_record: Record = .{
@@ -162,13 +165,6 @@ pub fn Catalog(comptime defs: type) type {
                 "},\"if\":{\"required\":[\"cursor\"]},\"then\":{\"maxProperties\":1},\"else\":{\"required\":[\"query\"]},\"additionalProperties\":false}",
         };
 
-        pub const skill_record: Record = .{
-            .name = "skill",
-            .owner = .rui,
-            .description = skill_description,
-            .input_schema = skill_schema,
-        };
-
         pub const start_agent_record: Record = .{
             .name = "start_agent",
             .owner = .rui,
@@ -193,12 +189,11 @@ pub fn Catalog(comptime defs: type) type {
         pub const read_image_record: Record = .{
             .name = "read_image",
             .owner = .rui,
-            .description = "Read a still PNG, JPEG, GIF or WebP image from a regular file on the Host. Relative paths resolve in the Session Workspace; absolute paths may name other Host-local files. Returns a saved image observation. URLs and special files are not supported.",
+            .description = "Read a still PNG, JPEG, GIF or WebP image from a regular file on the Host. Supply an absolute Host path. Returns a saved image observation. URLs and special files are not supported.",
             .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}},\"required\":[\"path\"],\"additionalProperties\":false}",
         };
 
         pub const public = [_]defs.BuiltInRow{
-            .{ .record = &bash_record, .runner = .bash },
             .{ .record = &configure_mcp_server_record, .runner = .core },
             .{ .record = &find_tools_record, .runner = .core, .asks = false },
             .{ .record = &list_mcp_servers_record, .runner = .core, .asks = false },
@@ -207,7 +202,7 @@ pub fn Catalog(comptime defs: type) type {
             .{ .record = &read_image_record, .runner = .read_image },
             .{ .record = &read_transcript_record, .runner = .core, .asks = false },
             .{ .record = &search_sessions_record, .runner = .core, .asks = false },
-            .{ .record = &skill_record, .runner = .core, .asks = false },
+            .{ .record = &shell_record, .runner = .bash },
             .{ .record = &start_agent_record, .runner = .core, .asks = false },
             .{ .record = &stop_action_record, .runner = .core, .asks = false },
             .{ .record = &timer_record, .runner = .timer },

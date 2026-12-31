@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Stage = enum { queued, preparing, parked };
+pub const Stage = enum { queued, preparing, parked, accepted };
 
 pub const Use = struct { lane: u8, stage: Stage, available: bool = true };
 
