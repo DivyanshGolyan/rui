@@ -5123,7 +5123,7 @@ test "cleanup publication follows complete execution retirement" {
     const slot = run.slots.at(0);
     boundary.slot = slot;
     boundary.custody = &execution_state.custody;
-    for (0..2) |kind| {
+    for (0..if (bundled) 2 else 1) |kind| {
         const token = execution_state.custody.reserve().?;
         boundary.token = token;
         boundary.observed = false;
@@ -5152,6 +5152,7 @@ test "cleanup publication follows complete execution retirement" {
         try std.testing.expect(boundary.observed);
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
     }
+    if (!bundled) return;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5322,6 +5323,7 @@ fn launchBashForSettlement(fixture: *PendingOverflowFixture, line: []const u8) !
 }
 
 test "Bash shutdown preserves a retired command and both spills on either side of settlement submission" {
+    if (!bundled) return error.SkipZigTest;
     const StopAt = enum {
         running,
         submitted,
@@ -5420,6 +5422,7 @@ test "Bash shutdown preserves a retired command and both spills on either side o
 }
 
 test "Bash leaves continuation to normal admission and releases both spills unless the Store keeps the result" {
+    if (!bundled) return error.SkipZigTest;
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
@@ -5951,7 +5954,6 @@ test "one admission queues every ready chat without a request start, and a free 
     try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none });
     run.settings.providers = &served;
     run.scratch_budget = fixture.budget();
-    run.shell.scan = .fixed((&test_places)[0..1]);
     var memo_entries: [fixture.records.len]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
@@ -5989,6 +5991,7 @@ test "one admission queues every ready chat without a request start, and a free 
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
+    if (!bundled) return error.SkipZigTest;
     var records: [2]execution.CustodyRecord = @splat(.{});
     var lease = platform.StoreLease{
         .io = std.testing.io,
@@ -6061,6 +6064,7 @@ test "closed Bash delivery retains its payload with detached custody" {
 }
 
 test "Bash launches while a sibling waits for its first or later argument window in either order" {
+    if (!bundled) return error.SkipZigTest;
     const Window = struct {
         fn deliver(buffer: *Shell.BashLane, request: store_module.LaneUnit.Request, window: *[bash.copy_window_bytes]u8) !bool {
             const read = request.arguments;
@@ -6948,6 +6952,7 @@ test "Host fences dispose a sealed request before native transfer construction" 
 }
 
 test "Host fences discard prepared Bash without settling and retain failed cleanup" {
+    if (!bundled) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
@@ -8355,7 +8360,8 @@ test "launch arbitration leaves two deferred models linked while a third home la
 
 test "launch arbitration checks supersession before retrying parked Bash and proves failures before readmission" {
     const Case = enum { model, prepare, plan, spawn, superseded };
-    for (std.enums.values(Case)) |case| {
+    const cases: []const Case = if (bundled) std.enums.values(Case) else &.{.model};
+    for (cases) |case| {
         errdefer std.debug.print("failure case {t}\n", .{case});
         const mapped = try pages.Mapped(LaunchHost).map();
         defer mapped.unmap();
@@ -8367,7 +8373,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
         const unit = &host.homes[0].unit;
         const session = fixture.sessions[0].slice();
         const slot = run.slots.at(0);
-        if (case == .model) {
+        if (!bundled or case == .model) {
             _ = try host.model(0);
             finishModelPreparationFailure(run, slot, slot.model_preparing, error.InjectedFirstPreparationFailure, .{}, null);
         } else {
@@ -8937,6 +8943,7 @@ const TestBashChild = struct {
 };
 
 test "ready Bash exits that exceed scanner room settle their remaining checks synchronously" {
+    if (!bundled) return error.SkipZigTest;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -9003,6 +9010,7 @@ test "ready Bash exits that exceed scanner room settle their remaining checks sy
 }
 
 test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
+    if (!bundled) return error.SkipZigTest;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const fixture = mapped.value;
@@ -9713,7 +9721,7 @@ fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_
 }
 
 test "Bash cleanup failure during a sibling replacement greeting keeps dispatch fenced after recovery" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
@@ -9790,7 +9798,7 @@ test "Bash cleanup failure during a sibling replacement greeting keeps dispatch 
 }
 
 test "lane group releases and accounts for a proved model before a replayed Action fences" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
@@ -9889,7 +9897,7 @@ test "lane group releases and accounts for a proved model before a replayed Acti
 }
 
 test "lane group saves unseen Bash instructions and keeps spills according to its own proof" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    if (!bundled or store_module.compiled_lanes < 2) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const Clock = struct {
@@ -10248,7 +10256,7 @@ const HostSchedule = struct {
                 session.proof = unit.lane.pendingTicketForTesting();
             },
             .mutation => if (unit.work.mutation == .message and self.message == null) {
-                try std.testing.expect(self.preflight);
+                try std.testing.expectEqual(bundled, self.preflight);
                 self.message = unit.lane.pendingTicketForTesting();
             },
             .failure => return error.UnexpectedHostFailure,
@@ -10331,7 +10339,7 @@ const HostSchedule = struct {
                 try std.testing.expect(!damaged.scratch.model_preparation.state.active and !damaged.scratch.model_preparation.page.isActive());
             }
             if (self.scenario == .limited) try std.testing.expectEqual(3, native.run.slots.freeSlots());
-            if (self.scenario == .queued_failure) {
+            if (bundled and self.scenario == .queued_failure) {
                 const queued = &homes[self.slow];
                 const buffer = queued.link.bash.?.buffer;
                 while (!blocked.advance()) blocked.awaitForTesting();
@@ -10359,7 +10367,7 @@ const HostSchedule = struct {
             return true;
         }
         try self.observe(native, fast);
-        if (self.stall == .arguments and self.scenario != .cohort and fast.link.unit.phase == .running and fast.link.unit.work == .model) {
+        if (bundled and self.stall == .arguments and self.scenario != .cohort and fast.link.unit.phase == .running and fast.link.unit.work == .model) {
             return self.offers(native, &homes[self.slow], fast);
         }
         const reactor = native.reactor.?;
@@ -10495,7 +10503,7 @@ const HostSchedule = struct {
         defer mapped.unmap();
         const workspace = mapped.value;
         defer workspace.closeLanes(io);
-        defer workspace.bash_lanes.releaseAll();
+        defer if (bundled) workspace.bash_lanes.releaseAll();
         const file = try tmp.dir.createFile(io, "client", .{ .read = true });
         try file.writeStreamingAll(io, "follow up");
         try file.sync(io);
@@ -10518,8 +10526,10 @@ const HostSchedule = struct {
             try serveHomes(&native, storage.lanes(), self);
             try std.testing.expect(self.held and self.stopping);
         }
-        var buffers: [store_module.cohort_max]u8 = undefined;
-        try std.testing.expectEqual(buffers.len, Shell.freeBashLanes(&run, &workspace.bash_lanes, &buffers).len);
+        if (bundled) {
+            var buffers: [store_module.cohort_max]u8 = undefined;
+            try std.testing.expectEqual(buffers.len, Shell.freeBashLanes(&run, &workspace.bash_lanes, &buffers).len);
+        }
         try std.testing.expectEqual(0, owner.custody.occupied());
         try std.testing.expectEqual(0, run.slots.status().occupied);
         try std.testing.expect(host.lifecycle.endsAsAsked());
@@ -10531,6 +10541,7 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
     const count = store_module.compiled_lanes;
     if (count < 2 or store_module.cohort_max < 4) return error.SkipZigTest;
     for (std.enums.values(HostSchedule.Stall)) |stall| {
+        if (!bundled and stall == .arguments) continue;
         for ([_]u8{ 0, count - 1 }) |slow| {
             const mapped = try pages.Mapped(HostSchedule).map();
             defer mapped.unmap();
@@ -10542,6 +10553,7 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
 }
 
 fn exerciseHostScenario(scenario: HostSchedule.Scenario, stall: HostSchedule.Stall) !void {
+    if (!bundled and stall == .arguments) return error.SkipZigTest;
     if (store_module.compiled_lanes < 2 or store_module.cohort_max < 4) return error.SkipZigTest;
     const mapped = try pages.Mapped(HostSchedule).map();
     defer mapped.unmap();
@@ -10574,6 +10586,7 @@ test "independent Bash frees buffers as individual owners depart" {
 }
 
 test "independent Bash buffers follow queued and direct owners through declines, failure and drain" {
+    if (!bundled) return error.SkipZigTest;
     const memory = try pages.Mapped(Shell.BashLaneMemory).map();
     defer memory.unmap();
     const lanes = memory.value;
@@ -10624,6 +10637,7 @@ fn mysqlCoreContinuation(loss: TranscriptLoss) !void {
 }
 
 fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Case) !void {
+    if (!bundled) return error.SkipZigTest;
     const testing = store_module.testing;
     const io = std.testing.io;
     const Case = struct { name: []const u8, args: []const u8 = "", peer: enum { none, intact, damaged, search } = .none, expected: []const u8 = "succeeded", mysql: ?[]const u8 = null };
@@ -10830,6 +10844,7 @@ test "Home agent tools on MySQL create and reach sessions through lane loans and
 
 const AgentTools = struct {
     fn run(engine: *const store_module.testing.Case) !void {
+        if (!bundled) return error.SkipZigTest;
         for (std.enums.values(AgentCase)) |case| {
             errdefer std.debug.print("failed agent case {s}\n", .{@tagName(case)});
             try exerciseAgentTool(engine, case);

@@ -4815,8 +4815,11 @@ const LaunchRace = struct {
 
 test "store.mysql independent lane launch arbitration saves the winner across restart" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const bundled = @import("build_options").bundled_tools;
     for (std.enums.values(LaunchRace.Work)) |work| {
+        if (!bundled and (work == .bash or work == .direct)) continue;
         for (std.enums.values(LaunchRace.Winner)) |winner| {
+            if (!bundled and winner == .peer) continue;
             try LaunchRace.run(work, winner);
         }
     }

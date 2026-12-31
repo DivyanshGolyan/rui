@@ -171,7 +171,7 @@ pub fn configureUnitRoot(
     configurePauses(b, compile, true);
     configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?, true);
     configureYaml(b, compile, true);
-    configureChildProcesses(b, compile);
+    configureChildProcesses(b, compile, true);
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
@@ -321,7 +321,7 @@ const ActorLink = struct {
             final.root_module.addObject(host.object);
             configureSqlite(b, final, optimize, true);
             configureYaml(b, final, true);
-            configureChildProcesses(b, final);
+            configureChildProcesses(b, final, bundled_tools);
             configureHostLaunch(b, final);
             linkOpenSsl(b, final.root_module, host.transport);
             linkNghttp2(b, final.root_module, host.transport);
@@ -398,7 +398,7 @@ fn configureRui(
     configureSqlite(b, executable, sqlite_optimize, link_native);
     configureYaml(b, executable, link_native);
     if (link_native) {
-        configureChildProcesses(b, executable);
+        configureChildProcesses(b, executable, bundled_tools);
         configureHostLaunch(b, executable);
     }
     configureTerminalEditor(b, executable);
@@ -786,12 +786,12 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: st
 
 const native_c_flags: []const []const u8 = &.{ "-std=c11", "-fno-sanitize-coverage=inline-8bit-counters,pc-table,trace-cmp" };
 
-fn configureChildProcesses(b: *std.Build, compile: *std.Build.Step.Compile) void {
+fn configureChildProcesses(b: *std.Build, compile: *std.Build.Step.Compile, bash_platform: bool) void {
     compile.root_module.addCSourceFile(.{
         .file = b.path("src/process_platform.c"),
         .flags = native_c_flags,
     });
-    if (bundled_tools) compile.root_module.addCSourceFile(.{
+    if (bash_platform) compile.root_module.addCSourceFile(.{
         .file = b.path("src/bash_platform.c"),
         .flags = native_c_flags,
     });

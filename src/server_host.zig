@@ -1345,7 +1345,7 @@ test "every --fault name reaches its own hook and nothing else" {
         try hooks.inject(name);
         for (std.enums.values(Hooks.Failure)) |other|
             try std.testing.expectEqual(other == failure, hooks.fails(other));
-        try std.testing.expectEqual(bash.LifecycleFault.none, hooks.bash_lifecycle);
+        try std.testing.expect(hooks.bash_lifecycle == .none);
     }
     const lifecycles = [_]struct { []const u8, bash.LifecycleFault }{
         .{ "bash-observe", .observe },
@@ -1358,8 +1358,10 @@ test "every --fault name reaches its own hook and nothing else" {
     };
     for (lifecycles) |case| {
         var hooks: Hooks = .{};
-        try hooks.inject(case[0]);
-        try std.testing.expectEqual(case[1], hooks.bash_lifecycle);
+        if (bundled) {
+            try hooks.inject(case[0]);
+            try std.testing.expectEqual(case[1], hooks.bash_lifecycle);
+        } else try std.testing.expectError(error.UnknownFault, hooks.inject(case[0]));
         for (std.enums.values(Hooks.Failure)) |failure| try std.testing.expect(!hooks.fails(failure));
     }
     var hooks: Hooks = .{};

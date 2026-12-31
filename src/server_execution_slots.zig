@@ -326,14 +326,6 @@ pub fn testExecution(leader: std.process.Child.Id, started: std.Io.Clock.Timesta
 
 test "a slot's shelf is its tag, except for a provider call waiting for a sync and a Bash command awaiting events" {
     const ticket: store_module.Ticket = .{ .lane = 0, .serial = undefined };
-    const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
-    const set: bash.ReadySet = try .open();
-    defer set.close();
-    const idle: bash.ReadySet = try .open();
-    defer idle.close();
-    var busy = testExecution(1, started, 100, null);
-    var quiet = testExecution(1, started, 100, idle.handle);
-    watchBash(&quiet, set, 0);
     const cases = [_]struct { slot: ExecutionSlot, shelf: Shelf }{
         .{ .slot = .free, .shelf = .free },
         .{ .slot = .{ .saving_failure = undefined }, .shelf = .saving_failure },
@@ -344,13 +336,23 @@ test "a slot's shelf is its tag, except for a provider call waiting for a sync a
         .{ .slot = .{ .provider = .{ .owner = .{} } }, .shelf = .provider },
         .{ .slot = .{ .provider = .{ .owner = .{}, .awaiting_sync = ticket } }, .shelf = .launching },
         .{ .slot = .{ .bash_preparing = undefined }, .shelf = .bash_preparing },
-        .{ .slot = .{ .bash = .{ .attempt = undefined, .execution = &busy } }, .shelf = .bash },
-        .{ .slot = .{ .bash = .{ .attempt = undefined, .execution = &quiet } }, .shelf = .bash_quiet },
         .{ .slot = .{ .bash_prepared_cleanup = undefined }, .shelf = .bash_prepared_cleanup },
         .{ .slot = .{ .named_scratch = undefined }, .shelf = .named_scratch },
     };
-    comptime std.debug.assert(cases.len == std.meta.fieldNames(ExecutionSlot).len + 2);
+    comptime std.debug.assert(cases.len == std.meta.fieldNames(ExecutionSlot).len);
     for (cases) |case| try std.testing.expectEqual(case.shelf, shelfOf(&case.slot));
+    if (!bundled) return;
+
+    const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
+    const set: bash.ReadySet = try .open();
+    defer set.close();
+    const idle: bash.ReadySet = try .open();
+    defer idle.close();
+    var busy = testExecution(1, started, 100, null);
+    var quiet = testExecution(1, started, 100, idle.handle);
+    watchBash(&quiet, set, 0);
+    try std.testing.expectEqual(Shelf.bash, shelfOf(&.{ .bash = .{ .attempt = undefined, .execution = &busy } }));
+    try std.testing.expectEqual(Shelf.bash_quiet, shelfOf(&.{ .bash = .{ .attempt = undefined, .execution = &quiet } }));
 }
 
 const SlotCustody = enum { free, attached, detached };
@@ -646,6 +648,7 @@ pub fn startBash(self: *Slots, lifecycle: *server_host.Lifecycle, slot: *Executi
 }
 
 test "automatic background selects running Bash while a command exits and another awaits the Store" {
+    if (!bundled) return error.SkipZigTest;
     const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
     const before_pause = std.Io.Timestamp.fromNanoseconds(24 * std.time.ns_per_s).withClock(.awake);
     const after_pause = std.Io.Timestamp.fromNanoseconds(31 * std.time.ns_per_s).withClock(.awake);
@@ -711,6 +714,7 @@ test "automatic background selects running Bash while a command exits and anothe
 }
 
 test "quiet Bash deadlines retain their order and expire exactly once across the full timeout range" {
+    if (!bundled) return error.SkipZigTest;
     const last_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
     const started = std.Io.Timestamp.fromNanoseconds(std.math.maxInt(u64) % std.time.ns_per_ms).withClock(.awake);
     const timeouts = [_]u64{ std.math.maxInt(i64), last_ms + 1, last_ms, 10 };
@@ -761,6 +765,7 @@ test "quiet Bash deadlines retain their order and expire exactly once across the
 }
 
 test "Bash deadline traces report the original nanoseconds at launch and after late service" {
+    if (!bundled) return error.SkipZigTest;
     const started = std.Io.Timestamp.fromNanoseconds(551_615).withClock(.awake);
     var command = testExecution(1, started, std.math.maxInt(i64), null);
     command.faults.lifecycle = .signal;
