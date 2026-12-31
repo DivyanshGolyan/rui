@@ -129,6 +129,9 @@
         }
       ],
       "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "✓ Open shell"},
         {
           "wait": "Printed thirty-two numbered lines."
         },
@@ -172,11 +175,11 @@
         }
       ],
       "steps": [
-        {"wait": "2 steps"},
-        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "3 steps"},
+        {"mouse": {"at": "✓ 3 steps", "do": "click"}},
         {"wait": "Run local fixture"}
       ],
-      "expect": ["▾ 2 steps", "✓ Open example.com/fixture", "› ✓ Run local fixture"],
+      "expect": ["▾ 3 steps", "✓ Open example.com/fixture", "› ✓ Run local fixture"],
       "expect_regex": ["(?m)^.* {4}✓ Open example\\.com/fixture"]
     },
     {
@@ -240,8 +243,8 @@
         }
       ],
       "steps": [
-        {"wait": "2 steps"},
-        {"mouse": {"at": "2 steps", "do": "click"}},
+        {"wait": "3 steps"},
+        {"mouse": {"at": "3 steps", "do": "click"}},
         {"wait": "Run the long script"},
         {"mouse": {"at": "Run the long script", "do": "click"}},
         {"wait": "16 more lines"},
@@ -249,7 +252,7 @@
         {"wait": "tail 5"}
       ],
       "sizes": ["140x40"],
-      "expect": ["▾ ✓ Run the long script", "  Input", "┄ 12 more lines", "  Output", "tail 5", "┄ show less"],
+      "expect": ["▾ ✓ Run the long script", "  Input", "┄ 14 more lines", "  Output", "tail 5", "┄ show less"],
       "absent": ["▸ Input", "▾ Output"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -268,9 +271,9 @@
         }
       ],
       "steps": [],
-      "expect": ["✓ 3 steps"],
+      "expect": ["✓ 4 steps"],
       "absent_regex": ["[·] [0-9]+ failed"],
-      "expect_next": {"✓ 3 steps": "╭"}
+      "expect_next": {"✓ 4 steps": "╭"}
     },
     {
       "name": "send-optimistic-night",
@@ -1645,8 +1648,8 @@
       ],
       "expect": [
         "/archive",
-        "/clear          start a new chat",
-        "/copy           copy the last answer",
+        "/clear         start a new chat",
+        "/copy          copy the last answer",
         "/effort",
         "/model"
       ],
@@ -1704,11 +1707,14 @@
       ],
       "expect": [
         "/rename",
-        "/requests       recover a lost request",
-        "/result         show a saved answer",
-        "/setup          defaults for new chats",
+        "/requests      recover a lost request",
+        "/result        show a saved answer",
+        "/setup         defaults for new chats",
         "/unpin"
       ],
+      "expect_viewport": {
+        "46x30": {"expect": ["/rename", "/requests      recover a lost reque…", "/result        show a saved answer", "/setup         defaults for new cha…", "/unpin"]}
+      },
       "absent": [
         "/unarchive",
         "/configure",
@@ -1728,14 +1734,14 @@
       ],
       "expect_dim": [
         {
-          "text": "defaults for new chats",
+          "text": "defaults for new cha",
           "dim": false
         }
       ]
     },
     {
       "name": "appcmds-skill-escape",
-      "note": "Esc on the list of a Message's leading /skill closes the list and keeps the Message",
+      "note": "Esc after moving into literal slash text preserves the draft",
       "open": "Skill draft kept",
       "cast": [
         {
@@ -1744,10 +1750,7 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "review"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
@@ -1787,7 +1790,7 @@
     },
     {
       "name": "appcmds-agent-commands",
-      "note": "Short chat phrases plus a long loaded-skill description, ellipsized at narrow width",
+      "note": "The last commands and their descriptions fit the panel or truncate at narrow width",
       "open": "New chat navigation",
       "cast": [
         {
@@ -1798,10 +1801,7 @@
           ],
           "mode": "bypass",
           "model": "gpt-5.5",
-          "effort": "low",
-          "skills": [
-            "review"
-          ]
+          "effort": "low"
         }
       ],
       "steps": [
@@ -1826,29 +1826,26 @@
             "Down",
             "Down",
             "Down",
-            "Down",
             "Down"
           ]
         },
         {
-          "wait": "/review"
+          "wait": "/unpin"
         }
       ],
       "expect": [
-        "/requests       recover a lost request",
-        "/result         show a saved answer",
-        "/setup          defaults for new chats",
-        "/unpin",
-        "/review         Verify the project and review the implementation"
+        "/requests      recover a lost request",
+        "/result        show a saved answer",
+        "/setup         defaults for new chats",
+        "/unpin"
       ],
       "expect_viewport": {
         "46x30": {
           "expect": [
-            "/requests       recover a lost requ…",
-            "/result         show a saved answer",
-            "/setup          defaults for new ch…",
-            "/unpin",
-            "/review         Verify the project …"
+            "/requests      recover a lost reque…",
+            "/result        show a saved answer",
+            "/setup         defaults for new cha…",
+            "/unpin"
           ]
         }
       },
@@ -1868,7 +1865,7 @@
       "expect_regex": ["│   /rename +│ *$", "[0-9]+ more"],
       "absent_regex": [
         "type to narrow",
-        "/review +Verify the project and review\\s*$"
+        "/review"
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -1931,10 +1928,10 @@
       ],
       "expect": [
         "What shall we work on?",
-        "~/code/rui",
         "gpt-6.1-sol"
       ],
       "absent": [
+        "~/code/rui",
         "Old chat remains.",
         "/new",
         "/clear",
@@ -1967,10 +1964,10 @@
       ],
       "expect": [
         "What shall we work on?",
-        "~/code/rui",
         "gpt-6.1-sol"
       ],
       "absent": [
+        "~/code/rui",
         "Old chat remains.",
         "/new",
         "/clear",
@@ -2692,66 +2689,145 @@
     },
     {
       "name": "draft-chat-skill-suggestions",
-      "note": "A new chat lists workspace skills before the first message",
+      "note": "A new chat keeps a partial slash name as literal text",
       "open": "overview",
       "cast": [
         {
           "label": "Previous chat",
           "workspace": "code/rui",
           "mode": "bypass",
-          "messages": ["Ready."],
-          "skills": ["review-project"]
+          "messages": [
+            "Ready."
+          ]
         }
       ],
       "steps": [
-        {"wait": "New chat"},
-        {"text": "/review-proj"},
-        {"wait": "Verify the project"}
+        {
+          "wait": "New chat"
+        },
+        {
+          "text": "/review-proj"
+        },
+        {
+          "wait": "/review-proj"
+        }
       ],
-      "expect": ["New chat", "/review-project", "Verify the project"],
-      "absent": ["Loading skills"],
+      "expect": [
+        "New chat",
+        "/review-proj"
+      ],
+      "absent": [
+        "Loading skills",
+        "Verify the project",
+        "enter pick",
+        "/review-project"
+      ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "draft-image-skill-menu",
-      "note": "A pasted image and the filtered workspace skill menu share the new-chat composer",
+      "note": "A pasted image stays attached as the literal slash draft grows",
       "open": "overview",
       "clipboard_image": true,
       "cast": [
-        {"label": "Earlier skill chat", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."], "skills": ["review-project"]}
+        {
+          "label": "Earlier skill chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Ready."
+          ]
+        }
       ],
       "steps": [
-        {"wait": "New chat"},
-        {"keys": ["C-v"]},
-        {"wait": "✕"},
-        {"text": "/review-proj"},
-        {"wait": "Verify the project"}
+        {
+          "wait": "New chat"
+        },
+        {
+          "keys": [
+            "C-v"
+          ]
+        },
+        {
+          "wait": "✕"
+        },
+        {
+          "text": "/review-proj"
+        },
+        {
+          "wait": "/review-proj"
+        }
       ],
-      "expect": ["✕", "/review-project", "Verify the project"],
-      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "expect": [
+        "New chat",
+        "✕",
+        "/review-proj"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "absent": [
+        "Loading skills",
+        "Verify the project",
+        "enter pick",
+        "/review-project"
+      ]
     },
     {
       "name": "draft-image-skill-completed",
-      "note": "Completing a skill leaves the image tile and fills the draft without sending it",
+      "note": "A pasted image stays attached as the literal slash draft grows",
       "open": "overview",
       "clipboard_image": true,
       "cast": [
-        {"label": "Earlier completion chat", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."], "skills": ["review-project"]}
+        {
+          "label": "Earlier completion chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Ready."
+          ]
+        }
       ],
       "steps": [
-        {"wait": "New chat"},
-        {"keys": ["C-v"]},
-        {"wait": "✕"},
-        {"text": "/review-proj"},
-        {"wait": "Verify the project"},
-        {"keys": ["Enter"]},
-        {"gone": "Verify the project"}
+        {
+          "wait": "New chat"
+        },
+        {
+          "keys": [
+            "C-v"
+          ]
+        },
+        {
+          "wait": "✕"
+        },
+        {
+          "text": "/review-proj"
+        },
+        {
+          "wait": "/review-proj"
+        },
+        {
+          "text": "ect this change"
+        },
+        {
+          "wait": "/review-project this change"
+        }
       ],
-      "expect": ["New chat", "✕", "/review-project"],
-      "absent": ["Verify the project"],
-      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "expect": [
+        "New chat",
+        "✕",
+        "/review-project this change"
+      ],
+      "absent": [
+        "Loading skills",
+        "Verify the project",
+        "enter pick"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
     },
     {
       "name": "chat-draft-image-after-command",
@@ -3814,7 +3890,7 @@
     },
     {
       "name": "chat",
-      "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+      "note": "10-conversation: active chat folds its shell setup and three commands into one closed group row and has no sidebar composer",
       "open": "Fix retry deadline",
       "needs": ["start", "start-busy"],
       "steps": [
@@ -3838,7 +3914,7 @@
       ],
       "absent_regex": ["(?m)^(?![^\\n]*\\bzig +⧉)[^\\n]*⧉", "[·] [0-9]+ failed", "\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
-        "\u2713 3 steps",
+        "\u2713 4 steps",
         "The project has a README",
         "retry policy notes"
       ],
@@ -4012,13 +4088,14 @@
         },
         {
           "mouse": {
-            "at": "✓ 3 steps",
+            "at": "✓ 4 steps",
             "do": "click"
           }
         },
         {
           "wait": "\u2713 List project files"
         },
+        {"keys": ["PgDn"]},
         {
           "mouse": {
             "at": "Fail with an excerpt",
@@ -4028,7 +4105,7 @@
       ],
       "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
-        "\u25be 3 steps",
+        "\u25be 4 steps",
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
@@ -4062,7 +4139,7 @@
         },
         {
           "mouse": {
-            "at": "✓ 3 steps",
+            "at": "✓ 4 steps",
             "do": "click"
           }
         },
@@ -4075,12 +4152,14 @@
             "do": "click"
           }
         },
+        {"wait": "▾ × Fail with an excerpt"},
+        {"keys": ["PgDn"]},
         {
           "wait": "usage: example"
         }
       ],
       "expect": [
-        "\u25be 3 steps",
+        "\u25be 4 steps",
         "\u25be \u00d7 Fail with an excerpt",
         "usage: example"
       ],
@@ -4101,7 +4180,7 @@
         },
         {
           "mouse": {
-            "at": "✓ 3 steps",
+            "at": "✓ 4 steps",
             "do": "click"
           }
         },
@@ -4134,7 +4213,7 @@
       ],
       "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
-        "\u25be 3 steps",
+        "\u25be 4 steps",
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
@@ -4169,7 +4248,7 @@
         },
         {
           "mouse": {
-            "at": "✓ 3 steps",
+            "at": "✓ 4 steps",
             "do": "click"
           }
         },
@@ -4195,19 +4274,6 @@
         },
         {
           "wait": "  unknown option --help"
-        },
-        {
-          "keys": [
-            "Up",
-            "Up",
-            "Up",
-            "Up",
-            "Up",
-            "Up",
-            "Up",
-            "Up",
-            "Up"
-          ]
         },
         {
           "wait": "\u2713 List project files"
@@ -4240,7 +4306,7 @@
       ],
       "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
-        "\u25be 3 steps",
+        "\u25be 4 steps",
         "\u2713 List project files",
         "  README.md",
         "  src",
@@ -4254,7 +4320,7 @@
         "46x30",
         "140x40"
       ],
-      "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll back up and click List, then show both quiet stored results before and after the sidebar appears",
+      "note": "10b-tool-open-two: click the group header open, open the literal excerpt, click List, then show both quiet stored results before and after the sidebar appears",
       "absent": [
         " \u00b7 exit 127",
         " \u00b7 exit 1",
@@ -4394,6 +4460,9 @@
         }
       ],
       "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "✓ Open shell"},
         {
           "wait": "Printed thirty-two numbered lines."
         },
@@ -4452,6 +4521,9 @@
         }
       ],
       "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "✓ Open shell"},
         {
           "wait": "Printed thirty-two numbered lines."
         },
@@ -4495,6 +4567,8 @@
             "Enter"
           ]
         },
+        {"wait": "output line 03"},
+        {"keys": ["PgDn"]},
         {
           "wait": "show less"
         }
@@ -4604,6 +4678,9 @@
         }
       ],
       "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "✓ Open shell"},
         {
           "wait": "Printed thirty-two numbered lines."
         },
@@ -4646,6 +4723,9 @@
         }
       ],
       "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "✓ Open shell"},
         {
           "wait": "Printed thirty-two numbered lines."
         },
@@ -4664,6 +4744,8 @@
             "do": "click"
           }
         },
+        {"wait": "output line 03"},
+        {"keys": ["PgDn"]},
         {
           "wait": "show less"
         },
@@ -4698,6 +4780,9 @@
         }
       ],
       "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "✓ Open shell"},
         {
           "wait": "Printed three thousand numbered lines."
         },
@@ -4768,7 +4853,7 @@
         },
         {
           "mouse": {
-            "at": "✓ 3 steps",
+            "at": "✓ 4 steps",
             "do": "click"
           }
         },
@@ -4801,7 +4886,7 @@
       ],
       "absent_regex": ["\u00d7 Fail with exit 127[ \\t]+exit 127[ \\t]*$", "\u00d7 Fail with an excerpt[ \\t]+exit 1[ \\t]*$"],
       "expect": [
-        "\u25be 3 steps",
+        "\u25be 4 steps",
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
@@ -5664,7 +5749,7 @@
         }
       ],
       "expect": [
-        "✓ 2 steps",
+        "✓ 3 steps",
         "◝ Run the slow tests",
         "▪ stop"
       ],
@@ -5865,6 +5950,10 @@
       "open": "Schema migration",
       "needs": ["start"],
       "steps": [
+        {"wait": "● Open shell"},
+        {"wait": "Allow once"},
+        {"keys": ["Enter"]},
+        {"wait": "● Record thirty progress steps"},
         {
           "wait": "Allow once"
         },
@@ -5984,6 +6073,7 @@
       "cast": [
         {
           "label": "Review checkout image",
+          "image": "design/checkout.png",
           "workspace": "code/shop",
           "mode": "ask",
           "messages": [
@@ -6008,7 +6098,8 @@
       ],
       "expect": [
         "Tool: read_image",
-        "{\"path\": \"design/checkout.png\"}",
+        "{\"path\": \"/",
+        "design/checkout.png\"}",
         "Allow once",
         "Deny"
       ],
@@ -6027,6 +6118,10 @@
       "open": "Schema migration",
       "needs": ["start"],
       "steps": [
+        {"wait": "● Open shell"},
+        {"wait": "Allow once"},
+        {"keys": ["Enter"]},
+        {"wait": "● Record thirty progress steps"},
         {
           "wait": "Allow once"
         },
@@ -6059,6 +6154,10 @@
       "open": "Schema migration",
       "needs": ["start"],
       "steps": [
+        {"wait": "● Open shell"},
+        {"wait": "Allow once"},
+        {"keys": ["Enter"]},
+        {"wait": "● Record thirty progress steps"},
         {
           "wait": "Allow once"
         },
@@ -6086,6 +6185,10 @@
       "open": "Schema migration",
       "needs": ["start"],
       "steps": [
+        {"wait": "● Open shell"},
+        {"wait": "Allow once"},
+        {"keys": ["Enter"]},
+        {"wait": "● Record thirty progress steps"},
         {
           "wait": "Allow once"
         },
@@ -6152,7 +6255,7 @@
         "⇧↑↓[ ]+scroll",
         "ctrl\\+n[ ]+new chat",
         "ctrl\\+r[ ]+retry",
-        "/[ ]+skills",
+        "/[ ]+commands",
         "ctrl\\+c[ ]+leave"
       ],
       "expect_viewport": {
@@ -6174,7 +6277,7 @@
           "⇧↑↓[ ]+scroll",
             "ctrl\\+n[ ]+new chat",
             "ctrl\\+r[ ]+retry",
-            "/[ ]+skills",
+            "/[ ]+commands",
             "ctrl\\+c[ ]+leave",
             "\\bc[ ]+copy code",
             "\\br[ ]+start Host"
@@ -7141,7 +7244,7 @@
     },
     {
       "name": "slashlist-help",
-      "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+      "note": "The literal /help draft keeps ordinary text colour without a suggestion",
       "open": "Slash help",
       "cast": [
         {
@@ -7150,11 +7253,7 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "help",
-            "review-help"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
@@ -7162,50 +7261,31 @@
           "text": "/help"
         },
         {
-          "wait": "Verify the project"
+          "wait": "/help"
         }
       ],
       "expect": [
-        "/help",
-        "/review-help"
+        "/help"
       ],
       "expect_style": [
         {
-          "text": "help",
-          "within": "/help",
-          "bold": true
-        },
-        {
-          "text": "help",
-          "within": "/review-help",
-          "bold": true
-        },
-        {
-          "text": "/review-",
-          "within": "/review-help",
-          "bold": false
-        },
-        {
           "text": "/help",
           "draft": true,
-          "foreground": "#b7c2e8"
-        },
-        {
-          "text": "/help",
-          "within": "/help           Verify",
           "foreground": "#ddd5c3"
         }
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
-      "expect_background": {
-        "/help           Verify": "#30374f"
-      }
+      "absent": [
+        "/review-help",
+        "Verify the project",
+        "enter pick"
+      ]
     },
     {
       "name": "slashlist-description",
-      "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+      "note": "A description-only match highlights answer in two commands",
       "open": "Slash description",
       "cast": [
         {
@@ -7214,49 +7294,51 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "help",
-            "review-help"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
         {
-          "text": "/verify"
+          "text": "/answer"
         },
         {
-          "wait": "/review-help"
+          "wait": "show a saved answer"
         }
       ],
       "expect": [
-        "/help",
-        "/review-help",
-        "Verify the project"
+        "/copy",
+        "/result",
+        "copy the last answer",
+        "show a saved answer"
       ],
       "expect_style": [
         {
-          "text": "Verify",
-          "within": "Verify the project",
+          "text": "answer",
+          "within": "copy the last answer",
           "bold": true
         },
         {
-          "text": "/help",
+          "text": "answer",
+          "within": "show a saved answer",
+          "bold": true
+        },
+        {
+          "text": "/copy",
           "bold": false
         },
         {
-          "text": " the project",
-          "within": "Verify the project",
+          "text": " the last ",
+          "within": "copy the last answer",
           "bold": false
         },
         {
-          "text": "/verify",
+          "text": "/answer",
           "draft": true,
           "foreground": "#ddd5c3"
         },
         {
-          "text": "/help",
-          "within": "/help           Verify",
+          "text": "/copy",
+          "within": "/copy          copy",
           "foreground": "#ddd5c3"
         }
       ],
@@ -7264,7 +7346,7 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/help           Verify": "#30374f"
+        "/copy          copy": "#30374f"
       }
     },
     {
@@ -7278,10 +7360,7 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "help"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
@@ -7310,7 +7389,7 @@
         },
         {
           "text": "/new",
-          "within": "/new            start",
+          "within": "/new           start",
           "foreground": "#ddd5c3"
         }
       ],
@@ -7318,12 +7397,12 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/new            start": "#30374f"
+        "/new           start": "#30374f"
       }
     },
     {
       "name": "slashlist-help-day",
-      "note": "Slash list, day: /help ranks the exact skill first, then a name holding help, matched part bold",
+      "note": "The literal /help draft keeps ordinary text colour without a suggestion",
       "open": "Slash help day",
       "cast": [
         {
@@ -7332,11 +7411,7 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "help",
-            "review-help"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
@@ -7344,37 +7419,16 @@
           "text": "/help"
         },
         {
-          "wait": "Verify the project"
+          "wait": "/help"
         }
       ],
       "expect": [
-        "/help",
-        "/review-help"
+        "/help"
       ],
       "expect_style": [
         {
-          "text": "help",
-          "within": "/help",
-          "bold": true
-        },
-        {
-          "text": "help",
-          "within": "/review-help",
-          "bold": true
-        },
-        {
-          "text": "/review-",
-          "within": "/review-help",
-          "bold": false
-        },
-        {
           "text": "/help",
           "draft": true,
-          "foreground": "#1f2d6b"
-        },
-        {
-          "text": "/help",
-          "within": "/help           Verify",
           "foreground": "#2f2b25"
         }
       ],
@@ -7382,13 +7436,15 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "theme": "day",
-      "expect_background": {
-        "/help           Verify": "#dedad5"
-      }
+      "absent": [
+        "/review-help",
+        "Verify the project",
+        "enter pick"
+      ]
     },
     {
       "name": "slashlist-description-day",
-      "note": "Slash list, day: a word only skill descriptions hold lists them, the description's match bold",
+      "note": "A description-only match highlights answer in two commands",
       "open": "Slash description day",
       "cast": [
         {
@@ -7397,49 +7453,51 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "help",
-            "review-help"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
         {
-          "text": "/verify"
+          "text": "/answer"
         },
         {
-          "wait": "/review-help"
+          "wait": "show a saved answer"
         }
       ],
       "expect": [
-        "/help",
-        "/review-help",
-        "Verify the project"
+        "/copy",
+        "/result",
+        "copy the last answer",
+        "show a saved answer"
       ],
       "expect_style": [
         {
-          "text": "Verify",
-          "within": "Verify the project",
+          "text": "answer",
+          "within": "copy the last answer",
           "bold": true
         },
         {
-          "text": "/help",
+          "text": "answer",
+          "within": "show a saved answer",
+          "bold": true
+        },
+        {
+          "text": "/copy",
           "bold": false
         },
         {
-          "text": " the project",
-          "within": "Verify the project",
+          "text": " the last ",
+          "within": "copy the last answer",
           "bold": false
         },
         {
-          "text": "/verify",
+          "text": "/answer",
           "draft": true,
           "foreground": "#2f2b25"
         },
         {
-          "text": "/help",
-          "within": "/help           Verify",
+          "text": "/copy",
+          "within": "/copy          copy",
           "foreground": "#2f2b25"
         }
       ],
@@ -7448,7 +7506,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/help           Verify": "#dedad5"
+        "/copy          copy": "#e2d7bd"
       }
     },
     {
@@ -7462,10 +7520,7 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "help"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
@@ -7494,7 +7549,7 @@
         },
         {
           "text": "/new",
-          "within": "/new            start",
+          "within": "/new           start",
           "foreground": "#2f2b25"
         }
       ],
@@ -7503,7 +7558,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/new            start": "#dedad5"
+        "/new           start": "#e2d7bd"
       }
     },
     {
@@ -7564,13 +7619,11 @@
         "Effort",
         "Permissions",
         "Allowed tools",
-        "Folder",
         "Model",
         "Context",
         "Copy last answer",
         "Retry deadline info",
         "esc",
-        "~/code/rui",
         "Backoff stays within time left.",
         "The retry draft is ready.",
         "keep this retry draft"
@@ -7579,6 +7632,8 @@
         "Context +[0-9,]+ of [0-9,]+"
       ],
       "absent": [
+        "Folder",
+        "~/code/rui",
         "unknown of",
         "alt+i info",
         "esc close",
@@ -7688,6 +7743,8 @@
         "Context +[0-9,]+ of [0-9,]+"
       ],
       "absent": [
+        "Folder",
+        "~/code/rui",
         "unknown of",
         "alt+i info",
         "Filter:",
@@ -7730,7 +7787,7 @@
       ],
       "expect": [
         "Allowed tools",
-        "bash",
+        "shell",
         "web search",
         "watch_github",
         "✓"
@@ -9307,7 +9364,7 @@
     },
     {
       "name": "appcmds-skill-without-preview",
-      "note": "Whole-line bracketed paste uses normal Message admission, never the suggestion preview",
+      "note": "Submitting a typed unknown slash name sends the literal Message",
       "open": "Skill catalog authority",
       "cast": [
         {
@@ -9316,15 +9373,12 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "review"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
         {
-          "text": "\u001b[200~/review this change\u001b[201~"
+          "text": "/review this change"
         },
         {
           "keys": [
@@ -9358,8 +9412,7 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": []
+          "mode": "bypass"
         }
       ],
       "steps": [
@@ -9389,7 +9442,7 @@
     },
     {
       "name": "appcmds-hidden-discard-collision",
-      "note": "The complete grammar reserves hidden commands; noncolliding skills still complete",
+      "note": "Hidden commands stay out of suggestions and a longer name remains literal",
       "open": "Hidden discard collision",
       "cast": [
         {
@@ -9398,16 +9451,12 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "discard",
-            "discarded"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
         {
-          "text": "/dis"
+          "text": "/discarded"
         },
         {
           "wait": "/discarded"
@@ -9421,11 +9470,15 @@
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "absent": [
+        "enter pick",
+        "Verify the project"
       ]
     },
     {
       "name": "appcmds-hidden-recover-collision",
-      "note": "The complete grammar reserves hidden commands; noncolliding skills still complete",
+      "note": "Hidden commands stay out of suggestions and a longer name remains literal",
       "open": "Hidden recover collision",
       "cast": [
         {
@@ -9434,16 +9487,12 @@
           "messages": [
             "Seed a fresh chat."
           ],
-          "mode": "bypass",
-          "skills": [
-            "recover",
-            "recovering"
-          ]
+          "mode": "bypass"
         }
       ],
       "steps": [
         {
-          "text": "/reco"
+          "text": "/recovering"
         },
         {
           "wait": "/recovering"
@@ -9457,6 +9506,10 @@
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "absent": [
+        "enter pick",
+        "Verify the project"
       ]
     },
     {
@@ -9972,18 +10025,18 @@
         "Effort",
         "Permissions",
         "Allowed tools",
-        "Folder",
         "Model",
         "Context",
         "Copy last answer",
         "Retry deadline info",
         "esc",
-        "~/code/rui",
         "Backoff stays within time left.",
         "The retry draft is ready.",
         "keep this retry draft"
       ],
       "absent": [
+        "Folder",
+        "~/code/rui",
         "unknown of",
         "alt+i info",
         "esc close",

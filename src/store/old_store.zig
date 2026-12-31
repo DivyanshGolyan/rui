@@ -680,7 +680,7 @@ test "schema 174 migration backfills births and publishes above installed rows a
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation", .{}));
                 try std.testing.expectEqual(high, try count(&storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{}));
                 const next = try store_testing.configureTestSession(&storage, "after-birth-migration");
-                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session s JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1 AND s.birth_id=?2 AND s.created_seq=?2 AND o.workspace_key=?2", .{ next.slice(), high + 1 }));
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session s LEFT JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1 AND s.birth_id=?2 AND s.created_seq=?2 AND o.birth_id IS NULL", .{ next.slice(), high + 1 }));
             }
         }
     }.run);

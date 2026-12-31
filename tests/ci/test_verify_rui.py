@@ -152,7 +152,8 @@ class VerifyRuiTest(unittest.TestCase):
                     self.assertFalse({option.split("=")[0] for option in captured["argv"]} & hidden_serve_options(),
                                      "Upgrade refuses to restart a Host launched with a hidden serve option")
 
-    def test_image_consent_fixture_emits_one_typed_image_call_then_summary(self):
+    @contextlib.contextmanager
+    def fixture_requests(self):
         from host_process import wait_for
 
         with tempfile.TemporaryDirectory() as directory:
@@ -163,7 +164,7 @@ class VerifyRuiTest(unittest.TestCase):
             untrusted.mkdir(parents=True)
             (untrusted / "model_fixture.py").write_text('raise RuntimeError("candidate fixture loaded")\n')
             (root / "run.json").write_text(json.dumps({
-                "id": "image-consent-test", "scratch": str(scratch),
+                "id": "tool-fixture-test", "scratch": str(scratch),
                 "home": str(scratch / "home"), "store": str(scratch / "store"),
                 "project": str(scratch), "binary": "/unused/rui",
                 "source": str(root / "candidate"),
@@ -173,10 +174,9 @@ class VerifyRuiTest(unittest.TestCase):
                 try:
                     port = scratch / "fixture.port"
                     wait_for(lambda: port.exists() or provider.poll() is not None,
-                             "image fixture port or child exit", timeout=60)
-                    self.assertTrue(port.exists(), "image fixture did not start")
+                             "tool fixture port or child exit", timeout=60)
+                    self.assertTrue(port.exists(), "tool fixture did not start")
                     url = "http://127.0.0.1:" + port.read_text() + "/responses"
-                    user = {"role": "user", "content": "Review with an image consent check."}
 
                     def request(items):
                         body = json.dumps({"input": items}).encode()
@@ -185,21 +185,49 @@ class VerifyRuiTest(unittest.TestCase):
                             return [json.loads(line[6:]) for line in reply.read().decode().splitlines()
                                     if line.startswith("data: {")]
 
-                    events = request([user])
-                    calls = [event["item"] for event in events
-                             if event.get("type") == "response.output_item.done"
-                             and event.get("item", {}).get("type") == "function_call"]
-                    self.assertEqual(len(calls), 1, events)
-                    self.assertEqual(calls[0]["name"], "read_image")
-                    self.assertEqual(json.loads(calls[0]["arguments"]), {"path": "design/checkout.png"})
-                    request([user, {"type": "function_call_output", "call_id": calls[0]["call_id"],
-                                    "output": "Image read denied."}])
-                    records = [json.loads(line) for line in (root / "evidence/provider.jsonl").read_text().splitlines()]
-                    self.assertEqual([row["kind"] for row in records if "kind" in row],
-                                     ["image-consent-call", "tool-summary"])
+                    yield root, scratch, request
                 finally:
                     provider.terminate()
                     provider.communicate(timeout=60)
+
+    def test_image_consent_fixture_emits_one_typed_image_call_then_summary(self):
+        with self.fixture_requests() as (root, scratch, request):
+            user = {"role": "user", "content": "Review with an image consent check."}
+            events = request([user])
+            calls = [event["item"] for event in events
+                     if event.get("type") == "response.output_item.done"
+                     and event.get("item", {}).get("type") == "function_call"]
+            self.assertEqual(len(calls), 1, events)
+            self.assertEqual(calls[0]["name"], "read_image")
+            self.assertEqual(json.loads(calls[0]["arguments"]), {"path": str(scratch / "design/checkout.png")})
+            request([user, {"type": "function_call_output", "call_id": calls[0]["call_id"],
+                            "output": "Image read denied."}])
+            records = [json.loads(line) for line in (root / "evidence/provider.jsonl").read_text().splitlines()]
+            self.assertEqual([row["kind"] for row in records if "kind" in row],
+                             ["image-consent-call", "tool-summary"])
+
+    def test_parallel_commands_use_returned_shell_ids_and_stop_after_failed_setup(self):
+        with self.fixture_requests() as (_, scratch, request):
+            user = {"role": "user", "content": "Run parallel bash jobs"}
+            def calls(*outputs):
+                return [event["item"] for event in request([user, *outputs])
+                        if event.get("type") == "response.output_item.done"
+                        and event["item"]["type"] == "function_call"]
+
+            setup = calls()
+            self.assertEqual([call["name"] for call in setup], ["shell", "shell"])
+            ids = ["a" * 32, "b" * 32]
+            outputs = []
+            for identity, call in zip(ids, setup):
+                self.assertEqual(json.loads(call["arguments"]), {"operation": "open", "directory": str(scratch)})
+                outputs.append({"type": "function_call_output", "call_id": call["call_id"],
+                                "output": json.dumps({"id": identity})})
+            runs = calls(*outputs)
+            self.assertEqual([call["name"] for call in runs], ["shell", "shell"])
+            args = [json.loads(call["arguments"]) for call in runs]
+            self.assertEqual([(item["operation"], item["id"]) for item in args], [("run", identity) for identity in ids])
+            outputs[1]["output"] = "Denied."
+            self.assertEqual(calls(*outputs), [])
 
     def test_child_imports_user_site_with_synthetic_home(self):
         run_type = runpy.run_path(str(SCRIPT))["Run"]
@@ -515,14 +543,14 @@ class RecordingTest(RecordedRun):
             self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", time.monotonic() + 5)
 
     def test_grade_keeps_first_matching_evidence_through_repaints_and_rechecks(self):
-        self.log.write_bytes(self.record(1, "Run Bash"))
+        self.log.write_bytes(self.record(1, "● Record thirty progress steps"))
         grader = self.module["Grader"](self.run, self.module["FrameReader"](self.term), "a6hzpf", time.monotonic() + 5)
         self.assertIsNone(grader.consent_shown()[1]["prompt_frame_gen"])
         with self.log.open("ab") as log:
-            log.write(self.record(2, "Run Bash") + self.record(3, "repaint"))
+            log.write(self.record(2, "● Record thirty progress steps") + self.record(3, "repaint"))
         self.assertEqual(grader.consent_shown()[1]["prompt_frame_gen"], 2)
         with self.log.open("ab") as log:
-            log.write(self.record(4, "Run Bash"))
+            log.write(self.record(4, "● Record thirty progress steps"))
         self.append(self.run.evidence / "provider.jsonl", {"kind": "consent-call", "n": 1})
         passed, facts = grader.consent_shown()
         self.assertTrue(passed, facts)
@@ -1341,7 +1369,7 @@ class FramesTest(unittest.TestCase):
         data = {"active_capacity": 4, "sizes": ["140x40", "46x30"], "states": [{
             "name": "creator", "open": "overview", "full_overview": True,
             "cast": [
-                {"label": "Root", "workspace": "code/rui", "mode": "bypass", "tools": "start_agent,bash", "messages": ["root"]},
+                {"label": "Root", "workspace": "code/rui", "mode": "bypass", "tools": "start_agent,shell", "messages": ["root"]},
                 {"label": "Child", "workspace": "code/rui", "mode": "ask", "creator": "Root", "attached": False, "messages": ["child"]},
             ],
             "steps": [{"select_row": "Root"}, {"keys": ["Left"]},
@@ -1386,7 +1414,7 @@ class FramesTest(unittest.TestCase):
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         keys = self.helper["KEYS"]
         self.assertEqual(captured, [keys["Home"] + keys["S-Down"] * 2])
-        gap = committed("Chats  Archived\n\n Root\nSettings", columns=140)
+        gap = committed("Chats  Archived\n│    │\n│ Root │\nSettings", columns=140)
         terminal.frame = gap
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         self.assertEqual(captured[-1], keys["Home"] + keys["S-Down"] * 2)
@@ -1442,9 +1470,9 @@ class FramesTest(unittest.TestCase):
                 "│     Tree root ▾ 10      │\n│   │ ╰ Attached worker  │",
                 "│     Tree root ▾ 10      │\n│     ● Attached worker  │",
             ),
-            "tree-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
-            "sidebar-unicode": ("   ● Tree root\n     ● Attached worker", "   ● Tree root\n   │ ╰ Attached worker", "   ● Tree root\n   ●   Attached worker"),
-            "sidebar-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
+            "tree-ascii": ("|     Tree root v 10   |\n|       Attached worker  |", "|   | ` Attached worker  |", "|     * Attached worker  |"),
+            "sidebar-unicode": ("│     Tree root\n│       Attached worker", "│   │ ╰ Attached worker", "│     ● Attached worker"),
+            "sidebar-ascii": ("|     Tree root\n|       Attached worker", "|   | ` Attached worker", "|     * Attached worker"),
         }
         for name, (indented, guided, mark_left_behind) in frames.items():
             state = next(item for item in scenario["states"] if item["name"] == name)
@@ -1692,33 +1720,35 @@ class FramesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sender cast supports"):
             self.helper["validate_scenario"](data)
 
-    def test_min_columns_is_a_positive_integer_wait_or_gone_modifier_only(self):
+    def test_min_columns_is_a_positive_integer_for_wait_gone_or_mouse(self):
         validate = self.helper["validate_scenario"]
-        for action in ("wait", "gone"):
+        for action in ("wait", "gone", "mouse"):
+            target = {"at": "Settings", "do": "click"} if action == "mouse" else "Sidebar"
             data = self.scenario()
-            data["states"][0].update(steps=[{action: "Sidebar", "min_columns": 140}], expect=[])
+            data["states"][0].update(steps=[{action: target, "min_columns": 140}], expect=[])
             self.assertEqual(validate(data)["states"][0]["steps"], data["states"][0]["steps"])
             for value in (None, 0, -1, True, 140.0, "140"):
                 with self.subTest(action=action, value=value), self.assertRaisesRegex(ValueError, "min_columns"):
                     data["states"][0]["steps"][0]["min_columns"] = value
                     validate(data)
         for step in ({"text": "draft"}, {"keys": ["Enter"]}, {"sleep": 1},
-                     {"mouse": {"at": "Settings", "do": "click"}}, {"exited": 0},
+                     {"exited": 0},
                      {"host": "pause"}, {"send": {"to": "Fix it", "text": "hello"}}):
             with self.subTest(step=step), self.assertRaisesRegex(ValueError, "min_columns"):
                 data = self.scenario()
                 data["states"][1].update(steps=[{**step, "min_columns": 140}], expect=[])
                 validate(data)
 
-    def test_min_columns_skips_only_narrow_waits_and_logs_the_reason(self):
+    def test_min_columns_skips_narrow_sidebar_steps_and_logs_the_reason(self):
         steps = [{"wait": "Sidebar", "min_columns": 140},
+                 {"mouse": {"at": "Settings", "do": "click"}, "min_columns": 140},
                  {"gone": "Old sidebar", "min_columns": 140, "timeout": 3},
                  {"wait": "Input"}, {"gone": "Loading"}]
         for columns in (46, 140, 180):
             with self.subTest(columns=columns), patch.dict(self.helper["frame_steps"].__globals__) as owner:
                 wait = unittest.mock.Mock()
                 owner["frame_wait"] = wait
-                terminal = types.SimpleNamespace(frame=committed("Input", columns=columns), status=None)
+                terminal = types.SimpleNamespace(frame=committed("Input", columns=columns), status=None, mouse=unittest.mock.Mock())
                 with contextlib.redirect_stderr(io.StringIO()) as log:
                     self.helper["frame_steps"](None, terminal, steps)
                 expected = [] if columns < 140 else [
@@ -1728,6 +1758,7 @@ class FramesTest(unittest.TestCase):
                 expected += [unittest.mock.call(None, terminal, "Input", False, 20, False),
                              unittest.mock.call(None, terminal, "Loading", True, 20, False)]
                 self.assertEqual(wait.call_args_list, expected)
+                self.assertEqual(terminal.mouse.call_count, int(columns >= 140))
                 if columns < 140:
                     self.assertIn("skip wait 'Sidebar': 46 columns < 140", log.getvalue())
                     self.assertIn("skip gone 'Old sidebar': 46 columns < 140", log.getvalue())
@@ -4156,10 +4187,10 @@ while True:
         self.assertIsNotNone(failure(state, "Context         unknown of 244,800"))
         self.assertIsNotNone(failure(state, "Model           gpt-6.1-sol"))
 
-    def test_stop_waits_for_a_running_bash_not_an_approval(self):
-        running = self.helper["frame_bash_running"]
-        for kind, count, expected in (("bash", "0", False), ("bash", "1", True),
-                                      ("bash", "2", True), ("model", "1", False), ("finished", "0", False)):
+    def test_stop_waits_for_a_running_tool_not_an_approval(self):
+        running = self.helper["frame_tool_running"]
+        for kind, count, expected in (("tool", "0", False), ("tool", "1", True),
+                                      ("tool", "2", True), ("model", "1", False), ("finished", "0", False)):
             with self.subTest(kind=kind, running=count):
                 self.assertEqual(running({"work": {"state": {"kind": kind, "running": count}}}), expected)
         self.assertFalse(running({}))

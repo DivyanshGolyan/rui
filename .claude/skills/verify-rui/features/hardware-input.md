@@ -29,7 +29,7 @@ Rui enables mouse reporting. In `input.jsonl`, SGR wheel presses start with `ESC
 
 ## Gotchas
 
-- The coach and rehearsal still use `a`/`d` plus Enter for approval, while the source now uses Left/Right and Enter. They cannot establish passing approval evidence until updated; use the controls in [Consent](./consent.md) for a manual physical check. No named `frames` state proves hardware input.
+- Each `consent check` requests **Open shell** first. Verify the directory and allow it. On the separate command request, use Left and Enter to allow once or Right and Enter to deny. See [Consent](./consent.md) for the expected file contents. No named `frames` state proves hardware input.
 - Without a human this feature is BLOCKED. Synthetic CGEvent keystrokes need Accessibility, and they are synthetic, not physical.
 - On a laptop, PgUp is fn+↑. If Terminal.app consumes it for its own scrollback, the step shows `pgup_sequences: 0`. That is a finding for that terminal, not something to retry until it passes.
 - Input capture covers only this owned tmux window. Never record other windows or the user's own typing elsewhere.

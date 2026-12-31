@@ -14,7 +14,7 @@
           "label": "Tree root",
           "workspace": "code/tree",
           "mode": "bypass",
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator root ready"
           ]
@@ -25,7 +25,7 @@
           "mode": "bypass",
           "creator": "Tree root",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -36,7 +36,7 @@
           "mode": "bypass",
           "creator": "Tree root",
           "attached": false,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -47,7 +47,7 @@
           "mode": "bypass",
           "creator": "Detached lead",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -58,7 +58,7 @@
           "mode": "ask",
           "creator": "Tree root",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -69,7 +69,7 @@
           "mode": "bypass",
           "creator": "Nested worker",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -80,7 +80,7 @@
           "mode": "bypass",
           "creator": "Deep worker 1",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -91,7 +91,7 @@
           "mode": "bypass",
           "creator": "Deep worker 2",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -102,7 +102,7 @@
           "mode": "bypass",
           "creator": "Deep worker 3",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -113,7 +113,7 @@
           "mode": "bypass",
           "creator": "Deep worker 4",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -124,7 +124,7 @@
           "mode": "bypass",
           "creator": "Deep worker 5",
           "attached": true,
-          "tools": "start_agent,bash",
+          "tools": "start_agent,shell",
           "messages": [
             "creator witness ready"
           ]
@@ -186,7 +186,7 @@
         "Deep worker 6"
       ],
       "expect_regex": [
-        "(?m)^ {5}. Attached worker"
+        "(?m)^\\| {7}Attached worker"
       ],
       "absent": [
         "│",
@@ -517,6 +517,7 @@
             "M-Left"
           ]
         },
+        {"gone": "Question leaf"},
         {
           "send": {
             "to": "Question leaf",
@@ -566,7 +567,9 @@
           "keys": [
             "M-Left"
           ]
-        }
+        },
+        {"gone": "Question leaf"},
+        {"send": {"to": "Question leaf", "text": "consent check", "wait": false}}
       ],
       "expect": [
         "Tree root"
@@ -577,7 +580,7 @@
         "╰"
       ],
       "expect_regex": [
-        "(?m)^.*Tree root.*>\\s*10\\s*\\.\\s*1\\s*\\?"
+        "(?m)^.*Tree root.*>\\s*10\\s*-\\s*1\\s*\\?"
       ],
       "comparison": {
         "before": {
@@ -620,7 +623,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -671,7 +674,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -722,7 +725,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -756,7 +759,12 @@
       },
       "open": "Tree root",
       "needs": ["tree-unicode"],
-      "steps": [],
+      "steps": [
+        {"wait": "verify-rui creator birth"},
+        {"wait": "▸ 10", "min_columns": 100},
+        {"mouse": {"at": "▸ 10", "do": "click"}, "min_columns": 100},
+        {"mouse": {"at": "2 steps", "do": "click"}}
+      ],
       "expect": [
         "Tree root"
       ],
@@ -768,12 +776,12 @@
             "Detached lead"
           ],
           "expect_regex": [
-            "(?m)^ {5}. Attached worker"
+            "(?m)^[│|] {7}Attached worker"
           ]
         },
         "46x30": {
           "expect": [
-            "Start an agent",
+            "Started",
             "verify-rui creator birth",
             "gpt-6.1-sol"
           ],
@@ -795,7 +803,7 @@
             },
             "46x30": {
               "expect": [
-                "Start an agent",
+                "Started",
                 "verify-rui creator birth",
                 "gpt-6.1-sol"
               ],
@@ -820,7 +828,12 @@
       },
       "open": "Tree root",
       "needs": ["tree-unicode"],
-      "steps": [],
+      "steps": [
+        {"wait": "verify-rui creator birth"},
+        {"wait": "> 10", "min_columns": 100},
+        {"mouse": {"at": "> 10", "do": "click"}, "min_columns": 100},
+        {"mouse": {"at": "2 steps", "do": "click"}}
+      ],
       "expect": [
         "Tree root"
       ],
@@ -831,7 +844,7 @@
             "Attached worker"
           ],
           "expect_regex": [
-            "(?m)^ {5}. Attached worker"
+            "(?m)^[│|] {7}Attached worker"
           ],
           "absent": [
             "│",
@@ -840,7 +853,7 @@
         },
         "46x30": {
           "expect": [
-            "Start an agent",
+            "Started",
             "verify-rui creator birth",
             "gpt-6.1-sol"
           ],
@@ -880,7 +893,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -892,7 +905,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -904,7 +917,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -916,7 +929,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -928,7 +941,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -940,7 +953,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -952,7 +965,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -964,7 +977,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -976,7 +989,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -988,7 +1001,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1000,7 +1013,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1012,7 +1025,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1024,7 +1037,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1036,7 +1049,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1048,7 +1061,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1060,7 +1073,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1072,7 +1085,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1084,7 +1097,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1096,7 +1109,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1108,7 +1121,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1120,7 +1133,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1132,7 +1145,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1144,7 +1157,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1156,7 +1169,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1168,7 +1181,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1180,7 +1193,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1192,7 +1205,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1204,7 +1217,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1216,7 +1229,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1228,7 +1241,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1240,7 +1253,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1252,7 +1265,7 @@
             "mode": "bypass",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1264,7 +1277,7 @@
             "mode": "ask",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]
@@ -1414,7 +1427,7 @@
             "mode": "ask",
             "creator": "Tree root",
             "attached": true,
-            "tools": "start_agent,bash",
+            "tools": "start_agent,shell",
             "messages": [
               "creator witness ready"
             ]

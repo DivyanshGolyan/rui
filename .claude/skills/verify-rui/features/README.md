@@ -20,10 +20,10 @@ Use these names when describing a change or a screenshot. Panels and notices cou
 | Tool output | [Chat info and navigation](./status-navigation.md) |
 | Message | [Chat info and navigation](./status-navigation.md) |
 | Archived | [Archive and Archived](./archive.md) |
-| Slash commands | [Slash commands and skills](./slash-commands.md) |
-| Requests | [Slash commands and skills](./slash-commands.md) |
-| Saved answer | [Slash commands and skills](./slash-commands.md) |
-| Defaults for new chats | [Slash commands and skills](./slash-commands.md) |
+| Slash commands | [Slash commands and literal text](./slash-commands.md) |
+| Requests | [Slash commands and literal text](./slash-commands.md) |
+| Saved answer | [Slash commands and literal text](./slash-commands.md) |
+| Defaults for new chats | [Slash commands and literal text](./slash-commands.md) |
 | Submission details | [Chat info and navigation](./status-navigation.md) |
 | Host stopped | [Working, queued and stopped](./work-stop.md) |
 | Exit | [Exit and terminal restoration](./exit-restore.md) |
@@ -53,7 +53,7 @@ Use these names when describing a change or a screenshot. Panels and notices cou
 - [New chat and historical empty Sessions](./new-chat.md)
 - [App settings and Keys](./app-settings.md)
 - [Sign-in and first run](./sign-in.md)
-- [Slash commands and skills](./slash-commands.md)
+- [Slash commands and literal text](./slash-commands.md)
 - [Model choice and Effort](./model-choice.md)
 - [Archive and Archived](./archive.md)
 - [Working, queued and stopped](./work-stop.md)

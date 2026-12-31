@@ -10,7 +10,7 @@ The frame states and the journey below own each sub-feature.
 
 Open a chat and click the chat footer outside its controls. Use Up/Down and Enter on fields, or click them. Esc closes an open choice first, then info. Clicking the chat's model or effort word opens that choice directly; see [Model choice](./model-choice.md).
 
-For an unresolved or rejected submission, the footer offers a clickable **details** control that opens the separate repair page; an environment-too-large refusal also offers clickable **details**. Scroll it with the keys or wheel; esc returns to the chat.
+For an unresolved or rejected submission, the footer offers a clickable **details** control that opens the separate repair page. Scroll it with the keys or wheel; esc returns to the chat.
 
 ## Driving it with verify-rui
 
@@ -20,9 +20,9 @@ Run `$V frames FULLSHA --only chat-footer-below-half,chat,fold-hover,fold-mixed-
 
 Use both 140×40 and 46×30 captures. In the info states, two completed answer lines must stay above the panel and the retry draft must stay in the input. Check one info footer on the last terminal row, and the numeric **Context** row in `chat-info`, `chat-info-model` and `panels-chat-info` (the fixture reply carries usage, so the estimate is known).
 
-Live recipe: open a terminal on `demo` with `doctor` PASS. Click the chat footer outside its controls, wait for **Copy last answer** with `--after GEN`, then capture. From Effort, Down then Enter opens Permissions; choose **ask first** and compare the saved Session inspection. From Effort, Down three times then Enter opens Model, because Folder is read only. Type a filter, close the choice with Esc, then close info. The draft must stay unchanged and no message may be sent.
+Live recipe: open a terminal on `demo` with `doctor` PASS. Click the chat footer outside its controls, wait for **Copy last answer** with `--after GEN`, then capture. From Effort, Down then Enter opens Permissions; choose **ask first** and compare the saved Session inspection. From Effort, Down three times then Enter opens Model. Type a filter, close the choice with Esc, then close info. The draft must stay unchanged and no message may be sent.
 
-Check tool results after their stored output has loaded. Compare headings, wrapped code, tables and links in **markdown** and **markdown-wrapped**. **chat-new-below** checks the scrolled position while an answer arrives.
+Expand the group before opening a command. The first step opens a shell in the fixture project. Inspect the returned ID and check that the following run uses it. Parallel jobs open separate shells. Compare headings, wrapped code, tables and links in **markdown** and **markdown-wrapped**. **chat-new-below** checks the scrolled position while an answer arrives.
 
 Frame states: `markdown-links`
 

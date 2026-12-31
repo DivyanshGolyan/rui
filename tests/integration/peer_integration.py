@@ -537,7 +537,6 @@ def stdin_start_contract():
         socket = pathlib.Path(host.rui_ready_fields["socket"])
         fixture.crash_host(host, state, "stdin-start-crash")
         host = None
-        # Keep neighboring Hosts from sweeping this crashed endpoint during the stale-socket checks.
         directory = os.open(socket.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os_semantics.take_lock(directory, shared=True)

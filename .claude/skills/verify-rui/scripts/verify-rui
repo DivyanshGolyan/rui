@@ -33,7 +33,6 @@ import time
 import tempfile
 import types
 import zlib
-from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote
@@ -525,9 +524,6 @@ def fixture_main(args):
     unserved = set()
     refused = set()
 
-    def bash(call, cmd, description):
-        return ("bash", call, json.dumps({"cmd": cmd, "description": description, "timeout_ms": None}))
-
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -554,6 +550,26 @@ def fixture_main(args):
                 user_text = content if isinstance(content, str) else "".join(
                     part.get("text", "") for part in content if isinstance(part, dict))
             tool_results = [i for i in items[(last_user or 0):] if i.get("type") == "function_call_output"]
+            opened = [item for item in tool_results if item["call_id"].startswith("open-")]
+            try:
+                identities = [fixture.shell_id(request, item["call_id"]) for item in opened]
+            except (ValueError, KeyError, TypeError, AssertionError):
+                # A denied or failed setup ends the turn without a run.
+                identities = []
+            else:
+                tool_results = [item for item in tool_results if not item["call_id"].startswith("open-")]
+
+            def commands(*batch, parallel=False):
+                nonlocal kind
+                if not identities:
+                    kind = "shell-open"
+                    count = len(batch) if parallel else 1
+                    calls = [fixture.shell_open(f"open-c{n}-{i}", run.project) for i in range(count)]
+                else:
+                    calls = [fixture.shell_run(f"c{n}-{i}", identities[i if parallel else 0], cmd, description=description)
+                             for i, (cmd, description) in enumerate(batch)]
+                return fixture.sse_tool_calls(f"r{n}", calls)
+
             chunk_delay = 0
             refusal = None
             with lock:
@@ -584,9 +600,12 @@ def fixture_main(args):
                 self.wfile.write(refusal_body)
                 self.close_connection = True
                 return
-            if tool_results and user_text and "two rounds" in user_text and len(tool_results) == 2:
+            if opened and not identities:
+                kind = "shell-setup-failed"
+                payload = fixture.sse_answer(f"r{n}", f"rs{n}", f"rm{n}", "Shell setup failed. No command ran.")[0]
+            elif identities and tool_results and user_text and "two rounds" in user_text and len(tool_results) == 2:
                 kind = "second-round"
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "sleep 20; echo tested", "Run the slow tests")])
+                payload = commands(("sleep 20; echo tested", "Run the slow tests"))
             elif tool_results:
                 kind = "tool-summary"
                 summary = fixture_summary(user_text, n, len(tool_results), run.meta.get("answers", "echo"))
@@ -599,58 +618,62 @@ def fixture_main(args):
                 kind = "creator-birth"
                 payload = fixture.sse_tool_calls(f"r{n}", [("start_agent", f"c{n}", json.dumps(birth))])
             elif user_text and "hosted and local activity specimen" in user_text:
-                kind = "mixed-activity"
-                items = [
-                    {"type": "web_search_call", "id": f"ws{n}", "status": "completed",
-                     "action": {"type": "open_page", "url": "https://example.com/fixture"}},
-                    {"type": "function_call", "id": f"item{n}", "status": "completed",
-                     "name": "bash", "call_id": f"c{n}", "arguments": json.dumps({
-                         "cmd": "printf 'fixture complete\\n'", "description": "Run local fixture", "timeout_ms": None})},
-                ]
-                payload = fixture.encode_sse([
-                    *({"type": "response.output_item.done", "output_index": index, "item": item}
-                      for index, item in enumerate(items)),
-                    {"type": "response.completed", "response": {"id": f"r{n}", "status": "completed", "output": items}},
-                ])
+                if not identities:
+                    kind = "shell-open"
+                    payload = fixture.sse_tool_calls(f"r{n}", [fixture.shell_open(f"open-c{n}", run.project)])
+                else:
+                    kind = "mixed-activity"
+                    items = [
+                        {"type": "web_search_call", "id": f"ws{n}", "status": "completed",
+                         "action": {"type": "open_page", "url": "https://example.com/fixture"}},
+                        {"type": "function_call", "id": f"item{n}", "status": "completed",
+                         "name": "shell", "call_id": f"c{n}",
+                         "arguments": fixture.shell_run(f"c{n}", identities[0], "printf 'fixture complete\\n'", description="Run local fixture")[2]},
+                    ]
+                    payload = fixture.encode_sse([
+                        *({"type": "response.output_item.done", "output_index": index, "item": item}
+                          for index, item in enumerate(items)),
+                        {"type": "response.completed", "response": {"id": f"r{n}", "status": "completed", "output": items}},
+                    ])
             elif user_text and "tool demonstration" in user_text:
                 kind = "tool-calls"
-                payload = fixture.sse_tool_calls(f"r{n}", [
-                    bash(f"c{n}a", "ls", "List project files"),
-                    bash(f"c{n}b", "exit 127", "Fail with exit 127"),
-                    bash(f"c{n}c", "printf 'usage: example\\nunknown option --help\\n' >&2; exit 1", "Fail with an excerpt")])
+                payload = commands(
+                    ("ls", "List project files"),
+                    ("exit 127", "Fail with exit 127"),
+                    ("printf 'usage: example\\nunknown option --help\\n' >&2; exit 1", "Fail with an excerpt"))
             elif user_text and "huge tool output" in user_text:
                 kind = "huge-tool-output"
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "seq -f 'output line %04g' 1 3000", "Print three thousand lines")])
+                payload = commands(("seq -f 'output line %04g' 1 3000", "Print three thousand lines"))
             elif user_text and "tool parts specimen" in user_text:
                 kind = "tool-parts"
                 script = "\n".join(f"echo step {i:02d}" for i in range(1, 14)) + "\nprintf 'tail %d\\n' 1 2 3 4 5"
-                payload = fixture.sse_tool_calls(f"r{n}", [
-                    bash(f"c{n}a", "ls", "List project files"),
-                    bash(f"c{n}b", script, "Run the long script")])
+                payload = commands(
+                    ("ls", "List project files"),
+                    (script, "Run the long script"))
             elif user_text and "long tool output" in user_text:
                 kind = "long-tool-output"
                 command = "printf 'output line %02d\\n' " + " ".join(str(n) for n in range(1, 33))
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", command, "Print thirty-two lines")])
+                payload = commands((command, "Print thirty-two lines"))
             elif user_text and "background watchers" in user_text:
                 kind = "background-watchers"
-                payload = fixture.sse_tool_calls(f"r{n}", [
-                    bash(f"c{n}a", "sleep 900; echo watched", "Watch PR #2761"),
-                    bash(f"c{n}b", "sleep 900; echo tailed", "Tail the host log")])
+                payload = commands(
+                    ("sleep 900; echo watched", "Watch PR #2761"),
+                    ("sleep 900; echo tailed", "Tail the host log"), parallel=True)
             elif user_text and "two rounds" in user_text:
                 kind = "first-round"
-                payload = fixture.sse_tool_calls(f"r{n}", [
-                    bash(f"c{n}a", "ls", "List project files"),
-                    bash(f"c{n}b", "exit 127", "Fail with exit 127")])
+                payload = commands(
+                    ("ls", "List project files"),
+                    ("exit 127", "Fail with exit 127"))
             elif user_text and "parallel bash" in user_text:
                 kind = "parallel-bash"
-                payload = fixture.sse_tool_calls(f"r{n}", [
-                    bash(f"c{n}a", "sleep 12; echo built", "Build the docs"),
-                    bash(f"c{n}b", "sleep 20; echo tested", "Run the slow tests")])
+                payload = commands(
+                    ("sleep 12; echo built", "Build the docs"),
+                    ("sleep 20; echo tested", "Run the slow tests"), parallel=True)
             elif user_text and "show environment" in user_text:
                 kind = "show-environment"
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
+                payload = commands((
                     "printf 'CLIENT_MARK=%s\\n' \"${CLIENT_MARK-unset}\"; printf 'HOST_SECRET=%s\\n' \"${HOST_SECRET-unset}\"; command -v brew || echo 'brew: not found'; "
-                    "printf 'PATH=%s\\n' \"$PATH\"", "Show the environment")])
+                    "printf 'PATH=%s\\n' \"$PATH\"", "Show the environment"))
             elif user_text and (relay := re.search(r"relay to ([0-9a-z]{6})", user_text)):
                 kind = "relay"
                 payload = fixture.sse_tool_calls(f"r{n}", [("message_agent", f"c{n}", json.dumps(
@@ -664,14 +687,15 @@ def fixture_main(args):
                 ])
             elif user_text and "start a child" in user_text:
                 kind = "start-child"
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
-                    "printf 'show environment' | rui session start --label child --permission-mode bypass", "Start a child Session")])
+                child = shlex.join([str(run.rui), "session", "start", "--store", str(run.store), "--connection", "codex",
+                                    "--model", "gpt-5.5", "--label", "child", "--permission-mode", "bypass"])
+                payload = commands((f"printf 'show environment' | {child}", "Start a child Session"))
             elif user_text and "hold answer" in user_text:
                 fixture.hold(self.server, threading.Event(), "held frame answer")
                 return
             elif user_text and "long bash" in user_text:
                 kind = "long-bash"
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "sleep 8; echo slept", "Sleep eight seconds")])
+                payload = commands(("sleep 8; echo slept", "Sleep eight seconds"))
             elif user_text and "provider drops" in user_text:
                 (bodies / f"request-{n:04d}.json").write_bytes(body)
                 append_jsonl(log, {"t_ns": received, "n": n, "path": self.path, "kind": "dropped", "user_text": user_text})
@@ -691,11 +715,11 @@ def fixture_main(args):
             elif user_text and "image consent check" in user_text:
                 kind = "image-consent-call"
                 payload = fixture.sse_tool_calls(f"r{n}", [
-                    ("read_image", f"c{n}", json.dumps({"path": "design/checkout.png"}))])
+                    ("read_image", f"c{n}", json.dumps({"path": str(run.project / "design/checkout.png")}))])
             elif user_text and "consent check" in user_text:
                 kind = "consent-call"
                 command = "set -eu\n" + "\n".join(f"printf 'step {k:02d}\\n' >> progress.log" for k in range(1, 31)) + "\nwc -l progress.log"
-                payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", command, "Record thirty progress steps")])
+                payload = commands((command, "Record thirty progress steps"))
             else:
                 kind = "echo"
                 payload = fixture.sse_answer(f"r{n}", f"rs{n}", f"rm{n}",
@@ -1120,18 +1144,20 @@ def cmd_new(args):
     run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{build_run_tag(args.sha)}-{os.getpid()}"
     root = CACHE / "runs" / run_id
     scratch = SCRATCH_PARENT / f"vr.{os.getpid()}.{int(time.time()) % 100000}"
-    for path in (root / "evidence", scratch / "home", scratch / "project", scratch / "tmp", scratch / "tmux"):
+    for path in (root / "evidence", scratch / "home", scratch / "tmp", scratch / "tmux"):
         path.mkdir(parents=True, exist_ok=False if path == root / "evidence" else True)
     os.chmod(scratch, 0o700)
     os.chmod(scratch / "home", 0o700)
     os.chmod(scratch / "tmux", 0o700)
     scratch = scratch.resolve()
-    (scratch / "project/README.md").write_text("verify-rui project\n")
-    (scratch / "project/src").mkdir()
+    project = scratch / getattr(args, "project_dir", "project")
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "README.md").write_text("verify-rui project\n")
+    (project / "src").mkdir()
     meta = {"id": run_id, "sha": args.sha, "tree": build["tree"], "binary": build["binary"],
             "binary_sha256": build["files_sha256"]["rui"], "source": build["source"],
             "scratch": str(scratch), "home": str(scratch / "home"), "store": str(scratch / "store"),
-            "project": str(scratch / "project"), "created": wall(), "label": args.label,
+            "project": str(project), "created": wall(), "label": args.label,
             "helper_sha256": sha256(HERE), "answers": getattr(args, "answers", "echo"),
             "no_sessions": args.no_sessions, "frame_env": getattr(args, "frame_env", {})}
     (root / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
@@ -1163,7 +1189,7 @@ def cmd_new(args):
     (root / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
     meta["sessions"] = {}
     for session, mode in () if args.no_sessions else (("demo", "bypass"), ("approve", "ask")):
-        result = run.rui_cmd("session", "start", "--store", run.store, "--workspace", run.project,
+        result = run.rui_cmd("session", "start", "--store", run.store,
                              "--connection", "codex", "--model", "gpt-5.5", "--permission-mode", mode, "--label", session,
                              input=f"verify-rui opened {session}")
         if result.returncode != 0:
@@ -1297,7 +1323,7 @@ def cmd_doctor(args):
     held = subprocess.run(["lsof", "-a", "-p", str(host_pid), "-Fn"], capture_output=True, text=True).stdout if host_pid else ""
     check("owned Host process holds this Store open", any(line[1:].startswith(str(run.store)) for line in held.splitlines()),
           f"pid={host_pid}")
-    sessions = run.rui_cmd("session", "list", "--store", run.store, "--all", log=False)
+    sessions = run.rui_cmd("session", "list", "--store", run.store, log=False)
     no_sessions = run.meta.get("no_sessions", False)
     registered = run.meta.get("sessions")
     registry_ok = (type(no_sessions) is bool and isinstance(registered, dict)
@@ -1911,7 +1937,7 @@ def export_evidence(run):
         return result.stdout
 
     request_list = save_report("request-list", "request", "list")
-    save_report("sessions", "session", "list", "--store", run.store, "--all")
+    save_report("sessions", "session", "list", "--store", run.store)
     sessions = run.meta.get("sessions")
     registry_error = None
     if isinstance(sessions, dict):
@@ -2083,7 +2109,7 @@ def cmd_gui(args):
     print(f"attach script: {script}")
     print("Physical checklist (a human types these in that window; input.jsonl records the bytes):")
     for item in ("type 'hello' then Enter", "PgUp, PgDn", "mouse wheel up 3 notches, down 3 notches",
-                 "arrow Up x3, Down x3", "Esc", "on an Action prompt: 'a' Enter (or 'd' Enter)", "Ctrl-C"):
+                 "arrow Up x3, Down x3", "Esc", "on an Action prompt: Left then Enter to allow once, Right then Enter to deny", "Ctrl-C"):
         print(f"  - {item}")
 
 
@@ -2095,10 +2121,10 @@ PHYSICAL_STEPS = [
     ("wheel-up", "Over the chat, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
     ("wheel-down", "Scroll DOWN until you are back at the bottom (the input box is live).", "wheel_down", 40),
     ("arrows", "Press  Up arrow  three times, then  Down arrow  three times.", "arrows", 40),
-    ("consent", "TYPE:  consent check   then press  Enter.", "consent_shown", 60),
-    ("read", "Press  Page Down  until this coach says the choices are enabled.", "consent_read", 60),
-    ("allow", "TYPE  a  then press  Enter  (allow once).", "allow", 60),
-    ("deny", "TYPE:  consent check  + Enter, press  Page Down  until enabled, then TYPE  d  + Enter  (deny).", "deny", 120),
+    ("consent", "Type consent check and press Enter. At Open shell, verify the project directory, then press Left and Enter.", "consent_shown", 60),
+    ("read", "Press Page Down to read the command through wc -l progress.log.", "consent_read", 60),
+    ("allow", "Select Allow once with Left and press Enter.", "allow", 60),
+    ("deny", "Send consent check again. Allow Open shell with Left and Enter. Page Down through the command, then Right and Enter to deny it.", "deny", 120),
     ("ctrl-c", "Press  Control-C  (Rui closes; the window shows 'Detached').", "ctrl_c", 30),
 ]
 TMUX_STEPS = [
@@ -2215,14 +2241,15 @@ class Grader:
         return gen is not None, {"lone_esc": bool(escape), "live_gen": gen}
 
     def consent_shown(self):
-        shown = self.observed(lambda f: "Run Bash" in f["screen"])
+        shown = self.observed(lambda f: "● Record thirty progress steps" in f["screen"])
         provider = self.provider()
         return shown is not None and any(p["kind"] == "consent-call" for p in provider), {
             "prompt_frame_gen": shown, "provider": [(p["n"], p["kind"]) for p in provider]}
 
     def consent_read(self):
         _, data = self.received()
-        enabled = self.observed(lambda f: "wc -l progress.log" in f["screen"] and "a + Enter" in f["screen"])
+        enabled = self.observed(lambda f: re.search(r"wc -l(?: |\n[^\n]*[┆|] +)progress\.log", f["screen"])
+                                and "Allow once" in f["screen"])
         return data.count(b"\x1b[6~") >= 1 and enabled is not None, {
             "pgdn_sequences": data.count(b"\x1b[6~"), "enabled_frame_gen": enabled}
 
@@ -2230,7 +2257,7 @@ class Grader:
         _, data = self.received()
         lines = self.progress_lines()
         summary = any(p["kind"] == "tool-summary" for p in self.provider())
-        return b"a" in data and b"\r" in data and lines == 30 and summary, {"progress_lines": lines, "tool_summary_request": summary}
+        return KEYS["Left"] + b"\r" in data and lines == 30 and summary, {"progress_lines": lines, "tool_summary_request": summary}
 
     def deny(self):
         _, data = self.received()
@@ -2238,7 +2265,7 @@ class Grader:
         lines = self.progress_lines()
         proposed = any(p["kind"] == "consent-call" for p in provider)
         summary = any(p["kind"] == "tool-summary" for p in provider)
-        return proposed and summary and b"d\r" in data.replace(b"\x1b[6~", b"") and lines == 30, {
+        return proposed and summary and KEYS["Right"] + b"\r" in data and lines == 30, {
             "progress_lines": lines, "proposed": proposed, "tool_result_delivered": summary}
 
     def ctrl_c(self):
@@ -2294,30 +2321,29 @@ def cmd_coach_view(args):
         time.sleep(0.2)
 
 
+OPEN_FOR_CONSENT = [b"consent check", b"\r", "WAIT:● Open shell".encode(), KEYS["Left"], b"\r",
+                    "WAIT:● Record thirty progress steps".encode()]
 REHEARSAL_INPUT = {
     "type": [b"hello physical"], "enter": [b"\r"], "pgup": [b"\x1b[5~", b"\x1b[5~"],
     "wheel-up": [b"\x1b[<64;60;10M"], "wheel-down": [b"\x1b[<65;60;10M"],
     "arrows": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
-    "esc": [b"\x1b"], "consent": [b"consent check", b"\r"], "read": [b"\x1b[6~"] * 4,
-    "allow": [b"a", b"\r"], "deny": [b"consent check", b"\r", b"WAIT:Run Bash"] + [b"\x1b[6~"] * 4 + [b"d", b"\r"],
+    "esc": [b"\x1b"], "consent": OPEN_FOR_CONSENT, "read": [KEYS["PgDn"]] * 4,
+    "allow": [KEYS["Left"], b"\r"],
+    "deny": OPEN_FOR_CONSENT + [KEYS["PgDn"]] * 4 + [KEYS["Right"], b"\r"],
     "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"],
     "tmux-info": [], "tmux-exit": [b"\x1b", b"\x03"],
 }
 
 
 def rehearse_inject(run, term, step, via):
+    reader = FrameReader(run.term_dir(term))
+    reader.latest()
     steps = ("wheel-up", "wheel-down") if step == "tmux-wheel" else (step,)
     for payload in itertools.chain.from_iterable(REHEARSAL_INPUT[key] for key in steps):
         if payload.startswith(b"WAIT:"):
             marker = payload[5:].decode()
             deadline = time.monotonic() + 20
-            reader = FrameReader(run.term_dir(term))
-            recent = deque(maxlen=3)
-            while time.monotonic() < deadline:
-                recent.extend(reader.frames())
-                if any(marker in f["screen"] for f in recent):
-                    break
-                time.sleep(0.1)
+            reader.wait(lambda frame: marker in frame["screen"], marker, deadline)
             continue
         pieces = [bytes([b]) for b in payload] if not payload.startswith(b"\x1b") and len(payload) > 1 else [payload]
         for piece in pieces:
@@ -2940,7 +2966,7 @@ def validate_scenario(data, sizes=None):
                     f"{name}: attached requires creator and a boolean")
             require("tools" not in entry or isinstance(entry["tools"], str), f"{name}: tools must be a string")
             require("image" not in entry or isinstance(entry["image"], str) and entry["image"] and not pathlib.PurePath(entry["image"]).is_absolute()
-                    and ".." not in pathlib.PurePath(entry["image"]).parts, f"{name}: image must be a path relative to the workspace")
+                    and ".." not in pathlib.PurePath(entry["image"]).parts, f"{name}: image must be a path relative to the fixture project")
             require("creator" not in entry or len(entry.get("messages", [])) == 1 and "count" not in entry,
                     f"{name}: creator cast requires one task and no count")
             require("sender" not in entry or entry.get("settle", "answered") != "stop",
@@ -2950,9 +2976,6 @@ def validate_scenario(data, sizes=None):
             require(type(entry.get("count", 1)) is int and entry.get("count", 1) > 0, f"{name}: count must be positive")
             require("count" not in entry or "{n}" in label, f"{name}: counted label must contain {{n}}")
             require(all(isinstance(entry.get(k, ""), str) for k in ("model", "effort")), f"{name}: invalid model/effort")
-            skills = entry.get("skills", [])
-            require(isinstance(skills, list) and all(isinstance(skill, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", skill) for skill in skills)
-                    and len(set(skills)) == len(skills), f"{name}: invalid cast skills")
             messages = entry.get("messages")
             require(isinstance(messages, list) and bool(messages) and all(isinstance(m, str) and m for m in messages), f"{name}: messages must be nonempty strings")
             for field, what in (("delete_content", "messages"), ("delete_answers", "messages, whose answers are deleted"),
@@ -2976,9 +2999,9 @@ def validate_scenario(data, sizes=None):
             require(len(actions) == 1 and actions <= {"text", "keys", "wait", "gone", "sleep", "send", "host", "mouse", "exited", "birth", "select_row"}, f"{name}: unknown or ambiguous step {step}")
             action = next(iter(actions))
             require("repaint" not in step or action == "mouse" and type(step["repaint"]) is bool, f"{name}: invalid repaint (mouse boolean only)")
-            require("min_columns" not in step or action in ("wait", "gone")
+            require("min_columns" not in step or action in ("wait", "gone", "mouse")
                     and type(step["min_columns"]) is int and step["min_columns"] > 0,
-                    f"{name}: invalid min_columns (positive integer for wait/gone only)")
+                    f"{name}: invalid min_columns (positive integer for wait/gone/mouse only)")
             require("empty_composer" not in step or action == "wait" and type(step["empty_composer"]) is bool,
                     f"{name}: invalid empty_composer (wait boolean only)")
             require("shot_clock_advance" not in step or action == "sleep" and type(step["shot_clock_advance"]) is int and step["shot_clock_advance"] >= 0, f"{name}: shot_clock_advance requires nonnegative whole seconds on a sleep")
@@ -3102,9 +3125,9 @@ def frame_command(result, description):
     return result
 
 
-def frame_bash_running(report):
+def frame_tool_running(report):
     state = report.get("work", {}).get("state", {})
-    return state.get("kind") == "bash" and int(state.get("running", "0")) > 0
+    return state.get("kind") == "tool" and int(state.get("running", "0")) > 0
 
 
 def frame_request(run, result, settle, sid):
@@ -3114,9 +3137,9 @@ def frame_request(run, result, settle, sid):
         return
     deadline = time.monotonic() + 40
     if settle == "stop":
-        message = wait_message(run, key, sid, deadline, until=frame_bash_running)
-        if not frame_bash_running(message):
-            raise FrameFailure(f"request {key} settled before its Bash call could be stopped")
+        message = wait_message(run, key, sid, deadline, until=frame_tool_running)
+        if not frame_tool_running(message):
+            raise FrameFailure(f"request {key} settled before its tool call could be stopped")
         frame_command(run.rui_cmd("session", "stop", "--store", run.store, "--session", sid,
                                   timeout=remaining(deadline)), "stop Session")
     return wait_message(run, key, sid, deadline)
@@ -3127,12 +3150,12 @@ def creator_birth(run, entry):
     from product_defaults import compaction_trigger, start_effort
     parent = run.sid(entry["creator"])
     def listing():
-        result = frame_command(run.rui_cmd("session", "list", "--store", run.store, "--all"), "list Sessions")
+        result = frame_command(run.rui_cmd("session", "list", "--store", run.store), "list Sessions")
         return json.loads(result.stdout)["sessions"]
     before = {row["reference"] for row in listing()}
     inspection = frame_command(run.rui_cmd("session", "inspect", "--store", run.store, "--session", parent), "inspect creator")
     model = json.loads(inspection.stdout)["session"]["model"]
-    spec = {"model": model, "effort": start_effort(model), "compactAt": compaction_trigger("codex", model),
+    spec = {"connection": "codex", "model": model, "effort": start_effort(model), "compactAt": compaction_trigger("codex", model),
             "permissionMode": entry["mode"], "tools": (entry.get("tools") or "start_agent").split(",")}
     attached = entry.get("attached", True)
     payload = {"task": entry["messages"][0], "attached": attached, "spec": spec}
@@ -3186,18 +3209,14 @@ def seed_cast(run, entries, *, ordered=False):
         (workspace / "README.md").write_text("verify-rui project\n")
         (workspace / "src").mkdir(exist_ok=True)
         if entry.get("image"):
-            picture = workspace / entry["image"]
+            picture = run.project / entry["image"]
             picture.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE.parents[4] / "src/codecs/fixtures/image-input/pixel.png", picture)
-        for skill in entry.get("skills", []):
-            folder = workspace / ".agents" / "skills" / skill
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "SKILL.md").write_text(f"---\nname: {skill}\ndescription: Verify the project and review the implementation\n---\nReview the project.\n")
         sid = None
         for i, text in enumerate(entry["messages"]):
             if sid is None:
                 model = entry.get("model", FRAME_MODEL)
-                argv = ["session", "configure" if entry.get("sender") else "start", "--store", run.store, "--workspace", workspace, "--connection", "codex",
+                argv = ["session", "configure" if entry.get("sender") else "start", "--store", run.store, "--connection", "codex",
                         "--model", model, "--permission-mode", entry["mode"], "--label", entry["label"]]
                 if entry.get("effort"):
                     argv += ["--reasoning-effort", entry["effort"]]
@@ -3229,7 +3248,7 @@ def seed_cast(run, entries, *, ordered=False):
                                                       "--session", sid, timeout=2, log=False), "inspect peer")
                     kind = json.loads(report.stdout)["work"]["state"]["kind"]
                     return kind in (("finished", "failed", "stopped") if settle == "answered"
-                                    else ("approval", "working", "bash"))
+                                    else ("approval", "working", "tool"))
                 wait_for(settled, f"peer {entry['label']} {settle}", timeout=40)
             else:
                 frame_request(run, result, settle, sid)
@@ -3634,6 +3653,10 @@ def frame_resume_settled_shot(run):
 def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES, *, observed=None):
     for step in steps:
         matched = None
+        if "min_columns" in step and (columns := terminal.frame.columns) < step["min_columns"]:
+            action = next(key for key in ("wait", "gone", "mouse") if key in step)
+            print(f"skip {action} {step[action]!r}: {columns} columns < {step['min_columns']}", file=sys.stderr)
+            continue
         if "text" in step:
             terminal.write(step["text"].encode())
         elif "keys" in step:
@@ -3646,10 +3669,6 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES, *, obs
             matched = terminal.mouse(step["mouse"], repaint=step.get("repaint", True))
         elif "wait" in step or "gone" in step:
             action = "wait" if "wait" in step else "gone"
-            if "min_columns" in step and (columns := terminal.frame.columns) < step["min_columns"]:
-                print(f"skip {action} {step[action]!r}: {columns} columns < {step['min_columns']}",
-                      file=sys.stderr)
-                continue
             matched = frame_wait(run, terminal, step[action], action == "gone", step.get("timeout", 20), exiting,
                                  **({"empty_composer": step["empty_composer"]} if "empty_composer" in step else {}))
         elif "exited" in step:
@@ -3671,7 +3690,7 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES, *, obs
             between = lines[headings[0] + 1:targets[0] + 1]
             if any("needs you" in line or "more above" in line for line in between):
                 raise FrameFailure(f"cannot select {label!r} from a scrolled viewport")
-            terminal.write(KEYS["Home"] + KEYS["S-Down"] * (1 + sum(bool(line.strip()) for line in between)))
+            terminal.write(KEYS["Home"] + KEYS["S-Down"] * (1 + sum(bool(line.strip(" │|")) for line in between)))
             matched = terminal.wait(lambda c: overview_selected(c, label), f"selected overview row {label!r}")
         elif "birth" in step:
             creator_birth(run, step["birth"])
@@ -4441,7 +4460,7 @@ def frame_run(args, scenario, chain):
     try:
         try:
             with contextlib.redirect_stdout(output):
-                cmd_new(argparse.Namespace(sha=args.sha, seed=0, no_sessions=True, answers="realistic", label="frames",
+                cmd_new(argparse.Namespace(sha=args.sha, seed=0, no_sessions=True, answers="realistic", label="frames", project_dir="home/code/rui",
                                            default_model=FRAME_MODEL,
                                            active_capacity=scenario.get("active_capacity", 2), host_setenv=[],
                                            frame_env=fixture_env))
@@ -4452,12 +4471,6 @@ def frame_run(args, scenario, chain):
             raise
         run = Run(output.getvalue().strip())
         run._shot_clock = shot_clock
-        run.project = run.home / "code/rui"
-        run.project.mkdir(parents=True, exist_ok=True)
-        (run.project / "README.md").write_text("verify-rui project\n")
-        (run.project / "src").mkdir(exist_ok=True)
-        run.meta["project"] = str(run.project)
-        atomic_write(run.root / "run.json", json.dumps(run.meta, indent=1) + "\n")
         run.cleanup_failed = False
         try:
             yield run, shot_clock

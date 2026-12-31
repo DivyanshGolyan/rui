@@ -228,7 +228,6 @@ fn decodeObservation(observation: BashObservation) Term {
     };
 }
 
-
 test "native Bash observation agrees with reap for wide process exit values" {
     for ([_]struct { raw: c_int, expected: u8 }{
         .{ .raw = 2, .expected = 2 },

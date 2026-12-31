@@ -6,7 +6,7 @@ The frame states and the journey below own each sub-feature.
 
 ## How to get to it (user POV)
 
-- Run `rui session resume --store "$STORE" -- "$SESSION_ID"` with the six-character ID from `rui session list --store "$STORE" --all`. Type a message and press Enter.
+- Run `rui session resume --store "$STORE" -- "$SESSION_ID"` with the six-character ID from `rui session list --store "$STORE"`. Type a message and press Enter.
 - For a verification run, get the ID with `SESSION_ID=$(jq -er '.sessions.demo' "$RUN/run.json")`. The helper resolves `--session demo` for you.
 - Retry an uncertain submission with Ctrl-R, which reuses the same key.
 
@@ -95,4 +95,4 @@ A case that passes on one surface and fails on the other is a parity bug: the se
 - A second provider request or a second new key after one Enter is the duplicate-submission symptom. Keep both keys and their `request inspect` output.
 - A draft prefix you did not type (for example `.` or ` is`) is a stray-input symptom. Find its first byte in `input.jsonl` before blaming the editor.
 
-Run `$V frames FULLSHA --only chat-tool-image` to check an opened tool step whose result is an image. The state seeds `design/checkout.png` in the workspace (the cast's `image` key copies the one-pixel fixture PNG), sends the image consent check line in bypass mode so `read_image` runs without approval, then clicks the `Read an image` row. The step's output should show its tile, or the `[Image 1]` label in a terminal without kitty graphics, and no `[image N]` text. This state is not yet run live: its row label and the bypass auto-approval come from source reading, not a captured run.
+Run `$V frames FULLSHA --only chat-tool-image,read-image-approval` to compare the same image in bypass and ask modes. The cast's `image` key stages the one-pixel PNG under `design/checkout.png` in the fixture project. The provider sends `read_image` the absolute path. In the approval card, check the leading slash and filename across wrapped lines. In the bypass chat, open **Read an image** and check for a tile without a duplicate image label.

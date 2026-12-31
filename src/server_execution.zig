@@ -525,7 +525,6 @@ fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execu
     return testAttempt(shared, custody, token, try custody.attach(token, permit));
 }
 
-
 fn expectPendingReport(expected: []const u8, report: *const failure_report.Report) !void {
     comptime std.debug.assert(@import("builtin").is_test);
     var out: [protocol.max_report_bytes]u8 = undefined;

@@ -642,9 +642,7 @@ def permission_read_cases(state):
             human.read_terminal(master, "saved fold ready")
             before_fold = len(proxy.exchanges)
             armed.set()
-            os.write(master, b"\x1b[Z\x1b[A\r")
-            human.read_terminal(master, "Read saved fold output")
-            rows = human.current_screen(master).splitlines()
+            rows = human.settled_frame(master, b"\x1b[Z\x1b[A\r").splitlines()
             row, line = next((i, line) for i, line in enumerate(rows, 1) if "Read saved fold output" in line)
             column = line.index("Read saved fold output") + 1
             os.write(master, f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m".encode())
