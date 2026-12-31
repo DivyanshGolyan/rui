@@ -106,6 +106,9 @@ def main():
     completed = False
     try:
         state = canonical_fixture_root(root)
+        fixture_home = state / "home"
+        fixture_home.mkdir()
+        os.environ["HOME"] = str(fixture_home)
         store = state / "store"
         store.mkdir(mode=0o700)
         endpoint = TestHTTPServer(("127.0.0.1", 0), Handler)
