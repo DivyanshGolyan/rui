@@ -254,11 +254,12 @@ fn firstInLane(comptime lane: ready_set.Lane) []const u8 {
     return "min(CASE WHEN " ++ laneSql(lane) ++ " THEN " ++ packed_call_sql ++ " END) AS " ++ @tagName(lane);
 }
 
-pub const ready_calls_sql = "SELECT action.session_ref," ++ firstInLane(.core) ++ "," ++ firstInLane(.local) ++ "," ++ firstInLane(.mcp) ++ "," ++ firstInLane(.bash) ++ " " ++
-    ready_call_from_sql ++ "JOIN chosen ON chosen.session_ref=action.session_ref " ++
-    "WHERE " ++ unstarted_sql ++ " AND action.action_id<=coalesce(chosen.head_action,action.action_id) AND " ++ offered_name_sql ++ " GROUP BY action.session_ref";
+pub const ready_calls_sql = "SELECT @ordered chosen.session_ref," ++ firstInLane(.core) ++ "," ++ firstInLane(.local) ++ "," ++ firstInLane(.mcp) ++ "," ++ firstInLane(.bash) ++ " " ++
+    "FROM chosen CROSS JOIN " ++ ready_call_tables ++
+    "WHERE action.session_ref=chosen.session_ref AND " ++ unstarted_sql ++ " AND action.action_id<=coalesce(chosen.head_action,action.action_id) AND " ++ offered_name_sql ++ " GROUP BY chosen.session_ref";
 
-pub const ready_call_from_sql = "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
+pub const ready_call_from_sql = "FROM " ++ ready_call_tables;
+const ready_call_tables = "action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=action.session_ref " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
     "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
     content_domain.Field.join("arguments", "tool_call.arguments_content_id");
