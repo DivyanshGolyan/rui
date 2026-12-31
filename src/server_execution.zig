@@ -7820,7 +7820,7 @@ const PendingOverflowFixture = struct {
         defer memory.deinit();
         const owner = &self.run.shell.contexts;
         const ticket = try owner.accept(.{ .session = session, .turn_id = 1, .parent_operation_id = 1, .action_id = 1 }, .{ .open = self.path() });
-        return (try owner.setup(ticket, memory.allocator())).id;
+        return (try owner.setupForTesting(ticket, memory.allocator())).id;
     }
 
     fn path(self: *PendingOverflowFixture) []const u8 {

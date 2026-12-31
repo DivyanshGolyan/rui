@@ -29,7 +29,7 @@ pub fn Bind(comptime Host: type) type {
             pub fn open(self: *Runtime, run: *Host.Run, wake: DispatchWake.Sender) void {
                 const allocator = run.shared.allocator;
                 const io = run.shared.io;
-                self.contexts = .{ .allocator = allocator, .io = io, .facts = run.settings.bash_facts, .runtime_dir = run.shared.lease.paths.runtimeHint() };
+                self.contexts = .{ .allocator = allocator, .io = io, .facts = run.settings.bash_facts, .runtime_dir = run.shared.lease.paths.runtimeHint(), .wake = wake };
                 self.pad = .init();
                 self.ready = bash.ReadySet.open() catch null;
                 self.monitor(allocator, io, wake);
@@ -420,6 +420,7 @@ pub fn Bind(comptime Host: type) type {
         }
 
         pub fn advanceBashPreparation(run: *Host.Run, workspace: *Host.Workspace) bool {
+            run.shell.contexts.reap();
             var progressed = false;
             var walk = run.slots.each(.bash_preparing);
             while (walk.next()) |slot| progressed = advanceBashLane(run, workspace, slot) or progressed;
@@ -601,25 +602,26 @@ pub fn Bind(comptime Host: type) type {
             ticket: shell.Ticket,
             prepared: *bash.Prepared,
             pad: *const bash.LaunchPad,
-            created: ?*bash.Execution = null,
+            outcome: union(enum) { preparing, running: *bash.Execution, setup: shell.Completion, closed } = .preparing,
             refused: bash.ArgumentSizes = .{},
 
             fn start(self: *Launch) !void {
-                if (self.prepared.operation != .run) return;
-                const created = try self.allocator.create(bash.Execution);
-                errdefer self.allocator.destroy(created);
-                try self.owner.run(self.ticket, self.prepared, created, &self.refused, self.pad);
-                self.created = created;
-            }
-
-            fn setup(self: *Launch, arena: std.mem.Allocator) ![]const u8 {
-                if (self.prepared.operation == .close) {
-                    try self.owner.close(self.ticket);
-                    return "Shell closed.";
+                switch (self.prepared.operation) {
+                    .open, .configure => {
+                        const completed = self.owner.setup(self.ticket) catch return error.ShellSetupFailed;
+                        if (completed) |done| self.outcome = .{ .setup = done };
+                    },
+                    .close => {
+                        self.owner.close(self.ticket) catch unreachable;
+                        self.outcome = .closed;
+                    },
+                    .run => {
+                        const created = try self.allocator.create(bash.Execution);
+                        errdefer self.allocator.destroy(created);
+                        try self.owner.run(self.ticket, self.prepared, created, &self.refused, self.pad);
+                        self.outcome = .{ .running = created };
+                    },
                 }
-                const state = try self.owner.setup(self.ticket, arena);
-                const id = std.fmt.bytesToHex(state.id, .lower);
-                return std.json.Stringify.valueAlloc(arena, .{ .id = @as([]const u8, &id), .directory = state.directory, .guidance = state.guidance }, .{});
             }
         };
 
@@ -637,23 +639,29 @@ pub fn Bind(comptime Host: type) type {
                         active.context = null;
                         if (err == error.BashArgumentsTooLarge) settleArgumentsTooLarge(run, slot, launch.refused) else settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
                     },
+                    error.ShellSetupFailed => settleActionFailure(run, slot, .prepare, "Shell setup failed."),
                     error.OutOfMemory => settleActionFailure(run, slot, .spawn, "Bash process creation failed."),
                     else => handoffFailure(run, slot, err),
                 }
                 discardBashResources(run, slot, prepared.takeCleanup());
                 return true;
             };
-            if (launch.created) |created| {
-                run.slots.startBash(run.shared.lifecycle, slot, created, run.shell.ready);
-                run.shared.probes.traceActionDeadline("bash_deadline_established", created.deadlineNs(), false, binding);
-                return true;
+            switch (launch.outcome) {
+                .preparing => return true,
+                .running => |created| {
+                    run.slots.startBash(run.shared.lifecycle, slot, created, run.shell.ready);
+                    run.shared.probes.traceActionDeadline("bash_deadline_established", created.deadlineNs(), false, binding);
+                    return true;
+                },
+                .closed => settleText(run, slot, .succeeded, "Shell closed.", null),
+                .setup => |done| {
+                    defer done.deinit();
+                    if (done.result) |state| {
+                        settleText(run, slot, .succeeded, state.reply, null);
+                    } else |_| settleActionFailure(run, slot, .spawn, "Shell setup failed. Check the absolute directory.");
+                },
             }
             active.context = null;
-            var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
-            defer arena.deinit();
-            if (launch.setup(arena.allocator())) |text| {
-                settleText(run, slot, .succeeded, text, null);
-            } else |_| settleActionFailure(run, slot, .spawn, "Shell setup failed. Check the absolute directory.");
             discardBashResources(run, slot, prepared.takeCleanup());
             return true;
         }
