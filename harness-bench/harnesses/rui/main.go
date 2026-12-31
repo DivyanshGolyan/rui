@@ -16,7 +16,7 @@ type config struct {
 	ModelURL string `json:"model_url"`
 	CAFile   string `json:"ca_file"`
 	Model    string `json:"model"`
-	WorkDir  string `json:"work_dir"`
+	Shell    bool   `json:"-"`
 	StateDir string `json:"state_dir"`
 	Socket   string `json:"socket"`
 	Agents   int    `json:"agents"`
@@ -31,10 +31,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "", "adapter configuration file")
 	ruiPath := flags.String("rui", "rui", "rui binary")
+	shell := flags.Bool("shell", false, "offer the shell tool for command and file workloads")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	if err := serve(*configPath, *ruiPath, stdout, stderr); err != nil {
+	if err := serve(*configPath, *ruiPath, *shell, stdout, stderr); err != nil {
 		fmt.Fprintf(stderr, "rui-adapter: %v\n", err)
 		return 1
 	}
@@ -73,11 +74,12 @@ func cpuMicros() int64 {
 	return usage.Utime.Nano()/1000 + usage.Stime.Nano()/1000
 }
 
-func serve(configPath, ruiPath string, stdout, stderr io.Writer) error {
+func serve(configPath, ruiPath string, shell bool, stdout, stderr io.Writer) error {
 	cfg, err := loadConfig(configPath)
 	if err != nil {
 		return err
 	}
+	cfg.Shell = shell
 	if err := raiseFileLimit(); err != nil {
 		return fmt.Errorf("raise open-file limit: %w", err)
 	}

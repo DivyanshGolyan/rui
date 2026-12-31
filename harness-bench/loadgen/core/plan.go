@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -141,7 +142,7 @@ func (p *Plan) HistoryTurns() int {
 	n := 0
 	for _, rows := range p.Agents {
 		for _, s := range rows {
-			if s.History {
+			if s.History && s.Call == 0 {
 				n++
 			}
 		}
@@ -559,23 +560,46 @@ func (p *Plan) SetWorkDir(workDir string) error {
 	return nil
 }
 
-func (p *Plan) Check(profile *Profile) error {
+func (p *Plan) Prepare(profile *Profile) error {
 	if profile == nil {
 		return errors.New("no harness profile")
 	}
-	for _, rows := range p.Agents {
-		for _, s := range rows {
+	for agent, rows := range p.Agents {
+		var open *Action
+		var start int
+		for index, s := range rows {
 			if s.Action == nil {
 				continue
 			}
 			tool, ok := profile.Tools[s.Action.Kind]
-			if !ok {
+			if !ok || s.Action.Kind == "shell_open" {
 				return fmt.Errorf("agent %d turn %d call %d: action kind %q has no mapping in profile %q",
 					s.Agent, s.Turn, s.Call, s.Action.Kind, profile.Name)
 			}
-			if err := tool.check(s.Action); err != nil {
+			needsShell, err := tool.check(s.Action)
+			if err != nil {
 				return fmt.Errorf("agent %d turn %d call %d: %w", s.Agent, s.Turn, s.Call, err)
 			}
+			if needsShell && open == nil {
+				var dir string
+				if _, ok := profile.Tools["shell_open"]; !ok || decodeField(s.Action.Fields, "agent_dir", &dir) != nil || !filepath.IsAbs(dir) {
+					return fmt.Errorf("agent %d: shell_id needs a shell_open mapping and an absolute agent_dir", agent)
+				}
+				open = &Action{Kind: "shell_open", Fields: map[string]json.RawMessage{"agent_dir": s.Action.Fields["agent_dir"]}}
+				if !rows[0].History {
+					start = index - s.Call
+				}
+			}
+		}
+		if open != nil {
+			first := &rows[start]
+			setup := Step{Agent: agent, Turn: first.Turn, Prompt: first.Prompt, OffsetNs: first.OffsetNs,
+				History: first.History, HasFinish: true, Action: open}
+			first.Prompt, first.OffsetNs = "", 0
+			for i := start; i < len(rows) && rows[i].Turn == setup.Turn; i++ {
+				rows[i].Call++
+			}
+			p.Agents[agent] = slices.Insert(rows, start, setup)
 		}
 	}
 	return nil

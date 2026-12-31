@@ -149,11 +149,17 @@ func parseTool(raw json.RawMessage) (Tool, error) {
 	return t, nil
 }
 
-func (t Tool) Render(a *Action) (string, error) {
+func (t Tool) Render(a *Action, shellID string) (string, error) {
 	if a == nil {
 		return "", errors.New("no action to render")
 	}
 	return expand(t.Arguments, func(key string, raw bool) (string, error) {
+		if key == "shell_id" {
+			if shellID == "" {
+				return "", errors.New("shell has not opened")
+			}
+			return `"` + shellID + `"`, nil
+		}
 		value, err := actionValue(a, key)
 		if err != nil {
 			return "", err
@@ -165,15 +171,22 @@ func (t Tool) Render(a *Action) (string, error) {
 	})
 }
 
-func (t Tool) check(a *Action) error {
-	_, err := expand(t.Arguments, func(key string, raw bool) (string, error) {
+func (t Tool) check(a *Action) (needsShell bool, err error) {
+	_, err = expand(t.Arguments, func(key string, raw bool) (string, error) {
+		if key == "shell_id" {
+			if raw {
+				return "", errors.New("shell_id requires a JSON string")
+			}
+			needsShell = true
+			return "", nil
+		}
 		value, err := actionValue(a, key)
 		if err == nil && raw {
 			_, err = unquotedJSON(key, value)
 		}
 		return "", err
 	})
-	return err
+	return needsShell, err
 }
 
 func actionValue(a *Action, key string) (json.RawMessage, error) {

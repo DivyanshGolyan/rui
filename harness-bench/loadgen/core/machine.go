@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -159,6 +160,7 @@ type agent struct {
 	lastID     string
 	lastCall   int
 
+	shellID         string
 	toolResponseIDs []string
 	owedTool        *reply
 
@@ -489,6 +491,8 @@ func (m *Machine) onRequest(e Request) {
 	m.startReply(i, e.Now)
 }
 
+var shellIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 func (m *Machine) onFollowUp(i int, e Request) {
 	a := &m.agents[i]
 	r := a.owedTool
@@ -505,6 +509,17 @@ func (m *Machine) onFollowUp(i int, e Request) {
 	}
 	proof := "unproven"
 	output := res[len(res)-1].Output
+	if r.kind == "shell_open" {
+		var opened struct{ ID, Directory string }
+		var directory string
+		if json.Unmarshal([]byte(output), &opened) != nil || !shellIDPattern.MatchString(opened.ID) ||
+			decodeField(a.rows[a.next-1].Action.Fields, "agent_dir", &directory) != nil || opened.Directory != directory {
+			m.failAgent(i, "request", "shell open did not return an ID for the requested directory")
+			return
+		}
+		a.shellID = opened.ID
+		proof = "verified"
+	}
 	if r.tool.ResultContains != "" {
 		if !strings.Contains(output, r.tool.ResultContains) {
 			m.failProof(i, r.kind, r.tool.ResultContains, output)
@@ -591,7 +606,7 @@ func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 			m.failAgent(i, "internal", fmt.Sprintf("internal: no profile tool for kind %q", s.Action.Kind))
 			return
 		}
-		args, err := tool.Render(s.Action)
+		args, err := tool.Render(s.Action, a.shellID)
 		if err != nil {
 			m.failAgent(i, "internal", "internal: "+err.Error())
 			return

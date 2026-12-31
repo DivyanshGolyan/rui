@@ -2,8 +2,9 @@
  "transport": {"tls": true, "http2": true, "max_streams": 100},
  "route": "/responses",
  "tools": {
-  "shell": {"name": "bash", "arguments": "{\"cmd\":${command},\"timeout_ms\":null,\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
-  "read": {"name": "bash", "arguments": "{\"cmd\":\"cat ${path|raw}\",\"timeout_ms\":null,\"description\":\"Read a file\"}", "result_contains": "Bash succeeded. Exit code: 0."},
-  "edit": {"name": "bash", "arguments": "{\"cmd\":\"sed -i 's/${old|raw}/${new|raw}/' ${path|raw}\",\"timeout_ms\":null,\"description\":\"Edit a file\"}", "result_contains": "Bash succeeded. Exit code: 0."}},
+  "shell_open": {"name": "shell", "arguments": "{\"operation\":\"open\",\"directory\":${agent_dir}}"},
+  "shell": {"name": "shell", "arguments": "{\"operation\":\"run\",\"id\":${shell_id},\"cmd\":${command},\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
+  "read": {"name": "shell", "arguments": "{\"operation\":\"run\",\"id\":${shell_id},\"cmd\":\"cat ${path|raw}\",\"description\":\"Read a file\"}", "result_contains": "Bash succeeded. Exit code: 0."},
+  "edit": {"name": "shell", "arguments": "{\"operation\":\"run\",\"id\":${shell_id},\"cmd\":\"sed -i 's/${old|raw}/${new|raw}/' ${path|raw}\",\"description\":\"Edit a file\"}", "result_contains": "Bash succeeded. Exit code: 0."}},
  "aux": [],
  "users": "line"}

@@ -33,9 +33,10 @@ const (
 )
 
 type model struct {
-	mu      sync.Mutex
-	calls   int
-	results []string
+	directory string
+	mu        sync.Mutex
+	calls     int
+	results   []string
 }
 
 type requestItem struct {
@@ -65,10 +66,20 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"refused","type":"invalid_request_error","code":"invalid_prompt"}}`, http.StatusBadRequest)
 		return
 	}
-	var item map[string]any
+	var args map[string]string
 	if last.Type != "function_call_output" && strings.Contains(string(last.Content), toolPrompt) {
-		item = map[string]any{"type": "function_call", "id": id + "-c", "status": "completed", "name": "bash", "call_id": id + "-call",
-			"arguments": `{"cmd":"pwd; echo proof-` + id + `","timeout_ms":null,"description":"d"}`}
+		args = map[string]string{"operation": "open", "directory": m.directory}
+	} else if last.Type == "function_call_output" {
+		var text string
+		var opened struct{ ID, Directory string }
+		if json.Unmarshal(last.Output, &text) == nil && json.Unmarshal([]byte(text), &opened) == nil && opened.Directory == m.directory && opened.ID != "" {
+			args = map[string]string{"operation": "run", "id": opened.ID, "cmd": "pwd; echo proof-" + id, "description": "Check the working directory"}
+		}
+	}
+	var item map[string]any
+	if args != nil {
+		data, _ := json.Marshal(args)
+		item = map[string]any{"type": "function_call", "id": id + "-c", "status": "completed", "name": "shell", "call_id": id + "-call", "arguments": string(data)}
 	} else {
 		item = map[string]any{"type": "message", "id": id + "-m", "status": "completed", "role": "assistant", "phase": "final_answer",
 			"content": []any{map[string]any{"type": "output_text", "text": "ok", "annotations": []any{}}}}
@@ -136,7 +147,6 @@ type session struct {
 	cmd      *exec.Cmd
 	conn     net.Conn
 	lines    *bufio.Scanner
-	work     string
 	stderr   *strings.Builder
 	finished chan error
 }
@@ -146,7 +156,7 @@ func start(t *testing.T, agents int) *session {
 	rui := ruiBinary(t)
 	dir := t.TempDir()
 	cert, caFile := certificate(t, dir)
-	fake := &model{}
+	fake := &model{directory: filepath.Join(dir, "work", "agent-1")}
 	server := httptest.NewUnstartedServer(fake)
 	server.EnableHTTP2 = true
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -156,11 +166,11 @@ func start(t *testing.T, agents int) *session {
 	cfg := config{
 		ModelURL: strings.Replace(server.URL, "127.0.0.1", "localhost", 1) + "/responses",
 		CAFile:   caFile, Model: "gpt-6-sol", Agents: agents,
-		WorkDir: filepath.Join(dir, "work"), StateDir: filepath.Join(dir, "state"),
-		Socket: filepath.Join(dir, "adapter.sock"),
+		StateDir: filepath.Join(dir, "state"),
+		Socket:   filepath.Join(dir, "adapter.sock"),
 	}
-	for _, d := range []string{cfg.WorkDir, cfg.StateDir} {
-		if err := os.Mkdir(d, 0o700); err != nil {
+	for _, d := range []string{fake.directory, cfg.StateDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -173,8 +183,8 @@ func start(t *testing.T, agents int) *session {
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	s := &session{t: t, fake: fake, work: cfg.WorkDir, stderr: &strings.Builder{}, finished: make(chan error, 1)}
-	s.cmd = exec.Command(binary, "--config", configPath, "--rui", rui)
+	s := &session{t: t, fake: fake, stderr: &strings.Builder{}, finished: make(chan error, 1)}
+	s.cmd = exec.Command(binary, "--config", configPath, "--rui", rui, "--shell")
 	s.cmd.Stderr = s.stderr
 	stdout, err := s.cmd.StdoutPipe()
 	if err != nil {
@@ -294,11 +304,14 @@ func TestTurnsSettleAndToolsRun(t *testing.T) {
 		return "again"
 	}, "done")
 	s.fake.mu.Lock()
-	results := strings.Join(s.fake.results, "\n")
+	results := append([]string(nil), s.fake.results...)
 	s.fake.mu.Unlock()
-	for _, want := range []string{"Bash succeeded. Exit code: 0.", "proof-", filepath.Join(s.work, "agent-1")} {
-		if !strings.Contains(results, want) {
-			t.Errorf("tool result lacks %q: %s", want, results)
+	if len(results) != 2 {
+		t.Fatalf("want open and run results, got %q", results)
+	}
+	for _, want := range []string{"Bash succeeded. Exit code: 0.", "proof-", s.fake.directory} {
+		if !strings.Contains(results[1], want) {
+			t.Errorf("tool result lacks %q: %s", want, results[1])
 		}
 	}
 	s.turn(agents, 2, func(int) string { return failPrompt }, "failed")

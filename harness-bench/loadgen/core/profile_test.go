@@ -2,24 +2,11 @@ package core
 
 import (
 	"encoding/json"
-	"net/url"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
-
-const ruiProfile = `{"version": 1, "name": "rui", "wire": "openai-responses",
- "transport": {"tls": true, "http2": true, "max_streams": 100},
- "route": "/responses",
- "tools": {
-  "shell": {"name": "bash", "arguments": "{\"cmd\":${command},\"timeout_ms\":null,\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
-  "skill": {"name": "skill", "arguments": "{\"operation\":\"invoke\",\"name\":\"demo\"}"},
-  "read_transcript": {"name": "read_transcript", "arguments": "{\"kinds\":[\"received\"],\"limit\":2}"}},
- "aux": [],
- "users": "rui"}
-`
 
 const shellTool = `"shell":{"name":"bash","arguments":"{\"cmd\":${command}}","result_contains":"Exit code: 0."}`
 
@@ -36,37 +23,14 @@ func mustAction(t *testing.T, obj string) *Action {
 
 func loadRuiProfile(t *testing.T) *Profile {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "rui.json")
-	if err := os.WriteFile(path, []byte(ruiProfile), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	p, err := LoadProfile(path)
+	p, err := LoadProfile("../harness/rui.json")
 	if err != nil {
 		t.Fatalf("LoadProfile: %v", err)
 	}
 	return p
 }
 
-func TestLoadProfileRui(t *testing.T) {
-	p := loadRuiProfile(t)
-	want := &Profile{
-		Name: "rui", Wire: "openai-responses", Route: url.URL{Path: "/responses"}, Users: "rui",
-		TLS: true, HTTP2: true, MaxStreams: 100,
-		Tools: map[string]Tool{
-			"shell": {
-				Name:           "bash",
-				Arguments:      `{"cmd":${command},"timeout_ms":null,"description":${description}}`,
-				ResultContains: "Bash succeeded. Exit code: 0.",
-			},
-			"skill":           {Name: "skill", Arguments: `{"operation":"invoke","name":"demo"}`},
-			"read_transcript": {Name: "read_transcript", Arguments: `{"kinds":["received"],"limit":2}`},
-		},
-		Digest: digestOf(ruiProfile),
-	}
-	if !reflect.DeepEqual(p, want) {
-		t.Errorf("profile = %+v, want %+v", p, want)
-	}
-}
+const testShellID = "a8f9481b116f43229ecf47b99bf94949"
 
 func TestRenderShell(t *testing.T) {
 	shell := loadRuiProfile(t).Tools["shell"]
@@ -74,17 +38,17 @@ func TestRenderShell(t *testing.T) {
 		{
 			name:   "ampersand and single quote",
 			action: `{"kind":"shell","command":"sleep 5.0 && printf '%016d' 0","description":"Generate test output","sleep_ns":0,"output_bytes":0}`,
-			want:   `{"cmd":"sleep 5.0 && printf '%016d' 0","timeout_ms":null,"description":"Generate test output"}`,
+			want:   `{"operation":"run","id":"` + testShellID + `","cmd":"sleep 5.0 && printf '%016d' 0","description":"Generate test output"}`,
 		},
 		{
 			name:   "double quote, angle brackets and ampersand unescaped",
 			action: `{"kind":"shell","command":"echo \"hi\" <b>&</b>","description":"x","sleep_ns":0,"output_bytes":0}`,
-			want:   `{"cmd":"echo \"hi\" <b>&</b>","timeout_ms":null,"description":"x"}`,
+			want:   `{"operation":"run","id":"` + testShellID + `","cmd":"echo \"hi\" <b>&</b>","description":"x"}`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := shell.Render(mustAction(t, tt.action))
+			got, err := shell.Render(mustAction(t, tt.action), testShellID)
 			if err != nil {
 				t.Fatalf("Render: %v", err)
 			}
@@ -97,15 +61,15 @@ func TestRenderShell(t *testing.T) {
 
 func TestRenderLiteralAndNumber(t *testing.T) {
 	p := loadRuiProfile(t)
-	got, err := p.Tools["skill"].Render(mustAction(t, `{"kind":"skill","sleep_ns":0,"output_bytes":0}`))
+	got, err := p.Tools["read_transcript"].Render(mustAction(t, `{"kind":"read_transcript","sleep_ns":0,"output_bytes":0}`), testShellID)
 	if err != nil {
-		t.Fatalf("Render skill: %v", err)
+		t.Fatalf("Render read_transcript: %v", err)
 	}
-	if want := `{"operation":"invoke","name":"demo"}`; got != want {
-		t.Errorf("skill Render = %s, want %s", got, want)
+	if want := `{"kinds":["received"],"limit":2}`; got != want {
+		t.Errorf("read_transcript Render = %s, want %s", got, want)
 	}
 	number := Tool{Name: "n", Arguments: `{"n":${n}}`}
-	got, err = number.Render(mustAction(t, `{"kind":"n","n":12345678901234567890,"sleep_ns":0,"output_bytes":0}`))
+	got, err = number.Render(mustAction(t, `{"kind":"n","n":12345678901234567890,"sleep_ns":0,"output_bytes":0}`), testShellID)
 	if err != nil {
 		t.Fatalf("Render number: %v", err)
 	}
@@ -122,13 +86,13 @@ func TestRenderErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := shell.Render(mustAction(t, tt.action))
+			_, err := shell.Render(mustAction(t, tt.action), testShellID)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("Render error = %v, want %q", err, tt.want)
 			}
 		})
 	}
-	if _, err := shell.Render(nil); err == nil || !strings.Contains(err.Error(), "no action to render") {
+	if _, err := shell.Render(nil, testShellID); err == nil || !strings.Contains(err.Error(), "no action to render") {
 		t.Errorf("Render(nil) error = %v, want no action to render", err)
 	}
 }
@@ -241,7 +205,7 @@ func TestOpenCodeToolDirectories(t *testing.T) {
 				continue
 			}
 			kind := row.Action.Kind
-			args, err := profile.Tools[kind].Render(row.Action)
+			args, err := profile.Tools[kind].Render(row.Action, testShellID)
 			var got map[string]string
 			if err != nil || json.Unmarshal([]byte(args), &got) != nil || !reflect.DeepEqual(got, want[kind]) {
 				t.Errorf("%s: arguments %q, %v, want %v", kind, args, err, want[kind])
@@ -250,12 +214,12 @@ func TestOpenCodeToolDirectories(t *testing.T) {
 	}
 }
 
-func TestPlanCheck(t *testing.T) {
+func TestPreparePlan(t *testing.T) {
 	profile := loadRuiProfile(t)
 	full := `{"kind":"shell","command":"true","description":"d","sleep_ns":0,"output_bytes":0}`
 	noDescription := `{"kind":"shell","command":"true","sleep_ns":0,"output_bytes":0}`
 	web := `{"kind":"web","sleep_ns":0,"output_bytes":0}`
-	skill := `{"kind":"skill","sleep_ns":0,"output_bytes":0}`
+	transcript := `{"kind":"read_transcript","sleep_ns":0,"output_bytes":0}`
 	tests := []struct {
 		name    string
 		plan    *Plan
@@ -265,19 +229,22 @@ func TestPlanCheck(t *testing.T) {
 		{"no profile", planWith(t, full), nil, "no harness profile"},
 		{"unmapped kind", planWith(t, full, web), profile, `agent 0 turn 0 call 1: action kind "web" has no mapping in profile "rui"`},
 		{"missing placeholder", planWith(t, full, noDescription), profile, `agent 0 turn 0 call 1: action has no key "description"`},
-		{"all mapped and complete", planWith(t, full, skill, ""), profile, ""},
+		{"all mapped and complete", planWith(t, full, transcript, ""), profile, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.plan.Check(tt.profile)
+			if err := tt.plan.SetWorkDir(t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+			err := tt.plan.Prepare(tt.profile)
 			if tt.want == "" {
 				if err != nil {
-					t.Fatalf("Check: %v", err)
+					t.Fatalf("Prepare: %v", err)
 				}
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("Check error = %v, want %q", err, tt.want)
+				t.Fatalf("Prepare error = %v, want %q", err, tt.want)
 			}
 		})
 	}
@@ -285,7 +252,7 @@ func TestPlanCheck(t *testing.T) {
 
 func TestRenderRaw(t *testing.T) {
 	tool := Tool{Name: "n", Arguments: `{"cmd":"cat ${path|raw}"}`}
-	got, err := tool.Render(mustAction(t, `{"kind":"n","path":"a \"b\" <c>\n\\","sleep_ns":0,"output_bytes":0}`))
+	got, err := tool.Render(mustAction(t, `{"kind":"n","path":"a \"b\" <c>\n\\","sleep_ns":0,"output_bytes":0}`), testShellID)
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}
@@ -293,10 +260,10 @@ func TestRenderRaw(t *testing.T) {
 		t.Errorf("Render = %s, want %s", got, want)
 	}
 	number := mustAction(t, `{"kind":"n","path":1,"sleep_ns":0,"output_bytes":0}`)
-	if _, err := tool.Render(number); err == nil || !strings.Contains(err.Error(), "needs a string") {
+	if _, err := tool.Render(number, testShellID); err == nil || !strings.Contains(err.Error(), "needs a string") {
 		t.Errorf("Render error = %v, want needs a string", err)
 	}
-	if err := tool.check(number); err == nil {
+	if _, err := tool.check(number); err == nil {
 		t.Error("check accepted a number for a raw placeholder")
 	}
 }
@@ -322,7 +289,7 @@ func TestHarnessProfilesRender(t *testing.T) {
 			continue
 		}
 		for kind, action := range actions {
-			got, err := p.Tools[kind].Render(action)
+			got, err := p.Tools[kind].Render(action, testShellID)
 			if err != nil || !json.Valid([]byte(got)) {
 				t.Errorf("%s %s: rendered %q, %v", path, kind, got, err)
 			}

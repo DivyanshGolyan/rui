@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -215,21 +213,19 @@ func (a *adapter) open(id int) {
 		a.fail(fmt.Errorf("open: agent %d is outside 0..%d", id, a.cfg.Agents-1))
 		return
 	}
-	workspace, err := filepath.Abs(filepath.Join(a.cfg.WorkDir, "agent-"+strconv.Itoa(id)))
-	if err == nil {
-		err = os.MkdirAll(workspace, 0o755)
+	tools := []string{}
+	if a.cfg.Shell {
+		tools = append(tools, "shell")
 	}
 	var reply commandReply
-	if err == nil {
-		err = a.host.post("/v1/configure", configureRequest{
-			envelope: a.host.envelope("configure"),
-			Key:      "c" + strconv.Itoa(id),
-			Configuration: configuration{
-				Workspace: workspace, Connection: "codex", Model: a.cfg.Model,
-				Tools: []string{"bash"}, PermissionMode: "bypass", Effort: "medium",
-			},
-		}, &reply)
-	}
+	err := a.host.post("/v1/configure", configureRequest{
+		envelope: a.host.envelope("configure"),
+		Key:      "c" + strconv.Itoa(id),
+		Configuration: configuration{
+			Connection: "codex", Model: a.cfg.Model,
+			Tools: tools, PermissionMode: "bypass", Effort: "medium",
+		},
+	}, &reply)
 	if err == nil && (reply.Answer.Status != "accepted" || reply.Answer.Session == "") {
 		err = fmt.Errorf("host answered %q", reply.Answer.Status)
 	}

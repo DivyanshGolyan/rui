@@ -289,13 +289,10 @@ func (r *rui) exchange(ctx context.Context, kind string, body any) (reply hostRe
 }
 
 func (r *rui) requestHead(kind string, bodyLen int) string {
-	head := "POST /v1/" + kind + " HTTP/1.1\r\n" +
+	return "POST /v1/" + kind + " HTTP/1.1\r\n" +
 		"Content-Type: application/json\r\n" +
-		"X-Rui-Wire-Version: " + r.cfg.WireVersion + "\r\n"
-	if kind == "message" {
-		head += "X-Rui-Environment-Bytes: 0\r\n"
-	}
-	return head + "Content-Length: " + strconv.Itoa(bodyLen) + "\r\n\r\n"
+		"X-Rui-Wire-Version: " + r.cfg.WireVersion + "\r\n" +
+		"Content-Length: " + strconv.Itoa(bodyLen) + "\r\n\r\n"
 }
 
 func answerError(status string, body []byte) error {

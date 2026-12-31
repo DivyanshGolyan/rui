@@ -2,8 +2,9 @@
  "transport": {"tls": true, "http2": true, "max_streams": 100},
  "route": "/responses",
  "tools": {
-  "shell": {"name": "bash", "arguments": "{\"cmd\":${command},\"timeout_ms\":null,\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
-  "skill": {"name": "skill", "arguments": "{\"operation\":\"invoke\",\"name\":\"demo\"}"},
+  "shell_open": {"name": "shell", "arguments": "{\"operation\":\"open\",\"directory\":${agent_dir}}"},
+  "shell": {"name": "shell", "arguments": "{\"operation\":\"run\",\"id\":${shell_id},\"cmd\":${command},\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
+  "read": {"name": "shell", "arguments": "{\"operation\":\"run\",\"id\":${shell_id},\"cmd\":\"cat demo/SKILL.md\",\"description\":\"Read the demo fixture\"}", "result_contains": "Synthetic check"},
   "read_transcript": {"name": "read_transcript", "arguments": "{\"kinds\":[\"received\"],\"limit\":2}"}},
  "aux": [],
  "users": "rui"}

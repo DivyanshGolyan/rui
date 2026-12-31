@@ -142,6 +142,18 @@ class PiecesTest(unittest.TestCase):
             contents = {name: data for _, name, data in workload.files(1, 'edits', latest)}
             self.assertEqual(workload.first_line(contents['files/f0.txt']), str(count - 10))
 
+    def test_shell_setup_counts_for_the_seal_and_preserves_edit_positions(self):
+        setup = {'agent': 0, 'turn': 0, 'call': 0, 'kind': 'shell_open', 'history': True, 'proof': 'verified'}
+        history = dict(setup, call=1, kind=None, proof='none')
+        edit = {'agent': 0, 'turn': 1, 'call': 0, 'kind': 'edit', 'proof': 'verified'}
+        rows = [json.dumps(row) for row in (setup, history, edit)]
+        self.assertEqual(list(run.call_rows(rows, 1, 3)), [history, edit])
+        with self.assertRaises(ValueError):
+            list(run.call_rows(rows, 1, 2))
+        for invalid in (dict(setup, history=False), dict(setup, proof='none')):
+            with self.assertRaises(ValueError):
+                list(run.call_rows([json.dumps(invalid)], 1, 1))
+
     def test_only_the_planned_replacement_may_change_the_file(self):
         seed = 'edits'
         originals = dict(workload.agent_files(seed, 0))

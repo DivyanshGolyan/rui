@@ -152,7 +152,6 @@ const wantRuiConfigure = "POST /v1/configure HTTP/1.1\r\n" +
 const wantRuiMessage = "POST /v1/message HTTP/1.1\r\n" +
 	"Content-Type: application/json\r\n" +
 	"X-Rui-Wire-Version: 7\r\n" +
-	"X-Rui-Environment-Bytes: 0\r\n" +
 	"Content-Length: 127\r\n\r\n" +
 	`{"version":"7","kind":"message","store":"store-1","key":"m0-4","session":"session-c0","text":{"state":"value","value":"hello"}}`
 

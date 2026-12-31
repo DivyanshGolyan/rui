@@ -21,7 +21,6 @@ type envelope struct {
 }
 
 type configuration struct {
-	Workspace      string   `json:"workspace"`
 	Connection     string   `json:"connection"`
 	Model          string   `json:"model"`
 	Tools          []string `json:"tools"`
@@ -89,9 +88,6 @@ func (h *host) post(path string, request, reply any) error {
 
 	out := bytes.NewBuffer(make([]byte, 0, len(body)+200))
 	out.WriteString("POST " + path + " HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " + h.version + "\r\n")
-	if path == "/v1/message" {
-		out.WriteString("X-Rui-Environment-Bytes: 0\r\n")
-	}
 	out.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n")
 	out.Write(body)
 	if _, err := conn.Write(out.Bytes()); err != nil {
