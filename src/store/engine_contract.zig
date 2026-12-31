@@ -3712,11 +3712,11 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(7640, @sizeOf(Admission));
-    try std.testing.expectEqual(10203, Admission.groupBytes(2));
-    try std.testing.expectEqual(81533, Admission.groupBytes(transition.cohort_max));
-    try std.testing.expectEqual(6744, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
-    try std.testing.expectEqual(2296, @sizeOf(transition.Plan(TestingCohortDating)));
+    try std.testing.expectEqual(7624, @sizeOf(Admission));
+    try std.testing.expectEqual(10171, Admission.groupBytes(2));
+    try std.testing.expectEqual(81277, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(6736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(2288, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
 test "SH-205 plan allocates only the selected width before reading and falls back to one on allocation failure" {

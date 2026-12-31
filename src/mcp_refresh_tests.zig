@@ -25,7 +25,7 @@ fn done(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptB
     try testing.settleItemsForTesting(storage, tmp, binding, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
 }
 
-fn startChild(storage: *store.Store, tmp: *std.testing.TmpDir, parent: protocol.Bounded(protocol.max_session_bytes), selection: ?[]const []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+fn startChild(storage: *store.Store, tmp: *std.testing.TmpDir, parent: protocol.Bounded(protocol.max_session_bytes), selection: ?[]const []const u8, loaded: ?[]const []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     try testing.submitTestMessage(storage, tmp, "refresh-child-input", "refresh-child-input", parent.slice(), "start child");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store.settleCallsForTesting(storage, tmp, model, "refresh-child-call", &.{.{ .item_id = "child", .name = "start_agent", .encoded_call_id = "child", .decoded_call_id = "child", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
@@ -33,8 +33,8 @@ fn startChild(storage: *store.Store, tmp: *std.testing.TmpDir, parent: protocol.
     var cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var spec = try testing.completeConfiguration("unused", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
     spec.configuration.workspace = .{};
-    spec.configuration.provider = .{};
     spec.configuration.tools = if (selection) |names| try .of(names) else .{};
+    if (loaded) |names| spec.configuration.loaded_tools = try .of(names);
     const Capture = struct {
         child: protocol.Bounded(protocol.max_session_bytes) = .{},
         fn call(context: *anyopaque, admission: store.Store.MessageAdmission) void {
@@ -69,7 +69,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                 configure.configuration.tools = try .of(if (scenario == .builtins) &.{"bash"} else if (scenario == .narrowed) &.{ "fetch_a", "fetch_b", "start_agent" } else &.{ "fetch_a", "fetch_b", "find_tools" });
                 if (scenario == .unloaded) configure.configuration.loaded_tools = try .of(&.{"find_tools"});
                 var session = (try storage.configure(&configure, .{})).accepted.session;
-                if (scenario == .narrowed) session = try startChild(&storage, &tmp, session, &.{"fetch_a"});
+                if (scenario == .narrowed) session = try startChild(&storage, &tmp, session, &.{"fetch_a"}, null);
                 try testing.submitTestMessage(&storage, &tmp, "refresh-first", "refresh-first", session.slice(), "start");
                 const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try done(&storage, &tmp, first);
@@ -262,7 +262,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
     try testing.forEachEngine(struct {
         fn run(engine: *testing.Case) !void {
             const Door = enum { configure, start_agent };
-            const Loaded = enum { inherited, explicit_all, explicit_subset };
+            const Loaded = enum { omitted, explicit_all, explicit_subset };
             const Intent = struct {
                 tools: u64,
                 loaded: u64,
@@ -274,7 +274,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 }
             };
             for (std.enums.values(Door)) |door| for (std.enums.values(Loaded)) |loaded| {
-                const offers_fetch_b = loaded == .explicit_all;
+                const offers_fetch_b = loaded != .explicit_subset;
                 errdefer std.debug.print("parent intent door={s} loaded={s}\n", .{ @tagName(door), @tagName(loaded) });
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -309,10 +309,9 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
 
                 var child_spec = try testing.completeConfiguration("parent-intent-child", "", workspace, "model-a");
                 child_spec.configuration.workspace = .{};
-                child_spec.configuration.provider = .{};
                 child_spec.configuration.tools = try .of(&.{ "fetch_b", "find_tools" });
                 switch (loaded) {
-                    .inherited => {},
+                    .omitted => {},
                     .explicit_all => child_spec.configuration.loaded_tools = child_spec.configuration.tools,
                     .explicit_subset => child_spec.configuration.loaded_tools = try .of(&.{"find_tools"}),
                 }
@@ -371,9 +370,14 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 try testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &returned });
                 try testing.submitTestMessage(&storage, &tmp, "child-intent-return", "child-intent-return", child.slice(), "b returned");
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try std.testing.expectEqual(offers_fetch_b, try member(&storage, child.slice(), "fetch_b"));
+                try std.testing.expect(!try member(&storage, child.slice(), "fetch_b"));
                 try std.testing.expect(!try member(&storage, child.slice(), "fetch_a"));
                 try done(&storage, &tmp, next);
+                try store.opening.saveHostToolSet(&storage, &missing);
+                try testing.submitTestMessage(&storage, &tmp, "child-intent-exact", "child-intent-exact", child.slice(), "exact b");
+                const exact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expectEqual(offers_fetch_b, try member(&storage, child.slice(), "fetch_b"));
+                try done(&storage, &tmp, exact);
                 for ([_]struct { session: []const u8, saved: @TypeOf(child_intent) }{
                     .{ .session = parent.slice(), .saved = parent_intent },
                     .{ .session = child.slice(), .saved = child_intent },
@@ -384,7 +388,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                     try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND tool_set_id=?2 AND coalesce(loaded_tool_set_id,0)=?3", .{ expected.session, saved.tools, saved.loaded }));
                 }
                 try std.testing.expectEqual(@as(u64, @intFromBool(offers_fetch_b)), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("creation b") } }));
-                try std.testing.expectEqual(@as(u64, @intFromBool(offers_fetch_b)), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("returned b") } }));
+                try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("returned b") } }));
                 try std.testing.expect(!storage.isFenced());
             };
         }
@@ -474,6 +478,7 @@ test "MCP find_tools discovers live additions under root defaults and respects a
                 var cwd: [protocol.max_workspace_bytes]u8 = undefined;
                 var config = try testing.completeConfiguration("discover-create", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
                 config.configuration.tools = switch (scenario) {
+                    .granted_child => try .of(&.{ "fetch_a", "find_tools", "start_agent" }),
                     .restricted, .restricted_parent => try .of(&.{ "find_tools", "start_agent" }),
                     else => .{},
                 };
@@ -487,7 +492,8 @@ test "MCP find_tools discovers live additions under root defaults and respects a
                     try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                 }
                 switch (scenario) {
-                    .child_default, .granted_child, .restricted_parent, .narrowed => session = try startChild(&storage, &tmp, session, if (scenario == .narrowed) &.{"find_tools"} else null),
+                    .granted_child => session = try startChild(&storage, &tmp, session, &.{ "fetch_a", "find_tools" }, &.{"find_tools"}),
+                    .child_default, .restricted_parent, .narrowed => session = try startChild(&storage, &tmp, session, if (scenario == .narrowed) &.{"find_tools"} else null, null),
                     else => try testing.submitTestMessage(&storage, &tmp, "discover-start", "discover-start", session.slice(), "find"),
                 }
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
