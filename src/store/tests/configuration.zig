@@ -285,24 +285,24 @@ test "configuration pre-Workspace decisions allow model revisions" {
 test "configure refuses a tool name the tool set lacks and a provider tool its provider does not run" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const records = comptime testingHostToolRecords(&.{.{ .name = "code_interpreter", .owner = .provider }});
-            var digests: [records.len][32]u8 = undefined;
-            for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
+            var routes = protocol.servedBuiltIns(.endpoint);
+            try routes.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .endpoint, .formats = .{ .fixed = .{ .codec = .@"anthropic-messages/1", .web_search = false } } });
             var storage: store_core.Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
             defer storage.close() catch unreachable;
-            try opening.saveHostToolSet(&storage, &.{ .records = &records, .digests = &digests });
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const Case = struct { names: []const []const u8, expected: ?protocol.ConfigurationRejection };
+            const Case = struct { provider: []const u8, names: []const []const u8, expected: ?protocol.ConfigurationRejection };
             for ([_]Case{
-                .{ .names = &.{ "bash", "web_search" }, .expected = null },
-                .{ .names = &.{"code_interpreter"}, .expected = .provider_tool_missing },
+                .{ .provider = "codex", .names = &.{ "bash", "web_search" }, .expected = null },
+                .{ .provider = "codex", .names = &.{"code_interpreter"}, .expected = .unknown_tool },
+                .{ .provider = "plain", .names = &.{"web_search"}, .expected = .provider_tool_missing },
             }, 0..) |tool_case, index| {
                 var key_buffer: [32]u8 = undefined;
                 var create = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "tools-refusal-{d}", .{index}), "", workspace, "model-a");
+                try create.configuration.provider.value.set(tool_case.provider);
                 create.configuration.tools = try .of(tool_case.names);
                 const reply = try storage.configure(&create, .{});
                 if (tool_case.expected) |code| {
@@ -862,15 +862,6 @@ test "creation accepts omitted Host settings and preserves its supplied Workspac
 test "ADM-33 a creation takes a served connection, the default or its parent's, and checks tools against that binding" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const records = comptime shared_fixtures.testingHostToolRecords(&.{.{ .name = "code_interpreter", .owner = .provider }});
-            const digests = comptime blk: {
-                @setEvalBranchQuota(10_000_000);
-                var out: [records.len][32]u8 = undefined;
-                for (&records, &out) |*record, *digest| digest.* = tool_defs.recordDigest(record);
-                break :blk out;
-            };
-            const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
-            try std.testing.expect(host_tool_set.valid());
             const Host = enum { serves_codex, serves_nothing };
             const Binding = enum { codex, chatgpt, gateway, omitted };
             const Tools = enum { omitted, web_search, code_interpreter };
@@ -880,7 +871,7 @@ test "ADM-33 a creation takes a served connection, the default or its parent's, 
                 var routes: protocol.Served = .{};
                 if (host == .serves_codex) try routes.put(protocol.servedEntry(.codex, .endpoint));
                 var storage: Store = undefined;
-                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes, .host_tool_set = &host_tool_set });
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
                 defer storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
@@ -924,7 +915,7 @@ test "ADM-33 a creation takes a served connection, the default or its parent's, 
                     const expected: ?protocol.ConfigurationRejection = if (!inherited and unknown)
                         .connection_unserved
                     else if (tools == .code_interpreter)
-                        .provider_tool_missing
+                        .unknown_tool
                     else
                         null;
                     const before = try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{});

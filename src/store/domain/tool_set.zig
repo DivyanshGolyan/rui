@@ -79,11 +79,16 @@ pub fn currentNamesSql(comptime session: []const u8, comptime head: []const u8, 
     const mode = modeSql(session);
     const defaults_set = "(CASE WHEN " ++ mode ++ "=1 THEN " ++ host ++ " END)";
     const saved = head ++ ".tool_set_id";
-    const filter = if (loaded) " AND " ++ loadedSql(head ++ ".loaded_tool_set_id", "tool") else "";
+    const filter = if (loaded) " AND (" ++ loadedSql(head ++ ".loaded_tool_set_id", "tool") ++ " OR " ++ missingDiscoverySql(head ++ ".loaded_tool_set_id", host) ++ ")" else "";
     return "(SELECT @ordered @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id IN (" ++ saved ++ "," ++ defaults_set ++ ") AND " ++ effectiveSql("tool", saved, host, mode) ++ filter ++
-        " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
+        " AND NOT " ++ uninstalledSql("tool", host) ++ " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
         " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
+}
+
+pub fn missingDiscoverySql(comptime loaded: []const u8, comptime host: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM tool_set_member dm JOIN tool_record dt ON dt.tool_record_id=dm.tool_record_id WHERE dm.tool_set_id=" ++ loaded ++
+        " AND dt.owner='rui' AND dt.name='" ++ defaults.discovery_tool ++ "' AND " ++ uninstalledSql("dt", host) ++ ")";
 }
 
 pub fn loadedSql(comptime loaded: []const u8, comptime record: []const u8) []const u8 {
@@ -628,7 +633,7 @@ fn productNames(comptime profile: *const command_input.ToolsField) []const u8 {
         var names: []const u8 = "";
         var each = profile.iterator();
         while (each.next()) |name| names = names ++ (if (names.len == 0) "" else ",") ++ "'" ++ name ++ "'";
-        return "(" ++ names ++ ")";
+        return if (names.len == 0) "(NULL)" else "(" ++ names ++ ")";
     }
 }
 
@@ -646,6 +651,20 @@ const retained_defaults = blk: {
     }
     break :blk names;
 };
+
+fn sameIdentitySql(comptime current: []const u8, comptime saved: []const u8) []const u8 {
+    return current ++ ".owner=" ++ saved ++ ".owner AND " ++ current ++ ".name=" ++ saved ++ ".name AND " ++
+        current ++ ".server=" ++ saved ++ ".server AND " ++ current ++ ".remote_name=" ++ saved ++ ".remote_name";
+}
+
+pub fn installedRecordSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
+    return "(SELECT im.tool_record_id FROM tool_set_member im JOIN tool_record it ON it.tool_record_id=im.tool_record_id WHERE im.tool_set_id=" ++ host ++
+        " AND " ++ sameIdentitySql("it", record) ++ ")";
+}
+
+fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
+    return "(" ++ record ++ ".owner IN ('rui','provider') AND " ++ installedRecordSql(record, host) ++ " IS NULL)";
+}
 
 pub fn effectiveSql(comptime record: []const u8, comptime saved: []const u8, comptime host: []const u8, comptime mode: []const u8) []const u8 {
     return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(&retained_defaults) ++ ")) OR " ++
@@ -691,8 +710,11 @@ pub const RequestedHost = struct {
     clash: bool = false,
 
     pub fn prepare(self: *RequestedHost, a: anytype, host: *const store_core.HostTools, requested: *const command_input.ToolsField) void {
-        self.* = .{ .id = host.set_id, .expected = host.member_count, .view = if (host.verified_builtins) tool_record.built_in_tool_set else .{ .records = &.{}, .digests = &.{} } };
-        self.view.unavailable = &host.unavailable;
+        self.* = .{
+            .id = host.set_id,
+            .expected = host.member_count,
+            .view = .{ .records = host.records[0..host.bundled], .digests = host.digests[0..host.bundled], .unavailable = &host.unavailable },
+        };
         if (requested.state != .value or !self.dynamic()) return;
         var it = requested.iterator();
         while (it.next()) |name| {

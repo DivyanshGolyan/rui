@@ -6026,8 +6026,12 @@ pub const SavedHostToolSet = struct {
 };
 
 pub const HostTools = struct {
-    verified_builtins: bool,
-    member_count: usize = tool_record.built_in_tool_set.records.len,
+    const capacity = tool_record.built_in_tool_set.records.len;
+
+    records: [capacity]tool_record.Record = undefined,
+    digests: [capacity][32]u8 = undefined,
+    bundled: usize = 0,
+    member_count: usize,
     unavailable: tool_record.UnavailableServers = .{},
     set_id: u64,
 };

@@ -22,7 +22,7 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     errdefer self.close() catch {};
     try deriveHeads(self);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
-        self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
+        self.adoptHostTools(.{ .set_id = 0, .member_count = 0 });
     }
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
@@ -90,13 +90,23 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
 
 pub fn hostSummary(offered: *const tool_record.HostToolSet) !store_core.HostTools {
     if (!offered.valid()) return error.InvalidHostToolSet;
-    for (offered.records) |*record| if (record.owner == .imported) return error.InvalidHostToolSet;
-    const built_ins = tool_record.built_in_tool_set;
-    for (built_ins.records, built_ins.digests) |record, *digest| {
-        const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
-        if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
+    const handlers = tool_record.built_in_tool_set;
+    var host: store_core.HostTools = .{ .set_id = 0, .member_count = offered.records.len, .unavailable = offered.unavailableServers() };
+    for (offered.records, offered.digests) |record, digest| {
+        const index = handlers.find(record.name);
+        switch (record.owner) {
+            .imported, .app => return error.InvalidHostToolSet,
+            .mcp => if (index != null) return error.InvalidHostToolSet,
+            .rui, .provider => {
+                const handler = index orelse return error.InvalidHostToolSet;
+                if (!std.mem.eql(u8, &digest, &handlers.digests[handler])) return error.InvalidHostToolSet;
+                host.records[host.bundled] = handlers.records[handler];
+                host.digests[host.bundled] = digest;
+                host.bundled += 1;
+            },
+        }
     }
-    return .{ .set_id = 0, .verified_builtins = true, .member_count = offered.records.len, .unavailable = offered.unavailableServers() };
+    return host;
 }
 
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
@@ -111,7 +121,11 @@ pub fn validateImportedToolSet(offered: *const tool_record.HostToolSet) !void {
 
 fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, host: ?*store_core.HostTools) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
-    var input: SaveHostToolSet.Input = .{ .offered = offered, .digest = &digest, .point = host != null };
+    return persist(self, .{ .offered = offered, .digest = &digest, .point = host != null }, host);
+}
+
+pub fn persist(self: *Store, prepared: SaveHostToolSet.Input, host: ?*store_core.HostTools) !u64 {
+    var input = prepared;
     while (true) switch (try self.queue().write(saveToolSetHeld, self.bind(), .{ self, input, host })) {
         .more => |start| input.start = start,
         .saved => |id| return id,
@@ -141,7 +155,7 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
 
             const external: tool_record.Record = .{ .name = @tagName(builtin), .owner = .mcp, .server = "notes", .description = "Read a note.", .input_schema = "{\"type\":\"object\"}" };
             const historical: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
-            var old_host: store_core.HostTools = .{ .set_id = 0, .member_count = historical.records.len, .verified_builtins = false };
+            var old_host: store_core.HostTools = .{ .set_id = 0, .member_count = historical.records.len };
             _ = try saveToolSet(&storage, &historical, &old_host);
 
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;

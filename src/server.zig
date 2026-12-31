@@ -1114,7 +1114,7 @@ pub noinline fn serve(
     mcp_relist.catalog_storage = .{ .io = io, .directory = lease.paths.scratch.slice(), .action = 1, .catalog = true, .budget = .{ .used = &scratch_charge, .limit = scratch_limit_bytes } };
     defer mcp_relist.deinit();
     const storage = &serving.storage;
-    openStoreForHost(io, storage, lease, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
+    openStoreForHost(io, storage, lease, served, &limits, if (mcp_servers.len == 0) mcp_relist.bundled else null, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
         if (err == error.StoreIdentityMismatch) startup_failure = "store_identity_mismatch";
         return err;
     };
@@ -1486,7 +1486,7 @@ noinline fn openStoreForHost(
     lease: *platform.StoreLease,
     served: *const providers.Providers,
     limits: *const Limits,
-    has_mcp: bool,
+    initial_tools: ?*const tools.HostToolSet,
     mysql_url: ?*MysqlUrl,
     instance: protocol.InstanceId,
     diagnostics: ?*HostDiagnostics,
@@ -1503,7 +1503,7 @@ noinline fn openStoreForHost(
         .found_schema_version = &found_schema_version,
         .identity_mismatch = &identity_mismatch,
         .migration_notice = .{ .context = &migration, .notify = StartupMigration.notify },
-        .host_tool_set = if (!has_mcp) &tools.built_in_tool_set else null,
+        .host_tool_set = initial_tools,
     };
     defer if (mysql_url) |url| url.wipe();
     const target: store_module.Target = if (mysql_url) |url|

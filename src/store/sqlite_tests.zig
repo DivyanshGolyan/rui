@@ -134,7 +134,7 @@ const touchForTesting = tests.touchForTesting;
 const hostToolRecordsWith = store_testing.hostToolRecordsWith;
 const sortHostToolRecords = store_testing.sortHostToolRecords;
 
-const testing_record: tool_defs.Record = .{ .name = "test_tool", .owner = .rui, .description = "A tool only tests offer.", .input_schema = "{\"type\":\"object\"}" };
+const testing_record: tool_defs.Record = .{ .name = "test_tool", .owner = .mcp, .server = "fixture", .description = "A tool only tests offer.", .input_schema = "{\"type\":\"object\"}" };
 const testing_records = hostToolRecordsWith(&.{testing_record});
 const testing_digests = blk: {
     @setEvalBranchQuota(1_000_000);

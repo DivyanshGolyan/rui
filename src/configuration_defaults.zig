@@ -16,6 +16,7 @@ pub const ToolCapabilities = struct {
 
 const image_profile = profiles(product.creationTools(true, true));
 const text_profile = profiles(product.creationTools(false, false));
+pub const discovery_tool = "find_tools";
 pub const unconditional_tools = &text_profile.without_search;
 pub const all_default_tools = &image_profile.with_search;
 const product_permission = choice(.value, product.permission_mode);
@@ -26,7 +27,7 @@ fn profiles(comptime text: []const u8) Profiles {
     @setEvalBranchQuota(10000);
     var out: input.ToolsField = .{ .state = .value };
     var local = out;
-    var each = std.mem.splitScalar(u8, text, ',');
+    var each = std.mem.tokenizeScalar(u8, text, ',');
     while (each.next()) |name| {
         out.insert(name) catch unreachable;
         if (!std.mem.eql(u8, name, "web_search")) local.insert(name) catch unreachable;
@@ -38,6 +39,14 @@ fn creationProfile(model: []const u8, caps: ToolCapabilities) *const input.Tools
     const offers_images = catalog.imageCapability(caps.catalog_provider, model) != .unsupported and caps.can_read_images and caps.tool_result_images;
     const profile = if (offers_images) &image_profile else &text_profile;
     return if (caps.web_search) &profile.with_search else &profile.without_search;
+}
+
+pub fn installedProfile(model: []const u8, caps: ToolCapabilities, host: *const @import("tool_record.zig").HostToolSet, out: *input.ToolsField) void {
+    out.* = .{ .state = .value };
+    var names = creationProfile(model, caps).iterator();
+    while (names.next()) |name| {
+        if (host.find(name) != null) out.append(name) catch unreachable;
+    }
 }
 
 fn creationTools(requested: *const input.ToolsField, model: []const u8, caps: ToolCapabilities) *const input.ToolsField {
