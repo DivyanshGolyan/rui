@@ -20,10 +20,7 @@ pub const Candidate = struct {
     }
 };
 
-/// MySQL: an index cannot hold a value of up to 4 KiB.
-pub fn directoryDigest(directory: []const u8) [32]u8 {
-    return content_string.digest(directory);
-}
+pub const directoryDigest = Capture.directoryDigest;
 
 pub const workspace = rsql.Read(.{
     .loop_debt = true,
