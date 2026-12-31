@@ -1,8 +1,10 @@
+import filecmp
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -290,6 +292,47 @@ class BuildHereTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('source changed', result.stderr)
                 self.assertFalse(list((tmp / 'cache/builds').glob('*/manifest.json')))
+
+    @unittest.skipUnless(os.environ.get('RUI_TEST_ZIG_SCREEN_PROBE') == '1',
+                         'set RUI_TEST_ZIG_SCREEN_PROBE=1 with fetched packages to build the native screen target')
+    def test_screen_cache_follows_observer_inputs_across_checkouts(self):
+        source = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            batch = Path(directory)
+            first, second = batch / 'first', batch / 'second'
+            for root in (first, second):
+                root.mkdir()
+                for name in ('build.zig', 'build.zig.zon', 'openapi.json'):
+                    shutil.copyfile(source / name, root / name)
+                for name in ('build', 'src', 'screen-emulator'):
+                    shutil.copytree(source / name, root / name, symlinks=True,
+                                    ignore=shutil.ignore_patterns('.zig-cache', 'zig-out'))
+
+            packages = Path(os.environ.get('ZIG_LOCAL_PKG_DIR', source / 'zig-pkg')).resolve()
+            env = dict(os.environ, ZIG_LOCAL_PKG_DIR=str(packages), VERIFY_RUI_SCREEN_HOST=os.uname().nodename)
+            command = ['zig', 'build', 'screen-emulator', '--cache-dir', batch / 'cache', '--summary', 'all']
+
+            def screen(root, expected):
+                result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=600)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                renderer = root / 'zig-out/bin/rui-verify-render'
+                request = json.dumps({'size': {'width': 46, 'height': 2}, 'text': 'first'})
+                rows = subprocess.check_output([renderer], input=request, text=True, timeout=30)
+                self.assertEqual(json.loads(rows), [expected])
+                return result.stderr
+
+            self.assertIn('(screen) success', screen(first, 'first'))
+            renderer = second / 'src/verify_render.zig'
+            renderer.write_text(renderer.read_text().replace('draft(gpa, size, req.text)', 'draft(gpa, size, "second")'))
+            self.assertIn('(screen) cached', screen(second, 'second'))
+            library = next((first / 'zig-out/lib').glob('libghostty-vt.*'))
+            self.assertTrue(filecmp.cmp(library, second / 'zig-out/lib' / library.name, shallow=False))
+
+            with (second / 'screen-emulator/build.zig').open('a') as script:
+                script.write('\ncomptime { @compileError("changed observer"); }\n')
+            changed = subprocess.run(command, cwd=second, env=env, capture_output=True, text=True, timeout=600)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn('changed observer', changed.stderr)
 
     def test_disposable_cache_only_applies_to_the_screen_build(self):
         with tempfile.TemporaryDirectory() as tmp:
