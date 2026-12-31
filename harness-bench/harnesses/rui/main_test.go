@@ -154,7 +154,10 @@ type session struct {
 func start(t *testing.T, agents int) *session {
 	t.Helper()
 	rui := ruiBinary(t)
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cert, caFile := certificate(t, dir)
 	fake := &model{directory: filepath.Join(dir, "work", "agent-1")}
 	server := httptest.NewUnstartedServer(fake)
