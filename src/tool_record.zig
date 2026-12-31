@@ -732,23 +732,63 @@ pub fn activeRow(name: []const u8) ?BuiltInRow {
     return if (std.mem.eql(u8, name, clock_record.name)) clock_row else null;
 }
 
-const stored_rows = active_rows ++ [_]BuiltInRow{
-    .{ .record = &.{ .name = built_in_tool.legacy_pr_name, .owner = .rui }, .runner = .github_pr_watch },
+const StoredTool = struct {
+    record: Record,
+    runner: Runner,
+    permission: Permission,
+
+    const Permission = enum { automatic, ask };
+
+    fn init(name: []const u8, runner: Runner, permission: Permission) StoredTool {
+        return .{
+            .record = .{ .name = name, .owner = if (runner == .provider) .provider else .rui },
+            .runner = runner,
+            .permission = permission,
+        };
+    }
+
+    fn named(name: []const u8) ?*const StoredTool {
+        for (&stored_rows) |*row| {
+            if (std.mem.eql(u8, name, row.record.name)) return row;
+        }
+        return null;
+    }
+};
+
+const stored_rows = [_]StoredTool{
+    .init("bash", .bash, .ask),
+    .init("configure_mcp_server", .core, .ask),
+    .init("curr_time", .core, .automatic),
+    .init("find_tools", .core, .automatic),
+    .init("list_mcp_servers", .core, .automatic),
+    .init("list_models", .core, .automatic),
+    .init("message_agent", .core, .automatic),
+    .init("read_image", .read_image, .ask),
+    .init("read_transcript", .core, .automatic),
+    .init("search_sessions", .core, .automatic),
+    .init("skill", .core, .automatic),
+    .init("start_agent", .core, .automatic),
+    .init("stop_action", .core, .automatic),
+    .init("timer", .timer, .ask),
+    .init("watch_github", .github_pr_watch, .ask),
+    .init("watch_github_pr", .github_pr_watch, .ask),
+    .init("web_search", .provider, .ask),
 };
 
 pub fn storedBuiltIn(digest: *const [32]u8) ?*const Record {
-    for (stored_rows) |row| {
-        const owned = row.record;
+    for (&stored_rows) |*row| {
+        const owned = &row.record;
         if (owned.owner == .rui and std.mem.eql(u8, digest, &content_string.digest(owned.name))) return owned;
     }
     return null;
 }
 
 pub fn storedRunner(name: []const u8) ?Runner {
-    for (stored_rows) |row| {
-        if (std.mem.eql(u8, name, row.record.name)) return row.runner;
-    }
-    return null;
+    return (StoredTool.named(name) orelse return null).runner;
+}
+
+pub fn storedAsksFirst(name: []const u8) ?bool {
+    return (StoredTool.named(name) orelse return null).permission == .ask;
 }
 
 pub const retired_names = [_][]const u8{ "read_action", built_in_tool.legacy_pr_name };
@@ -1010,6 +1050,31 @@ test "the clock is a core Action only when present in the frozen Rui offer" {
     try std.testing.expect(!asksFirst(&selected));
     const external: Offered = .{ .mcp = clock_record.name };
     try std.testing.expectEqual(Runner.mcp, runnerOf(&external.function(clock_record.name).?));
+}
+
+test "stored call names keep their runner and approval display even after retirement" {
+    const cases = [_]struct { name: []const u8, runner: Runner, asks: bool }{
+        .{ .name = "bash", .runner = .bash, .asks = true },
+        .{ .name = "configure_mcp_server", .runner = .core, .asks = true },
+        .{ .name = "curr_time", .runner = .core, .asks = false },
+        .{ .name = "read_image", .runner = .read_image, .asks = true },
+        .{ .name = "skill", .runner = .core, .asks = false },
+        .{ .name = "timer", .runner = .timer, .asks = true },
+        .{ .name = "watch_github_pr", .runner = .github_pr_watch, .asks = true },
+    };
+    for (cases) |case| {
+        const saved = storedBuiltIn(&content_string.digest(case.name)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.name, saved.name);
+        try std.testing.expectEqual(Owner.rui, saved.owner);
+        try std.testing.expectEqual(case.runner, storedRunner(saved.name).?);
+        try std.testing.expectEqual(case.asks, storedAsksFirst(saved.name).?);
+    }
+    try std.testing.expect(activeRow("watch_github_pr") == null);
+    try std.testing.expect(storedRunner("web_search") == .provider);
+    try std.testing.expect(storedBuiltIn(&content_string.digest("web_search")) == null);
+    try std.testing.expect(storedRunner("unknown") == null);
+    try std.testing.expect(storedAsksFirst("unknown") == null);
+    try std.testing.expect(storedBuiltIn(&content_string.digest("unknown")) == null);
 }
 
 test "every built-in runner matches its table row" {

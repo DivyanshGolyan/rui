@@ -112,6 +112,11 @@ const floor_facts = rsql.Read(.{
 
 const page_rows = 16;
 
+pub fn retainedInputSql(comptime e: []const u8, comptime floor: []const u8, comptime first_message: []const u8) []const u8 {
+    return "(" ++ e ++ ".entry_kind IN (1,2,4,5) AND (" ++ e ++ ".entry_kind IN (2,5) OR " ++ e ++ ".session_position>" ++ floor ++
+        " OR " ++ e ++ ".session_position=" ++ first_message ++ " OR " ++ firstMessageSkillSql(e, first_message) ++ "))";
+}
+
 pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []const u8) []const u8 {
     return "(" ++ e ++ ".entry_kind=4 AND EXISTS(SELECT 1 FROM conversation_entry owner WHERE owner.source_admission_id=" ++ e ++
         ".source_skill_admission_id AND owner.session_position=" ++ first_message ++ "))";

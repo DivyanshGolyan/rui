@@ -909,8 +909,7 @@ pub const ActionTool = struct {
         if (!protocol.validToolName(self.name.slice())) return error.InvalidObservation;
         if (self.server) |server| {
             if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
-            const record: tools.Record = .{ .name = self.name.slice(), .owner = .mcp, .server = server.slice() };
-            return tool_record.runnerOf(&record);
+            return .mcp;
         }
         return tool_record.storedRunner(self.name.slice()) orelse error.InvalidObservation;
     }
@@ -994,10 +993,7 @@ const ArgumentSource = struct {
 pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
     switch (try tool.runner()) {
         .bash => return request(io, scratch, sink, colour, unicode_script, workspace),
-        .core => {
-            const row = tool_record.activeRow(tool.name.slice()) orelse return error.InvalidObservation;
-            if (!tool_record.asksFirst(row.record)) return error.InvalidObservation;
-        },
+        .core => if (tool_record.storedAsksFirst(tool.name.slice()) != true) return error.InvalidObservation,
         .mcp, .read_image, .github_pr_watch, .timer, .app => {},
         .provider, .imported => return error.InvalidObservation,
     }
@@ -1142,6 +1138,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
     for ([_]Case{
         .{ .name = "bash", .arguments = "{\"description\":\"Probe\",\"cmd\":\"true\",\"stdin\":null,\"timeout_ms\":null}" },
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
+        .{ .name = "configure_mcp_server", .arguments = "{}" },
         .{ .name = "fetch_page", .server = "docs", .arguments = "{}" },
         .{ .name = "watch_github", .server = "notes", .arguments = "{}" },
         .{ .name = "list_mcp_servers", .server = "docs", .arguments = "{}" },
