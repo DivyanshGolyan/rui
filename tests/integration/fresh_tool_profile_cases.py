@@ -297,6 +297,10 @@ class ChildChoiceReplies(dict):
             return answer("choice-parent")
         if text.startswith(PEER_PREFIX):
             return answer("choice-child-ending")
+        if text in self:
+            payload = super().__getitem__(text)
+            self[text] = answer(text)
+            return payload
         assert text == "choice child", text
         return answer("choice-child")
 
@@ -306,6 +310,7 @@ def child_choice_preserves_ambiguity():
 
     def start_host(store, endpoint, *, call_ceiling):
         host, fields = start_choice_host(store, endpoint,
+                                         "--set", 'presets.modelonly={"model":"gpt-6-luna"}',
                                          "--set", 'presets.luna={"model":"gpt-6-luna","connection":"codex"}',
                                          call_ceiling=call_ceiling)
         ready.update(fields)
@@ -354,7 +359,31 @@ def child_choice_preserves_ambiguity():
             child = profile(w, child_id, allowed, allowed, "ask")
             assert child["connection"] == "codex" and child["model"] == "gpt-6-luna", child
             first_request(w, child_id, allowed)
-    print("tool profiles (sqlite): a missing model and a preset leave ambiguous model selection unseeded", flush=True)
+
+            for case, route, expected in (
+                ("override", {"preset": "modelonly", "spec": {"connection": "alpha"}}, "alpha"),
+                ("reuse", {"preset": "modelonly"}, "alpha"),
+                ("preset-only", {"preset": "luna"}, "codex"),
+                ("model-only", {"preset": "luna", "spec": {"model": "gpt-6-luna"}}, "codex"),
+                ("unserved", {"preset": "modelonly", "spec": {"connection": "missing"}}, None),
+                ("retained", {"preset": "modelonly"}, "alpha"),
+            ):
+                args = {"task": "choice child", "attached": False, **route}
+                replies[case] = fixture.sse_tool_calls(case, [("start_agent", case, json.dumps(args))])
+                before = references(w)
+                w.run("session", "send", "--store", w.store, "--session", parent, input=case)
+                finished(w, parent)
+                outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
+                           for item in request["input"] if item.get("type") == "function_call_output"}
+                created = references(w) - before
+                if expected is None:
+                    assert not created and "'missing' is not configured" in outputs[case], outputs
+                else:
+                    assert len(created) == 1, (case, outputs[case])
+                    child_id, = created
+                    assert w.inspect(child_id)["session"]["connection"] == expected, case
+                    first_request(w, child_id, allowed)
+    print("tool profiles (sqlite): only explicit connections seed later preset launches", flush=True)
 
 
 def restrictions(world, engine):
