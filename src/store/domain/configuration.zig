@@ -816,7 +816,7 @@ const selected_names = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT tool.name,ht.tool_record_id IS NOT NULL AS available,coalesce(ht.remote_name,'') AS remote_name,coalesce(ht.owner,'rui') AS owner,coalesce(ht.server,'') AS server,coalesce(ht.replay,'') AS replay,coalesce(ht.restart_limit,0) AS restart_limit,coalesce(ht.wait_ms,0) AS wait_ms,hd.digest AS description,hs.digest AS input_schema " ++
         "FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "JOIN tool_set_member member ON member.tool_set_id IN (head.tool_set_id,head.loaded_tool_set_id,?3) JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "LEFT JOIN tool_record ht ON ht.tool_record_id=(SELECT m.tool_record_id FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?3 AND t.name=tool.name) " ++
+        "LEFT JOIN tool_record ht ON ht.tool_record_id=" ++ tool_set.installedRecordSql("tool", "?3") ++ " " ++
         content_domain.Field.join("hd", "ht.description_content_id") ++ content_domain.Field.join("hs", "ht.input_schema_content_id") ++
         "WHERE s.session_ref=?1 AND " ++
         tool_set.effectiveSql(
@@ -826,7 +826,7 @@ const selected_names = rsql.Read(.{
             "(CASE WHEN " ++ select_loaded ++ " THEN 0 ELSE " ++ tool_set.modeSql("s") ++ " END)",
         ) ++ " " ++
         "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++
-        " AND (?4=0 OR NOT " ++ tool_defs.sql.privateRead("tool.owner", "tool.name") ++ ") ORDER BY tool.name",
+        " AND (ht.tool_record_id IS NOT NULL OR tool.owner='app' OR (?4=0 AND (tool.owner='mcp' OR " ++ tool_defs.sql.privateRead("tool.owner", "tool.name") ++ "))) ORDER BY tool.name",
     .Args = struct { session: []const u8, loaded: bool = false, host: u64, inheriting: bool = false },
     .Row = struct { name: Bounded(tool_defs.max_name_bytes), available: bool, remote_name: Bounded(tool_defs.max_remote_bytes), owner: tool_defs.Owner, server: Bounded(tool_defs.max_server_bytes), replay: Bounded(6), restart_limit: u64, wait_ms: u64, description: ?[32]u8, input_schema: ?[32]u8 },
     .cardinality = .each,

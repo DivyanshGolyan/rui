@@ -82,7 +82,7 @@ pub fn currentNamesSql(comptime session: []const u8, comptime head: []const u8, 
     const filter = if (loaded) " AND (" ++ loadedSql(head ++ ".loaded_tool_set_id", "tool") ++ " OR " ++ missingDiscoverySql(head ++ ".loaded_tool_set_id", host) ++ ")" else "";
     return "(SELECT @ordered @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id IN (" ++ saved ++ "," ++ defaults_set ++ ") AND " ++ effectiveSql("tool", saved, host, mode) ++ filter ++
-        " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
+        " AND NOT " ++ uninstalledSql("tool", host) ++ " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
         " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
 }
 
@@ -652,13 +652,22 @@ const retained_defaults = blk: {
     break :blk names;
 };
 
+fn sameIdentitySql(comptime current: []const u8, comptime saved: []const u8) []const u8 {
+    return current ++ ".owner=" ++ saved ++ ".owner AND " ++ current ++ ".name=" ++ saved ++ ".name AND " ++
+        current ++ ".server=" ++ saved ++ ".server AND " ++ current ++ ".remote_name=" ++ saved ++ ".remote_name";
+}
+
+pub fn installedRecordSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
+    return "(SELECT im.tool_record_id FROM tool_set_member im JOIN tool_record it ON it.tool_record_id=im.tool_record_id WHERE im.tool_set_id=" ++ host ++
+        " AND " ++ sameIdentitySql("it", record) ++ ")";
+}
+
 fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
-    return "(" ++ record ++ ".owner IN ('rui','provider') AND NOT " ++ tool_record.sql.privateRead(record ++ ".owner", record ++ ".name") ++
-        " AND " ++ record ++ ".tool_record_id NOT IN (SELECT installed.tool_record_id FROM tool_set_member installed WHERE installed.tool_set_id=" ++ host ++ "))";
+    return "(" ++ record ++ ".owner IN ('rui','provider') AND " ++ installedRecordSql(record, host) ++ " IS NULL)";
 }
 
 pub fn effectiveSql(comptime record: []const u8, comptime saved: []const u8, comptime host: []const u8, comptime mode: []const u8) []const u8 {
-    return "((member.tool_set_id=" ++ saved ++ " AND NOT " ++ uninstalledSql(record, host) ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(&retained_defaults) ++ ")) OR " ++
+    return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(&retained_defaults) ++ ")) OR " ++
         "(member.tool_set_id=" ++ host ++ " AND " ++ mode ++ "=1 AND " ++ record ++ ".owner IN ('rui','provider') AND " ++ record ++ ".name IN " ++ productNames(defaults.unconditional_tools) ++ " AND " ++ absentSql(record, saved) ++ "))";
 }
 

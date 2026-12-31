@@ -70,9 +70,9 @@ test "a paused served name stays served but is not admitted until resumed" {
 test "Store target SQLite tail failure closes statements and releases the heap limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const empty_tool_set: tool_defs.HostToolSet = .{ .records = &.{}, .digests = &.{} };
+    const malformed: tool_defs.HostToolSet = .{ .records = &.{}, .digests = &.{@splat(0)} };
     var refused: Store = undefined;
-    try std.testing.expectError(error.InvalidHostToolSet, testingStoreToolSet(&refused, &tmp, std.testing.io, &empty_tool_set));
+    try std.testing.expectError(error.InvalidHostToolSet, testingStoreToolSet(&refused, &tmp, std.testing.io, &malformed));
     try std.testing.expectEqual(@as(i64, 0), c.sqlite3_hard_heap_limit64(-1));
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);

@@ -469,7 +469,7 @@ fn expectFrozenDescription(storage: *Store, binding: AttemptBinding, name: []con
     var tool: historical_domain.HistoricalTool = .{};
     while (try view.nextTool(&tool)) {
         if (!std.mem.eql(u8, tool.name.slice(), name)) continue;
-        var bytes: [128]u8 = undefined;
+        var bytes: [1024]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         try shared_fixtures.readTestingContent(&view, tool.description, &out);
         return std.testing.expectEqualStrings(description, out.buffered());
@@ -569,23 +569,84 @@ test "Host installation makes the rest of a grant usable when its loaded discove
     }.run);
 }
 
-test "Host installation offers an external tool directly without discovery and keeps its server identity" {
+test "Host installation refreshes a saved built-in description without losing its loaded limit or changing prior calls" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            var external: tool_record.Record = .{ .name = "lookup", .owner = .mcp, .server = "docs", .input_schema = "{}" };
-            const host: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
-            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
-            defer storage.close() catch unreachable;
-            const session = try configureMembership(&storage, &.{"lookup"}, null);
-            const first = try admitMessage(&storage, &tmp, "requested", session.slice());
-            try expectFrozenToolNames(&storage, first, &.{"lookup"});
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+            var prior = try opening.hostSummary(&tool_record.built_in_tool_set);
+            const index = tool_record.built_in_tool_set.find("find_tools").?;
+            prior.records[index].description = "Earlier discovery.";
+            prior.digests[index] = tool_record.recordDigest(&prior.records[index]);
+            const catalog: tool_record.HostToolSet = .{ .records = prior.records[0..prior.bundled], .digests = prior.digests[0..prior.bundled] };
+            const digest = tool_set_domain.toolSetDigest(&catalog);
+            _ = try opening.persist(&storage, .{ .offered = &catalog, .digest = &digest, .point = true }, &prior);
+            const session = try configureMembership(&storage, &.{ "bash", "find_tools" }, &.{"find_tools"});
+            const first = try admitMessage(&storage, &tmp, "before-upgrade", session.slice());
+            try expectFrozenDescription(&storage, first, "find_tools", "Earlier discovery.");
             try settleItemsForTesting(&storage, &tmp, first, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
-            external.server = "other";
-            try opening.saveHostToolSet(&storage, &.{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} });
-            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "other-server", session.slice()), &.{});
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            try expectOfferStale(&storage, session.slice(), true);
+            const next = try admitMessage(&storage, &tmp, "after-upgrade", session.slice());
+            try expectFrozenToolNames(&storage, next, &.{"find_tools"});
+            try expectFrozenDescription(&storage, next, "find_tools", tool_record.find_tools_description);
+            const historical = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id " ++
+                "JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id " ++
+                "WHERE o.operation_id=?1 AND t.name='find_tools' AND c.digest=?2", .{ first.operation_id, store_testing.Blob{ .bytes = &protocol.contentDigest("Earlier discovery.") } });
+            try std.testing.expectEqual(@as(u64, 1), historical);
+        }
+    }.run);
+}
+
+test "Host installation offers a refreshed MCP schema only for the same server and remote name, including when granting a child tools" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const Change = enum { schema, server, remote };
+            for (std.enums.values(Change)) |change| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                const name = "docs__lookup";
+                var external: tool_record.Record = .{ .name = name, .owner = .mcp, .server = "docs", .input_schema = "{}" };
+                const host: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+                defer storage.close() catch unreachable;
+                const session = try configureMembership(&storage, &.{name}, null);
+                const first = try admitMessage(&storage, &tmp, "requested", session.slice());
+                try expectFrozenToolNames(&storage, first, &.{name});
+                try settleItemsForTesting(&storage, &tmp, first, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+                external.description = "New lookup.";
+                external.input_schema = "{\"type\":\"object\"}";
+                switch (change) {
+                    .schema => {},
+                    .server => external.server = "other",
+                    .remote => external.remote_name = "lookup",
+                }
+                try opening.saveHostToolSet(&storage, &.{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} });
+                const expected: []const []const u8 = if (change == .schema) &.{name} else &.{};
+                try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "after-refresh", session.slice()), expected);
+                for ([_]bool{ false, true }) |explicit| {
+                    var buffer: [128]u8 = undefined;
+                    const key = if (explicit) "explicit-refresh" else "inherited-refresh";
+                    const child = try configureChild(&storage, key, session.slice(), if (explicit) &.{name} else null, &buffer);
+                    if (explicit and change != .schema) {
+                        try std.testing.expect(child == .rejected);
+                        try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, child.rejected);
+                        continue;
+                    }
+                    try std.testing.expect(child == .accepted);
+                    const call = try admitMessage(&storage, &tmp, if (explicit) "explicit-call" else "inherited-call", child.accepted);
+                    try expectFrozenToolNames(&storage, call, expected);
+                    if (change == .schema) try expectFrozenDescription(&storage, call, name, "New lookup.");
+                }
+            }
         }
     }.run);
 }
