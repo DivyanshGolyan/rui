@@ -1,5 +1,6 @@
 const change_ring = @import("../../change_ring.zig");
 const rsql = @import("../rsql.zig");
+const rules = @import("../rules/rule.zig");
 const content = @import("content.zig");
 
 fn projectedSql(comptime session: []const u8) []const u8 {
@@ -31,4 +32,5 @@ pub fn project(comptime projection_base: []const u8) type {
 }
 
 pub const entry_consistent_sql = "(e.entry_kind=5 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM context_capture capture " ++
-    "WHERE capture.session_ref=e.session_ref AND capture.sequence=e.source_capture_sequence AND capture.kind='agents_md' AND capture.content_id=e.content_id)) OR ";
+    "WHERE capture.session_ref=e.session_ref AND capture.sequence=e.source_capture_sequence AND capture.content_id=e.content_id AND " ++
+    rules.render(@import("../rules/capture.zig").guidance("capture")) ++ ")) OR ";

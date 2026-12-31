@@ -11,6 +11,7 @@ const turn_policy = @import("../turn_policy.zig");
 const history_import = @import("../history_import_limits.zig");
 const session_state = @import("../session_state.zig");
 const r = @import("rules/rule.zig");
+const capture = @import("rules/capture.zig");
 
 pub const Dialect = enum { sqlite, mysql };
 
@@ -46,7 +47,7 @@ pub inline fn resolutionIs(comptime column: []const u8, comptime resolution: tur
     return column ++ "='" ++ @tagName(resolution) ++ "'";
 }
 
-pub const Octets = struct { min: u32 = 0, max: u32 };
+pub const Octets = struct { min: u32 = 0, max: u32, mysql_varbinary: bool = false };
 
 pub const Range = struct { min: i64, max: ?i64 = null };
 
@@ -465,9 +466,8 @@ const written_tables = blk: {
             .name = "session_origin",
             .columns = &.{
                 .{ .name = "birth_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "created_seq", .type = .int, .range = .{ .min = 1 } },
                 workspace_column,
-                .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
+                .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32, .mysql_varbinary = true } } },
                 .{ .name = "workspace_key", .type = .int, .range = .{ .min = 1 } },
             },
             .primary_key = &.{"birth_id"},
@@ -901,7 +901,7 @@ const written_tables = blk: {
                 .{ .name = "position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 64 } }, .nullable = true, .charset = "a-z0-9-" },
                 .{ .name = "directory", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = 4096 } }, .nullable = true },
-                .{ .name = "directory_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } }, .nullable = true },
+                .{ .name = "directory_digest", .type = .{ .bytes = .{ .min = 32, .max = 32, .mysql_varbinary = true } }, .nullable = true },
                 .{ .name = "content_id", .type = .int },
             },
             .primary_key = &.{ "session_ref", "sequence" },
@@ -912,7 +912,7 @@ const written_tables = blk: {
                 references("content_id", "content", content_reference),
             },
             .checks = &.{
-                r.of("(kind='skill' AND admission_id IS NOT NULL AND position IS NOT NULL AND name IS NOT NULL AND directory IS NULL AND directory_digest IS NULL) OR (kind='agents_md' AND admission_id IS NULL AND position IS NULL AND name IS NULL AND directory IS NOT NULL AND directory_digest IS NOT NULL)", .{}),
+                r.of("({skill}) OR ({guidance})", .{ .skill = capture.skill(""), .guidance = capture.guidance("") }),
             },
             .without_rowid = true,
         },
@@ -1424,7 +1424,6 @@ const written_indexes = [_]Index{
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
     .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" } },
-    .{ .name = "session_workspace_list", .table = "session_origin", .columns = &.{ "workspace_digest", "created_seq" } },
     .{ .name = "session_creator", .table = "session", .columns = &.{ "creator_ref", "session_ref" } },
     .{ .name = "session_tab", .table = "session", .columns = &.{ "archive_seq", "created_seq" } },
     .{ .name = "turn_open", .table = "turn", .columns = &.{ "outcome_at", "session_ref", "turn_id" } },
@@ -1434,7 +1433,6 @@ const written_indexes = [_]Index{
     .{ .name = "admission_pending", .table = "admission", .columns = &.{ "turn_id", "admission_id" } },
     .{ .name = "admission_session_id", .table = "admission", .columns = &.{ "session_ref", "admission_id", "source_kind" } },
     .{ .name = "admission_position", .table = "admission", .columns = &.{ "session_ref", "admission_position" } },
-    .{ .name = "context_capture_directory", .table = "context_capture", .columns = &.{ "session_ref", "directory_digest" } },
     .{ .name = "command_target_order", .table = "command", .columns = &.{ "target", "kind", "command_seq" } },
     .{ .name = "command_action", .table = "command", .columns = &.{"action_id"} },
     .{ .name = "session_revision_instructions", .table = "session_revision", .columns = &.{ "session_ref", "instructions_content_id" } },

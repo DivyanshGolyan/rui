@@ -857,7 +857,7 @@ fn mysqlColumnType(comptime all: []const Table, comptime all_indexes: []const In
             .bytes => |bound| .{ bound, false },
         };
         const exact = catalog.exactText(table, column);
-        if (octets) |bounds| return .{ .type = if (keyed or (exact and bounds.max <= 4096)) .{
+        if (octets) |bounds| return .{ .type = if (keyed or bounds.mysql_varbinary or (exact and bounds.max <= 4096)) .{
             .name = std.fmt.comptimePrint("VARBINARY({d})", .{bounds.max}),
             .key_bytes = bounds.max,
         } else .{

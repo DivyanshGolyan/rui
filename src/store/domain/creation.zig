@@ -46,7 +46,6 @@ pub const Capture = struct {
     content_id: u64,
     bytes: u64 = 0,
 
-    /// MySQL: an index cannot hold a value of up to 4 KiB.
     pub fn directoryDigest(directory: []const u8) [32]u8 {
         return @import("../../content_string.zig").digest(directory);
     }

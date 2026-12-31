@@ -1983,7 +1983,7 @@ test "store.mysql live admission checks column defaults and the index plan domai
         try Alter.refuses(name, &tmp, key.table, "RENAME INDEX " ++ key.column ++ " TO renamed_probe", "RENAME INDEX renamed_probe TO " ++ key.column, &epoch);
     }
     try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
-    try Alter.refuses(name, &tmp, "session_origin", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
+    try Alter.refuses(name, &tmp, "conversation_entry", "DROP INDEX conversation_entry_activity_assistant, ADD INDEX conversation_entry_activity_assistant(session_ref(1),entry_kind,session_position)", "DROP INDEX conversation_entry_activity_assistant, ADD INDEX conversation_entry_activity_assistant(session_ref,entry_kind,session_position)", &epoch);
 
     try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired SET DEFAULT 1", "ALTER COLUMN retired SET DEFAULT 0", &epoch);
     try Alter.refuses(name, &tmp, "session_child", "ALTER COLUMN retired DROP DEFAULT", "ALTER COLUMN retired SET DEFAULT 0", &epoch);

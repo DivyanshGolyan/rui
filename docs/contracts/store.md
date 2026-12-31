@@ -63,6 +63,10 @@ Migration choices a reader of the step text cannot recover:
 - Step 188 drops `session_state.open_action_count`, `model_call.response_id`, `context_capture.recorded_at`, `model_output_item.replay_omits_reasoning_text`, `model_output_item.part_count` and the `turn_outcome_unpositioned` index. Nothing shipped read them; `session_state.detail` holds the open-action count and `conversation_entry` keeps its own copies of the two item facts.
 - Step 189 copies the server task handle on `action_operation` into one versioned JSON column, `task`, and the replay facts `missing_settings`, `decision`, `pinned`, `selection` and `selection_position` on `command` into `reply`. Divyansh allowed that one new column on `command` on 2026-12-26. The old columns stay, unread and unwritten, until a later release drops them; the CHECKs that required them go.
 - Step 190 drops the columns steps 187 and 189 copied into `turn.outcome_report`, `model_call.refusal_report`, `command.reply` and `action_operation.task`, and the Session settings that the head `session_revision` row holds.
+- Step 202 drops `session_workspace_list`, `context_capture_directory` and the second copy of `created_seq` in `session_origin`.
+  Only the retired scoped list and live capture lookup needed those indexes. MySQL keeps both digests as `VARBINARY(32)` even without the indexes.
+  Creation replay checks the saved path against its digest and bounds its original key by the Session's publication sequence.
+  History reads check the same directory and skill fields that a strict Store requires of each capture.
 
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
 Provider labels and codec names are open by design (Divyansh, 2026-10-31 provider-plugin design).

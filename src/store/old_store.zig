@@ -781,7 +781,7 @@ test "schema 200 moves the exact Workspace with its birth when publication order
             const observed = try storage.inspectSessionForTesting("brhkcj");
             try std.testing.expect(observed.found);
             try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin", .{}));
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin WHERE birth_id=42 AND created_seq=2 AND workspace='/old/absent' AND workspace_digest=X'b6de231139ab33a154fc246d3ee185909ace64f828391fff0b565c37fa9ecc74' AND workspace_key=2", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin o JOIN session s ON s.birth_id=o.birth_id WHERE o.birth_id=42 AND s.created_seq=2 AND o.workspace='/old/absent' AND workspace_digest=X'b6de231139ab33a154fc246d3ee185909ace64f828391fff0b565c37fa9ecc74' AND workspace_key=2", .{}));
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_origin WHERE workspace='/home/user/rui-pr6d' AND workspace_key=1", .{}));
         }
     }.run);

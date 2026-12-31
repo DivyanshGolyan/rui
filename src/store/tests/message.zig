@@ -1543,7 +1543,7 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{configured_session.slice()}));
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{message_session.slice()}));
                 try std.testing.expect(configured_receipt.workspace == null and submitted_receipt.workspace == null);
-                try store_testing.exec(&storage, "INSERT INTO session_origin(birth_id,created_seq,workspace,workspace_digest,workspace_key) SELECT birth_id,created_seq,'/home/user/rui-pr6d',X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1 FROM session WHERE session_ref IN (?1,?2)", .{ configured_session.slice(), message_session.slice() });
+                try store_testing.exec(&storage, "INSERT INTO session_origin(birth_id,workspace,workspace_digest,workspace_key) SELECT birth_id,'/home/user/rui-pr6d',X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1 FROM session WHERE session_ref IN (?1,?2)", .{ configured_session.slice(), message_session.slice() });
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{configured_session.slice()});
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{message_session.slice()});
                 try store_testing.exec(&storage, "UPDATE command SET created=0 WHERE command_key=?1", .{message.key.slice()});
@@ -1565,6 +1565,12 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try std.testing.expectEqualStrings("/home/user/rui-pr6d", configured_receipt.workspace.?.slice());
                 try std.testing.expectEqualStrings("/home/user/rui-pr6d", submitted_receipt.workspace.?.slice());
                 try std.testing.expectEqual(@as(?u64, expected), submitted.accepted.configuration.?.compaction_trigger);
+
+                try store_testing.exec(&storage, "UPDATE session_origin SET workspace='/different' WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{configured_session.slice()});
+                try store_testing.exec(&storage, "UPDATE session_origin SET workspace_key=99 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{message_session.slice()});
+                try std.testing.expect((try storage.configureInto(&create, &configured_receipt, .{})) == .session_damaged);
+                try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &submitted_receipt, .{}) == .session_damaged);
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);

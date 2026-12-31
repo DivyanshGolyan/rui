@@ -3119,6 +3119,20 @@ test "Activity reports missing publication payloads in a migrated Store" {
                 }
                 try store_testing.exec(&storage, "UPDATE " ++ table ++ " SET " ++ column ++ "=?1 WHERE " ++ predicate, .{saved});
             }
+            const captures: protocol.ActivityPage = .{ .session = session, .view = .raw, .kinds = .initMany(&.{ .agents_md, .skill }) };
+            try std.testing.expectEqual(2, (try store_core.activityPageForTesting(&storage, captures)).count);
+            inline for (.{
+                .{ "directory=NULL", "directory='/payload'", "agents_md" },
+                .{ "directory_digest=NULL", "directory_digest=X'd12b92ae514e95f3a974bd3ad373ee223b97e74c59279a3965607eb44c1da7c4'", "agents_md" },
+                .{ "directory='/unexpected'", "directory=NULL", "skill" },
+            }) |change| {
+                const damage, const restore, const kind = change;
+                try store_testing.exec(&storage, "UPDATE context_capture SET " ++ damage ++ " WHERE kind='" ++ kind ++ "'", .{});
+                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, captures));
+                try std.testing.expect(!storage.isFenced());
+                try store_testing.exec(&storage, "UPDATE context_capture SET " ++ restore ++ " WHERE kind='" ++ kind ++ "'", .{});
+                try std.testing.expectEqual(2, (try store_core.activityPageForTesting(&storage, captures)).count);
+            }
         }
     }.run);
 }
