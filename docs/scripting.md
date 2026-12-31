@@ -21,28 +21,34 @@ Manual source and release installers remain install-only.
 ## Start a Session
 
 One-shot commands never start a Host or sign in.
-Start the Host first:
+Use a connection you have already signed in to and a model it serves.
+The following example uses ChatGPT and `jq`.
+Start the Host for your Store, then ask a question without tools.
 
 ```sh
 STORE="$HOME/.local/share/rui/store"
 rui host start --store "$STORE"
-RECEIPT=$(printf '%s' 'Investigate the failing test' | rui session start --store "$STORE" \
-	--workspace "$PWD" --connection chatgpt --model gpt-6-luna --permission-mode ask)
+RECEIPT=$(printf '%s' 'What can cause a test to time out?' | rui session start --store "$STORE" \
+	--connection chatgpt --model gpt-6-luna --tools none --permission-mode ask)
 SESSION=$(printf '%s' "$RECEIPT" | jq -r .context.session)
 HANDLE=$(printf '%s' "$RECEIPT" | jq -r .context.key)
 ```
 
 `session start` creates the Session and admits its first Message in one transaction.
 The JSON receipt confirms admission, not a finished answer.
-Its start-only `configuration` member reports the resolved provider, model and effective reasoning effort.
+Its start-only `configuration` member reports the resolved connection, model and effective reasoning effort.
 `configuration.effort_source` is `flag` when `--reasoning-effort` was given, `saved` when a compatible saved override was selected, or `model_default` otherwise.
 Without a compatible saved override, the client prefers its product effort, then the model's lowest catalog effort, or null when the listed model has no efforts.
 An unlisted model keeps a saved effort or the product effort; any explicit effort word is passed through for the provider to accept or refuse.
 Rui offers `persistent` for `gpt-6.3-astra` on `openai`, `codex`, and `chatgpt`. Other models return `unsupported_reasoning_effort`.
-New Persistent Sessions use a local clock. Each Turn has a 24-hour reasoning budget. Compaction and retries keep the same deadline.
+New Persistent Sessions require a local clock.
+Each Turn has a 24-hour reasoning budget.
+Compaction and retries keep the same deadline.
 Select `persistent` when creating the Session. Switching to or from it returns `effort_requires_new_session`, even before the first Message. Other efforts remain adjustable.
 An ID is exactly six random lowercase Crockford base32 characters (`0123456789abcdefghjkmnpqrstvwxyz`), such as `k7m2qx`.
-For an ordinary new Session, omitted creation settings come from the current directory and your saved defaults.
+Omit `--tools` for the available defaults, or name the tools the Session can use.
+`--tools none` keeps that choice empty across refreshes and Host restarts.
+The Session has no working directory and receives none of the caller's environment.
 
 ### Create an attached Session
 
@@ -53,29 +59,29 @@ printf '%s' 'Suggest three explanations for a timeout' | rui session start --sto
 	--parent "$SESSION" --connection chatgpt --model gpt-6-luna --tools none --permission-mode ask
 ```
 
-Choose the child's model and connection independently of the parent.
-Omit `--workspace` for a child.
-It still uses the parent's Workspace and saved Bash environment.
-The parent bounds the child's tools and permission mode at creation.
-A parent in `ask` mode cannot create a child with `bypass`.
-Later edits cannot exceed the child's initial grant.
+Choose the child's model and connection or use the usual creation defaults.
+The parent limits what the child can use at creation.
+For example, the Session above cannot give a child `shell` or allow it to bypass approval.
+The child can later narrow or restore its tools and permission mode within its initial grant.
+Changing the parent does not change that limit.
 
 `session start` admits the first Message in the same transaction.
-The receipt includes `configuration.parent` and reports `configuration.connection` as null for an attached Session.
-Use `rui session inspect` to read the child's connection.
+Its receipt includes both `configuration.connection` and `configuration.parent`.
 `session configure --parent` creates the child without a Message.
 You cannot add a parent to an existing Session.
 
 ## Send Messages and read results
 
+Check the first request with the `HANDLE` saved at startup.
+Once the work completes, read the answer and send a follow-up.
+
 ```sh
-printf '%s' 'Also check the error path' | rui session send --store "$STORE" --session "$SESSION"
-rui request inspect SAVED_HANDLE
-rui request read-result SAVED_HANDLE
+rui request inspect "$HANDLE"
+rui request read-result "$HANDLE"
+printf '%s' 'How can I tell those causes apart?' | rui session send --store "$STORE" --session "$SESSION"
 ```
 
 `session start` and `session send` return the handle in `.context.key` and announce it on stderr.
-Use it in place of `SAVED_HANDLE`.
 Both commands return once Rui admits the Message, not when the work finishes.
 
 - `request inspect` reports the Message's current state once.
@@ -87,7 +93,7 @@ If you lose the output of `session start`, recover its original handle to get th
 Do not start again with a new key.
 
 The conversation shows commentary and the final answer as separate assistant messages, in the provider's stream order around tool calls.
-For a completed Message, `request read-result` returns only the final answer; a skill refusal or catalog reload instead returns its saved diagnostic or acknowledgement.
+For a completed Message, `request read-result` returns only the final answer.
 For responses whose messages have no phase, it returns the last assistant message.
 
 ### Addressing
@@ -100,10 +106,10 @@ Random IDs are not authorization.
 
 ### Message text and instructions
 
-Message text comes only from stdin.
+By default, `session start` and `session send` read the Message from stdin.
 Rui keeps the exact UTF-8 bytes, including NULs and trailing newlines.
-To send a file, redirect it.
-There is no `--text` option, inline text operand or file-valued instructions option.
+To send a file, redirect it or pass `--text-file FILE`.
+See `rui session send --help` for combining `--text`, `--text-file` and `--image` in order.
 
 Set instructions separately:
 
@@ -123,16 +129,30 @@ Preset creation is not available on `session start`.
 
 ## Approve Actions
 
-Read `actionable_permissions` in `rui session inspect` for the Session that proposed the Action.
+To try a shell command, start a separate Session with `shell` enabled.
+Set `PROJECT` to an absolute path on the Host and use a connection and model you have configured.
+
+```sh
+PROJECT=/work/api
+RECEIPT=$(printf 'Open a shell in %s, then run pwd in that shell.' "$PROJECT" | \
+	rui session start --store "$STORE" --connection chatgpt --model gpt-6-luna \
+	--tools shell --permission-mode ask)
+SESSION=$(printf '%s' "$RECEIPT" | jq -r .context.session)
+rui session inspect --store "$STORE" --session "$SESSION"
+```
+
+The model must first request `open` and wait for its result.
+The later `run` must name the returned shell ID.
+Each request needs a separate decision.
 Use `.actionable_permissions[0].action` in place of `ACTION_ID`.
-If the list is empty, there is no decision to make.
+If the list is empty, there is no decision to make yet.
 Inspect the Action before deciding.
 
 ```sh
 rui action inspect --store "$STORE" --session "$SESSION" --action ACTION_ID
 ```
 
-After you review the command, allow it once:
+After you review the arguments, use this command to allow the Action once.
 
 ```sh
 rui action allow --store "$STORE" --session "$SESSION" --action ACTION_ID
@@ -141,6 +161,7 @@ rui action allow --store "$STORE" --session "$SESSION" --action ACTION_ID
 To reject it, run `rui action deny` with the same options.
 A decision on a later Action returns `action_not_pending`, even if you can see its proposal.
 After an approval, the next decision waits for [handoff or settlement](contracts/execution.md#authorizing-exact-actions).
+Inspect the Session again for the next Action ID.
 If a tool or permission edit returns `tool_configuration_busy`, check the Session again before retrying.
 Rui did not queue the edit.
 
@@ -164,21 +185,18 @@ Rui delivers background results to the Session automatically, so the agent can w
 
 If a command loses its reply or exits nonzero, Rui may still have accepted the work.
 To check, run `rui request inspect HANDLE`.
-To resend the same saved request, run `rui request recover HANDLE`.
+Use `rui request recover HANDLE` only to recover the same compatible request with its original key.
+After a wire change, `request inspect` can still check the original key, but Rui refuses to submit an incompatible capture.
+An unknown outcome does not mean the request failed.
 Do not submit a new Message to find out whether the first one arrived.
 
 ## Agents calling Rui
 
-Agents use the same commands from their Bash tool.
-Bash runs in the environment of the terminal that last sent the Session a Message, so a tool you install or a venv you activate is found by the agent's next command after your next Message.
-The `rui` installation that runs the Host comes first on `PATH`.
-A Message another agent sends with `message_agent` never replaces your environment. One it sends from its Bash with `rui session send` comes from a plain caller, so it replaces the environment like any other send.
-Rui keeps the environment only in the Host's memory, never in the Store or request records, and never passes on variables whose names start with `RUI_`.
-An ordinary recovered request carries the environment of the terminal that recovers it; an attached creation inherits its parent's saved environment when it is first admitted.
-
-An environment over 64 KiB is refused before anything is sent, naming its largest variables; recover the request from a shell with a smaller one.
-After a Host restart, or when the Host has dropped a long-unused Session's environment, Bash gets the system's own command directories (on macOS, those listed in `/etc/paths` and `/etc/paths.d`, such as Homebrew's) and the Host's `HOME` until a Message arrives.
-Bash never gets the Host's own environment, such as credentials.
+An agent can use these commands when its Session allows the Host's `shell` tool.
+Ask it to [open a shell](using-rui.md#open-a-shell) in an explicit directory first.
+Each `run` uses a fresh Bash process with a Host-supplied search path.
+Sending another Message or changing terminals leaves the shell settings alone.
+To use a virtual environment, invoke its executable by path or activate it in the same command.
 
 Each model request tells the agent its own bare ID.
 Bash receives that ID as `RUI_ADDRESS`, its Store as `RUI_STORE`, and private authority for `rui action publish`.
@@ -191,7 +209,7 @@ A Label is display text: it never addresses a Session or reaches the model.
 
 ### Publish progress from Bash
 
-A script running inside the Bash tool can send progress to its Session by piping UTF-8 text into `rui action publish`.
+A script running under `shell` can send progress to its Session by piping UTF-8 text into `rui action publish`.
 The command takes up to 16 KiB of text per value and uses the Action's sender credentials from the Bash environment.
 
 ```sh
@@ -208,12 +226,12 @@ Ordinary Bash stdout and stderr are captured for the final result.
 
 `rui session list` reports each unarchived Session's Label, archive state, work state and when that began, who sent its first Message, and when a person or script last wrote to it.
 Use `--archived` for archived Sessions or `--include-archived` for both.
-`--all` still selects every Workspace.
+The listing covers the selected Store regardless of where you run the command.
 
 To find Sessions created by the current Session, including standalone Sessions and archived Sessions:
 
 ```sh
-rui session list --store "$RUI_STORE" --all --include-archived |
+rui session list --store "$RUI_STORE" --include-archived |
   jq --arg creator "$RUI_ADDRESS" '.sessions[] | select(.creator == $creator) | {reference, creator, parent, archive_state, work}'
 ```
 
@@ -228,8 +246,8 @@ To watch many Sessions:
    `delta` says `not_modified` (keep your rows), `changed` (replace the rows returned and remove any whose `archive_state` no longer matches your filter) or `full` (a complete listing).
    Every reply carries the next `since`.
 
-Keep the same Workspace and archive filters when you reuse the token.
-When you change either filter, discard the old rows and token and start a fresh listing.
+Keep the same Store and archive filter when you reuse the token.
+If you change either, discard the old rows and token and start a fresh listing.
 The token is opaque and does not survive a Host restart.
 A retry falling due changes no row, so compare `due_at_ms` with the clock yourself.
 To watch one Session, use `rui session inspect --session ID` rather than a listing.
@@ -252,18 +270,13 @@ A new Message to an archived Session also restores it in the admission transacti
 Messages during archive settlement reject as `session_archiving`.
 Exact Session reads remain available in every archive state.
 
-## Invoke and reload skills
+## Update older scripts
 
-```sh
-printf 'Use /NAME on the failing test\n' | rui session send --store "$STORE" --session "$SESSION"
-rui session configure --store "$STORE" --session "$SESSION" --reload-skills
-```
+Remove `--workspace` from creation commands and `--all` from `rui session list`.
+The `--all` option still applies to `rui session stop` and `rui host restart`.
+Remove `--reload-skills` and send any instructions explicitly.
+A `/NAME` in Message text stays text.
+You can still inspect the original outcomes of older skill requests.
 
-Each `/NAME` word in a Message's text that names a skill in the receiving Session's catalog invokes it, once, in the order the text names them; other `/words` stay text.
-The Message keeps its text as sent, and the model reads each skill's complete current UTF-8 `SKILL.md` plus its absolute path, read at send, as its own input right after it.
-Reload is an idle-safe mutation: it rescans repository and Host-home `.agents/skills`, appends only catalog changes and returns `answer.skills` as `reloaded` or `unchanged` without scheduling model work.
-Do not mix reload with configuration settings or a preset.
-Both operations use normal capture keys and `request recover`; replay preserves the original captured result even after files change or disappear.
-`request read-result` reads the saved reload acknowledgement or typed skill refusal diagnostic, and never reopens the skill file.
-Catalog metadata tracks name, description and winning path only; body-only edits are read by the next fresh invocation without a catalog change.
-Explicit `--tools` restrictions remain authoritative; skills grant no tools or permissions and run no scripts on load.
+If a script selected `bash`, check that the Host offers `shell` and grant it explicitly.
+The model must open a shell before it can run commands.

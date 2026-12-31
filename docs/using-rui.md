@@ -1,7 +1,8 @@
 # Using the terminal conversation
 
-This page covers the interactive `rui` client: its commands, input, screen, Sessions, models and context compaction.
-For a first conversation, see Start a conversation.
+Run `rui` from any directory.
+Your selected Store holds your Sessions, so you can reopen a conversation from another directory.
+For command-line work, [open a shell](#open-a-shell).
 
 ## Sign in
 
@@ -46,7 +47,7 @@ The page lists every shortcut, with the shortcuts that work on one screen under 
 
 ## Commands
 
-At the chat prompt, type `/` to see available commands and skills.
+At the chat prompt, type `/` to see built-in commands.
 Use `/requests` and the failed-send details to recover a submission.
 
 Click a tool heading to see its saved output, including any exit code.
@@ -81,7 +82,10 @@ Read while recording. `status` reports the location, bytes used, limit, record c
 
 Group HTTP records by `participant` and `attempt`. These random numbers carry no Session or Store identity. `host_queue` measures the wait from parsed ingress to handler preparation. `host_handler` includes `host_store`, which measures synchronous Store queue calls, including waiting and batching. A long client wait alone cannot identify the cause. Use `start_ns` only within a participant. Host durations have no client start timestamp.
 
-`task_wait` runs through worker completion, `task_receipt` measures the delay to join and `task_apply` covers applying a result. `input_to_write` starts at the first coalesced input that requests a redraw and ends at the first successful output write after drawing. `skills_to_write` starts at the skills request. The terminal may display those bytes later. The last in-memory batch can be lost on abrupt exit.
+`task_wait` runs through worker completion, `task_receipt` measures the delay to join and `task_apply` covers applying a result.
+`input_to_write` starts at the first coalesced input that requests a redraw and ends at the first successful output write after drawing.
+The terminal may display those bytes later.
+The last in-memory batch can be lost on abrupt exit.
 
 When switching chats, the first write may show “Input ignored while opening chat.” Look for these timings within the same participant:
 
@@ -126,12 +130,33 @@ Click a conversation’s Session footer line to open the info panel above the in
 Use `rui session inspect` or TypeScript Session status to read allowed and loaded names; `rui session inspect --profile full` also reports each model operation’s frozen `offered_tools`.
 Use `rui session configure --session ID --connection NAME` to move a chat to another connection, even one that uses a different API format. A Session with a client clock for persistent reasoning needs a connection that supports the same clock.
 While an original submission is held unresolved or rejected, the footer’s **details** control opens its separate repair and identity page, not chat info.
-An environment-too-large notice also has clickable **details**.
+
+## Open a shell
+
+When the Host offers `shell` and the Session allows it, give the agent an absolute path on the Host.
+Replace `/work/api` in this request with your project directory.
+
+> Open a shell in `/work/api`. Read any guidance it returns, then run `pwd` in that shell.
+
+The model first calls `shell` with `{"operation":"open","directory":"/work/api"}`.
+It waits for the shell ID and uses that ID for `run`.
+Opening a shell or changing its directory with `configure` can return `AGENTS.md` guidance.
+Rui does not scan commands for paths or fetch guidance when you send a Message.
+
+Each `run` starts a fresh Bash process in the configured directory.
+A `cd` or `export` affects only that command.
+Ask the agent to use `configure` to change the starting directory for later commands, or `close` to release the shell.
+Commands on one ID run in order.
+Separate shells can run at the same time.
+Rui rejects IDs from closed shells, other Sessions and earlier Host runs.
+Ask the agent to open a new shell before continuing.
 
 ## Approve Bash commands
 
-By default, Bash runs without asking (`bypass`).
-To review each command first, click the Session footer line to open chat info, select **Permissions**, press Enter and choose **ask first** before your first request in each new Session.
+Shell commands run with the Host user's privileges.
+New terminal Sessions default to `bypass` unless you chose another permission mode.
+To review shell setup and commands, click the Session footer to open chat info before sending your first request.
+Select **Permissions**, press Enter and choose **ask first**.
 
 Review the proposed action and choose **Allow once** or **Deny**.
 If you were drafting when the request arrived, press Esc to show the choice.
@@ -150,7 +175,7 @@ Rui delivers the final result to the agent as new input and can wake an idle Ses
 The agent can end its turn while the command runs and receive the result later.
 
 Bash has a separate execution deadline, set by `tools.bash.timeoutMs` (five minutes by default).
-For a command that needs longer, ask the agent to set `timeout_ms` on the Bash call.
+For a command that needs longer, ask the agent to set `timeout_ms` on the `run` operation.
 The budget starts when the process starts and includes time the command spends waiting inside the shell.
 Output and backgrounding leave the original deadline in effect.
 At expiry, Rui terminates the process group.
@@ -170,7 +195,7 @@ Sending a message discards the set-aside text.
 Arrow keys never scroll the chat; use PgUp, PgDn or Shift+↑/↓ for that.
 Ctrl-N starts a new chat from the overview or from an open chat.
 Messages from other Sessions never come back this way.
-When a command or skill row is highlighted above a nonempty draft, Tab accepts that drawn row through the same path as Enter.
+When a command is highlighted above a nonempty draft, Tab accepts that drawn row through the same path as Enter.
 A complete command can run immediately; a command that needs an argument fills its name and a space.
 Otherwise Tab moves focus through the footer.
 For input longer than 64 KiB, redirect a file into `rui session send --session ID < FILE`.
@@ -227,7 +252,7 @@ If the Host may have received the Stop but Rui has no reply, the overview marks 
 When Rui prints a saved request handle on exit, use `rui request inspect HANDLE` to check the request.
 If the Host accepted a Session Stop and completion is pending, check again later.
 For a tool Stop, [read the Action](scripting.md#read-an-action) to see its final result.
-Use `rui request recover HANDLE` only to resend the saved request.
+Use `rui request recover HANDLE` only for a [compatible saved request](scripting.md#recover-from-a-lost-reply).
 If the Host never received a Session Stop or archive request, resending it can stop newer work.
 
 To stop every Session that Ctrl-X could stop at once, run `rui session stop --all`.
@@ -237,8 +262,7 @@ If the title looks misaligned, try IBM Plex Mono. Set `NO_COLOR` to keep your te
 
 ```sh
 rui session resume SESSION_REF     # an exact Session
-rui session list                   # this project's Sessions, as JSON
-rui session list --all             # Sessions from every project
+rui session list                   # active Sessions in the selected Store, as JSON
 ```
 
 Existing Sessions keep their saved settings, including approval mode and model.
@@ -295,8 +319,6 @@ rui session list --include-archived
 rui session unarchive --session SESSION_REF
 ```
 
-`--all` still means every Workspace, not archived Sessions.
-
 ## Paste an image into chat
 
 Copy an image and use your terminal's usual paste shortcut, such as Cmd+V on macOS. Rui detects support for terminal clipboard paste events automatically. If no image appears, press Ctrl+V in the composer, or Alt+V where the terminal keeps Ctrl+V for its own paste, as Windows Terminal does. The fallback uses the macOS clipboard, `wl-paste` or `xclip` on a local Linux desktop, or the Windows clipboard through `powershell.exe` under WSL, where a copied image file also works.
@@ -312,7 +334,12 @@ Click a thumbnail to open the viewer. When the composer shows thumbnails, press 
 
 To remove an attachment, close the viewer and click the ✕ beside the image in the composer. With an attachment selected, press Backspace or Delete to remove it, or Down or Esc to return to the draft. Backspace at the start of the draft removes the last attachment even when only labels appear.
 
-Rui accepts still PNG, JPEG, GIF and WebP images, up to 1,499 images and 384 MB in one message. GIF and WebP attachments show a label in the terminal, like JPEG. Animated images are refused. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
+Rui accepts still PNG, JPEG, GIF and WebP images, up to 1,499 images and 384 MB in one message.
+GIF and WebP attachments show a label in the terminal, like JPEG.
+Animated images are refused.
+While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
+Pasting an image sends its bytes with the Message.
+The separate `read_image` tool requires an absolute path on the Host.
 
 ## Models
 
@@ -428,20 +455,22 @@ GitHub activity that starts and disappears between observations can go undetecte
 
 ### Loading tools on demand
 
-The built-in catalog, in name order, is `bash`, `configure_mcp_server`, `find_tools`, `list_mcp_servers`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github`, `web_search`.
-Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when images are unsupported and `web_search` when the connection cannot run it.
-
-When you omit `--tools` on a new Session, future model requests follow additions and removals in Rui’s default tools. A child stays within the tools its parent allowed at creation. Older Sessions keep their saved lists. Retrying an existing request keeps its original tools.
+Use `--tools none` for a conversation without tools.
+Omit `--tools` on a new Session to follow the Host's defaults as tools change.
+These depend on the installation and model capabilities.
+A Host can offer no tools.
+A child stays within its initial grant, and a retry keeps the original model request's tools.
+A saved grant for the old `bash` tool does not grant `shell`.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller
 initial subset.
 A strict subset must include `find_tools`, so the model can discover the remaining tools.
-For example:
+For a Session that can use these tools, run the following command from its shell.
 
 ```sh
 rui session configure --store "$RUI_STORE" --session "$RUI_ADDRESS" \
-  --tools bash,find_tools,message_agent,read_transcript,skill,start_agent,stop_action,web_search \
-  --loaded-tools bash,find_tools
+	--tools shell,find_tools,message_agent,read_transcript,start_agent,stop_action \
+	--loaded-tools shell,find_tools
 ```
 
 The model calls `find_tools({"words":"transcript message"})` to load up to eight
@@ -469,7 +498,9 @@ rui mcp remove docs
 
 The file contains one server object, such as `{"stdio":{"command":"docs-server","args":["--stdio"]}}`. `rui host start` saves changes in the Host settings. A foreground Host started with `rui host serve`, including one started by the TypeScript SDK, keeps live changes until that Host exits.
 
-In a new Session with the default tools, `find_tools` can search servers added while the Session is open. The model receives matching tool schemas on the next request. Explicit tool lists, including those on restricted child Sessions, continue to limit discovery. Sessions created before this feature keep their saved tool lists.
+When the Host offers `find_tools`, a default Session can search servers added while the Session is open.
+The model receives matching tool schemas on the next request.
+Explicit tool lists and a child's initial grant continue to limit discovery.
 
 `list_mcp_servers({})` shows the servers on this Host. Pass `name` to check one server’s connection, sign-in and tools.
 `configure_mcp_server` changes a server for every Session on the Host. In `ask` mode, Rui asks for approval before making the change. In `bypass` mode, it proceeds immediately.
@@ -496,24 +527,17 @@ The first model request uses the selected connection. The provider's response de
 To add `list_models` to a saved Session, read both tool lists with `rui session inspect`.
 Append `list_models` to `.session.tools` and `.session.loaded_tools` if it is absent.
 Pass the two full comma-separated lists back to the same Session with `rui session configure`.
-For example, if both saved lists contain `find_tools` and `start_agent`, run this command.
+For example, run this from the Session's shell if the current lists already contain `shell`, `find_tools` and `start_agent`.
 
 ```sh
 rui session configure --store "$RUI_STORE" --session "$RUI_ADDRESS" \
-	--tools find_tools,start_agent,list_models \
-	--loaded-tools find_tools,start_agent,list_models
+	--tools shell,find_tools,start_agent,list_models \
+	--loaded-tools shell,find_tools,start_agent,list_models
 ```
 
-## Skills
+## Older conversations
 
-Rui advertises valid skills from your repository's `.agents/skills` and the Host user's `~/.agents/skills` when a Session is created.
-A repository skill wins a same-name home skill; other roots, including `.claude`, are not scanned.
-Each skill directory contains a `SKILL.md` with required YAML `name` and `description`.
-Optional metadata cannot grant permissions or tools; `disable-model-invocation` is ignored.
-
-Write `/NAME` anywhere in a Message to invoke that skill: the model reads its full current `SKILL.md` and absolute path right after your text, which stays as you typed it. A `/word` that names no skill, such as a path, stays text; see [scripting](scripting.md#invoke-and-reload-skills).
-The model can invoke the `skill` tool when your chosen tool set includes it.
-Skills run nothing on load and do not bypass approvals.
-Use `/reload-skills` to refresh this Session's advertised names, descriptions and paths without starting a model turn.
-Only changes append a new catalog instruction; editing only a body needs no reload before the next invocation.
-Earlier catalog instructions and invocation results stay unchanged, and skills receive no special retention during compaction.
+Rui no longer scans skill directories, suggests skills or expands `/NAME` in a Message.
+The terminal still recognizes its built-in commands and reports that `/reload-skills` has been removed.
+Older skill catalogs, invocations and `AGENTS.md` entries stay in the conversation history.
+Opening that history never rereads the files.

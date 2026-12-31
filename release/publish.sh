@@ -194,6 +194,6 @@ _rui_render() {
             printf 'Could not establish compatibility for the defaults-selected Store. Host startup performs the authoritative check; installing did not migrate or reset saved work. MySQL schema changes remain operator-owned.\n' ;;
     esac
     if [ "$_rui_kind" = first ]; then
-        printf 'Next: run rui in your project directory. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation).\n'
+        printf 'Next: run rui. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation).\n'
     fi
 }

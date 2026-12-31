@@ -13,10 +13,8 @@ The caller may change adapter rules between Attempts, so identical requests acro
 Such a change never mutates saved settings, binding, output contract, effect authorization or retry accounting, and never permits unsupported continuation.
 Credentials, endpoints and transport stay late-bound.
 
-MCP results:
-
-- Bash's confirmed local stop stays cancelled even when settlement races it.
-- An oversized or truncated answer keeps its raw JSON prefix as text, never interpreted as image parts, so it may contain base64.
+A confirmed local stop of a shell command stays cancelled even when settlement races it.
+An oversized or truncated MCP answer keeps its raw JSON prefix as text, never interpreted as image parts, so it may contain base64.
 
 A named MCP server uses either HTTP (HTTPS, or plain HTTP to a loopback host) or one local stdio child shared by the Host.
 Stdio requires `server/discover` for MCP `2026-07-28`; there is no legacy fallback.
@@ -28,12 +26,13 @@ Stopping a partially written call retires the connection. A definite reply alrea
 #### Agent identity and peer composition
 
 The address in each request derives from the originating Operation, so replacement Attempts, compaction and Host restart agree, and it stays apart from user instructions.
-The address is not a PID, slot, Workspace or provider identifier and grants no authority.
-Shared guidance tells the model to link Sessions as `[label](rui-session:EXACT_ID)` only with exact same-Store IDs known from Rui tools or context.
-Shared instructions do not teach reaching other Sessions: the `start_agent` and `message_agent` descriptions are the one place it is explained.
-No identity tool, alternate CLI-path variable or bundled skill is required.
+The Session ID grants no authority.
+The shared instruction frame identifies Rui and the Session, asks for a final answer and continuation after compaction, and includes the caller's instructions.
+It supplies no coding role, project path, label command, tool instructions or skill catalog.
+The same frame applies to every model with or without tools.
+The descriptions of `start_agent` and `message_agent` explain how to reach other Sessions when those tools are offered.
 
-`rui session start` and `rui session send` serve people and scripts; from a Session's Bash they send unsigned whatever `RUI_ADDRESS`, `RUI_STORE` or `RUI_SENDER_HANDLE` hold.
+`rui session start` and `rui session send` send unsigned Messages even when run by `shell` with `RUI_ADDRESS`, `RUI_STORE` or `RUI_SENDER_HANDLE` set.
 The sender handle is private identity evidence, never model context or permission authority.
 The receiver uses the existing input boundaries; there is no inbox, callback or resident waiter for a future reply.
 
@@ -41,6 +40,7 @@ Clients cannot use `rui.core/` keys. A Stop sends one message to each direct chi
 Each receiver records the command, applies its local Stop and sends to its own children in one commit.
 Until that commit, the receiver can still accept work. Replaying a receipt cannot stop newer work.
 A Permission Decision addressed to an ancestor may name the child's Action only after that ancestor received its forwarded request.
+The [same approval order](execution.md#authorizing-exact-actions) applies at the source Session.
 
 Peer composition supports one Host, which owns one Store.
 There is no cross-Host authentication, RPC, foreign Store read or claimed-sender mode.

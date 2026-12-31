@@ -88,10 +88,15 @@ Leaving clears Rui's records although the spec lets `done` and `error` outlive t
 ### Staged persistent input
 
 `rui session resume` has no compatibility alias.
-Fresh Sessions use Bash; existing Sessions keep their saved bindings and permission modes.
+New Sessions use the available default tools unless configured otherwise.
+Existing Sessions keep their saved bindings and permission modes.
 A launch naming `--connection` or `--model` uses the resolved binding for a new composer. A bare wide launch can reopen the newest active empty Session left by an earlier client.
-A new composer stays local until the Host accepts its first Message. The capture carries the selected connection, model and effort, workspace, saved creation preferences, and the original text or parts. It requires model admission.
-While the result is uncertain, the composer holds its choices and input. Recovery sends the original capture again and takes the Session ID and original configuration from the receipt. A definite refusal or failure before capture returns the input to the editor, where it can be edited or sent again.
+A new composer stays local until the Host accepts its first Message.
+The capture carries the selected connection, model and effort, saved creation preferences and the original text or parts.
+It requires model admission and carries no working directory or caller environment.
+While the result is uncertain, the composer holds its choices and input.
+Recovery uses the [original compatible capture](cli.md#caller-capture-and-recovery) and takes the Session ID and original configuration from the receipt.
+A definite refusal or failure before capture returns the input to the editor, where it can be edited or sent again.
 The admitted chat keeps its connection in the TUI. Its model and effort remain editable on that connection. Rui remembers the tuple after first Message admission or an acknowledged model or effort edit. For edits, the direct or recovered Configure receipt supplies the exact accepted choice, even if Current has moved on or the terminal leaves before refreshing. `/effort LEVEL` also saves the explicit level for new chats, and `/effort default` clears that override. The accepted chat may still have a resolved effort, which remains part of its remembered choice. Chat model and effort pickers leave the explicit default effort alone. An explicit edit to the default Store, connection, model or effort supersedes the remembered tuple, whether saved in Settings, through `rui defaults configure` or through `/setup`. A confirmation from before that edit cannot restore the superseded choice. If reading or saving preferences fails, Rui reports it in the terminal, including when it joins the admitted request on detach.
 On detach the caller restores the terminal, then the frontend joins its borrowers and writes guidance, then the notice prints.
 Stopping the frontend never cancels Host work: a received Message, Decision or command keeps running.
@@ -107,7 +112,7 @@ Optional stderr diagnostics are bounded and nonblocking.
 
 The conversation frontend is one full-screen libvaxis interface; there is no inline renderer or renderer selection.
 Interactive entry requires a terminal and refuses `TERM=dumb` with guidance before changing any Host or Session state.
-Bash bypass mode keeps its safety warning.
+Bypass mode keeps its safety warning.
 Routine capture, reserved keys, proposal fields, resize notices and repeated attention prose stay out of the transcript; unconfirmed or rejected submissions keep actionable notices.
 The client fails an image Message read when a Text part misses its certified length or digest.
 
@@ -165,12 +170,14 @@ Chat info shows no Session IDs, Store paths, recovery records, raw errors or pro
 Scripts keep `rui session inspect` and `rui session configure` for the settings the panel omits, including compaction overrides.
 
 Complete Action inspection is staged in an independent unlinked file before choice readiness.
-Approval needs every Action row drawn by a delivered frame since adoption or the last resize or width-mode change.
+The decision uses the current Action ID and the tool arguments inspected for that same ID.
 A request starts at its top.
 Returning to a paused Action requires fresh input.
 Typed chat info configuration, `/setup` and `/result KEY` run on the reader worker once the current read finishes; editing continues, but a Message waits.
 One conversation command runs at a time.
-The Host resolves skill references against the Session's complete saved catalog; a name absent from it stays literal agent text.
+Slash completion offers built-in commands only.
+`/reload-skills` reports that the command is no longer available.
+Rui does not expand skill names in Message text.
 `/effort LEVEL` also saves LEVEL as the effort new Sessions start at, as `rui defaults configure --reasoning-effort` does.
 `/rename NAME` takes the rest of the line as one value, and the next listing shows the new label at once.
 A `/requests` row offers only what applies; a rejected original is released by `/discard` and has no row.
@@ -239,7 +246,7 @@ Trusting the person using the tool, without requiring proof they read the comman
 Drawing is not a flush receipt: there is no one-frame delay, reading gate or per-key offer spending.
 Plain Deny sends only that decision, with no Message or deferred denial on exit.
 The Host revalidates the exact Action at admission even if an external decision resolved it while displayed.
-`rui action inspect` shows Workspace, complete arguments and exact-target one-shot allow/deny commands.
+`rui action inspect` shows the arguments and one-shot allow and deny commands for the exact Action.
 A pending command or inspection waits for the current observation.
 A read with no output yet is cancelled and repeated; once the UI owns a nonempty window, that read completes first, so output is never replayed.
 Only a successful joined observation advances Current and the activity cursor.

@@ -65,7 +65,7 @@ Credential backend, account-preserving refresh and failed atomic save never fall
 Same-user authorized Bash can access credential files.
 Installer and startup checks use disposable HOME and checkouts; personal installations, Stores and credentials are not fixtures.
 
-Call `canonical_fixture_root` from [host_process.py](../../tests/integration/host_process.py) once, right after creating a fixture-private temporary root and before deriving Store, Workspace or HOME. macOS `/var` and `/private/var` name one directory but differ under exact wire identity; keep intentional alias and security negatives raw.
+Call `canonical_fixture_root` from [host_process.py](../../tests/integration/host_process.py) once, right after creating a fixture-private temporary root and before deriving the Store, HOME or an explicit shell directory. macOS `/var` and `/private/var` name one directory but differ under exact wire identity; keep intentional alias and security negatives raw.
 
 Native PTY capture keeps the parent's slave open through output collection, caller reap and terminal-restoration checks, because Darwin can discard unread output when the last slave closes. Child exit alone is not completed capture; only intentional hangup and EOF controls release the slave before collection. These fixture lifetimes do not change product deadlines.
 

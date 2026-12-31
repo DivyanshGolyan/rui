@@ -1,7 +1,8 @@
 # Run your first Session from an application
 
 Create a Session, send a request, and read its answer with the TypeScript client.
-This example enables no tools, so the model can answer but cannot inspect your files or execute commands.
+The model can answer this example without tools or a project directory.
+`tools: []` keeps the Session's tool selection empty even when the Host offers tools.
 Provider usage may incur charges.
 
 ## Install the client
@@ -65,7 +66,6 @@ const rui = await Rui.connect({
 
 try {
 	const session = await rui.sessions.create({
-		workspace: process.cwd(),
 		model,
 		effort: "low",
 		compactAt: 100000,
@@ -100,14 +100,17 @@ The example keeps the Host alive until its Session's `turn_ended` entry and repo
 The feed yields saved activity entries, not token-by-token text.
 Its `model_call` entries summarize resolved model Operations at admission positions, with nullable usage and final-attempt timings (first HTTP response event, not first token).
 A late resolution can reveal such a row within an earlier captured end (D219); a follower already past it must reread that range to see it.
-Its `instruction` entries carry the instruction text a Turn was given (`turn` and `revision`, both null for the Skill catalog's), which `readContent` opens like assistant text.
-Each `skill` entry carries the complete `SKILL.md` a Message bound for its Turn, along with `admission`, `turn`, `skillOrdinal` and `name`.
-Use `skillOrdinal` for the skill’s index within the admission.
+An `instruction` entry records the text Rui gave a Turn.
+Older Sessions can also contain catalog instructions with null `turn` and `revision`, `agents_md` entries and `skill` entries.
+A saved `skill` entry includes `admission`, `turn`, `skillOrdinal` and `name`.
+Use `skillOrdinal` for the skill's index within the admission.
 The entry’s `position` and `ordinal` identify the Activity row that `readContent` opens.
 `readContent` retrieves the whole entry rather than only its inline excerpt.
 
 The random keys create a fresh Session and Message each time this example runs.
-For an application retrying the same logical write, retain and reuse that write's idempotency key instead.
+For a retry of the same compatible write, retain and reuse that write's idempotency key.
+After an upgrade, [inspect an incompatible original](contracts/cli.md#caller-capture-and-recovery) by its key.
+Do not translate it into a new request.
 
 Older Hosts recorded `appTools`, `compactionInstructions` and `metadata` in order without distinct field labels.
 If a saved configuration included just one or two of them, even a retry with the same values or clears can return `idempotency_key_conflict` after an upgrade.
@@ -127,15 +130,25 @@ If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted
 The client defaults `interface.lifetime` to `stdin`: the child lives while the application keeps that pipe open unless you explicitly choose `detached`.
 Calling `rui.close()` shuts it down, so do not close immediately after admitting work that you still want to run.
 
-Supply the model and, when the Host serves several connections, select the connection for each new Session.
+Supply a `model` and, if the Host serves several connections, a `connection`.
 A preset can supply these settings.
-A new Session also needs a `workspace`, which a preset or parent can supply.
-Bash runs in that `workspace`.
-Bash runs with your user's full privileges, not in a sandbox.
-Approval settings are per Session.
-An `ask` Session needs your application to review `approval_requested` entries and call `session.decide` before the command can run.
+The SQLite directory locates the Store.
+It gives the Session no working directory.
+Remove `workspace` from Session settings, presets and list options, and `env` from `session.send` options.
+Provider credentials and named MCP server settings still belong in the Host configuration.
 
-Use `settings.tools.mcp` to register named MCP servers at startup. Use `rui.mcp` to manage them while the Host is running. Default Sessions can discover tools through `find_tools` as servers come online. Pass `tools` to restrict a Session to a specific list.
+Omit `tools` to use the available defaults, or pass the names the Session may use.
+For example, `tools: ["shell"]` lets the model [open a shell](using-rui.md#open-a-shell) if the Host offers it.
+The model must supply an absolute directory and wait for the returned ID before running a command.
+Shell commands run with the Host user's privileges.
+
+With `permissionMode: "ask"`, an `approval_requested` entry tells your application which Action to review.
+Check `(await session.status()).decide` for the current Action ID in the source Session.
+After reviewing that Action, call `session.decide(id, "allow")` or `session.decide(id, "deny")`.
+The [next decision](contracts/execution.md#authorizing-exact-actions) can become available while an earlier call is running.
+
+Use `settings.tools.mcp` to register named MCP servers at startup and `rui.mcp` to manage them while the Host is running.
+Sessions with `find_tools` can discover permitted tools as servers come online.
 A Host can run local stdio servers alongside HTTP servers (HTTPS, or plain HTTP on loopback). Each name selects one transport.
 
 ```ts

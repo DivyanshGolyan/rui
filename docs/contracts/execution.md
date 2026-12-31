@@ -12,7 +12,8 @@ Actions have no Step or group entity.
 
 **Background.** Background receipts say polling is pointless because models polled a running Action in 71% of 1,132 `read_action` calls on 2026-11-24 (Divyansh, 2026-11-25).
 No model intent or per-tool option selects backgrounding.
-MCP calls are unordered against each other, limited by shared Active Capacity credits; a model that needs order makes the second call after the first returns (Divyansh, 2026-11-19, #1913).
+MCP calls can run concurrently within shared Active Capacity credits.
+A model that needs a result must wait for it before making a dependent call (Divyansh, 2026-11-19, #1913).
 
 **Published values.** Ordinary stdout and stderr are not publications.
 A recurring timer is a live Host Action, not a durable schedule. No timer is automatically re-armed after restart.
@@ -25,9 +26,13 @@ The provider does not check a call against its schema; Rui does.
 #### Authorizing exact actions
 
 The **Tool Catalog** holds definitions, schemas and result contracts, never execution authority.
-A model known not to accept images omits `read_image` from a fresh Session.
-The Host never supplies a tools list (D104), and existing Sessions keep their saved sets.
-The agent's Bash starts from the caller's client environment, installed as the task commits.
+The Host's installation determines which implementations are available.
+The Session's grant limits what it may use.
+Loading or discovering tools cannot widen that grant.
+The model sees the offer frozen for its request, subject to model and connection capabilities.
+For example, a model known to reject images does not get `read_image` by default.
+Before execution Rui checks the call against the frozen offer and the current implementation.
+A replacement with the same name and a different record cannot take the old call.
 `search_sessions` searches public Activity in the current Store. An agent can pass a hit’s Session ID, position and ordinal to `read_transcript` for the full entry. See [Search Session history](inspection.md#search-session-history).
 
 `watch_github` accepts either a local `describe` query or a subscription with a GitHub.com URL.
@@ -38,7 +43,8 @@ Delivery filters apply before text truncation. The final resolution identifies n
 A missing item in an account-visible list can reflect a change in visibility. A failed request alone cannot prove deletion.
 PR watches follow the latest head and report only workflow runs Rui can attribute to that PR.
 
-Retiring a built-in tool does not grant another tool to existing Sessions. Past calls keep their original names and arguments.
+Retiring a tool leaves past calls under their original names with their original arguments.
+In particular, a saved `bash` call cannot run as a `shell` operation.
 Unstarted Actions for a retired tool settle with `This tool was removed.` without running, including those awaiting approval.
 The Host does not repeat interrupted watches. Recovery marks their outcome indeterminate.
 Existing Sessions need an explicit grant for `watch_github` if their saved set only included `watch_github_pr`.
@@ -56,19 +62,25 @@ A fresh decision for a later or resolved Action returns `action_not_pending`.
 Deny settles just that Action.
 Allow once permits preparation.
 Reserving a worker or recording an Attempt does not count as handoff.
-Later decisions and automatic calls wait until the tool accepts the invocation or the Action settles.
-For example, an app accepts a call when its claim commits.
-Opening an MCP connection alone does not deliver a call.
-An independent call can then finish first.
+Later decisions and automatic calls wait until the Host records handoff or the Action settles.
+
+- A [shell](#shell-operations) accepts a call into the queue for its ID.
+- An app accepts a call when its claim commits.
+- MCP dispatch must accept the submission or complete the write. Opening a connection or writing only part of a request is insufficient.
+- Peer delivery binds the Action to its committed outbox entry.
+
+After handoff an independent call can finish first.
 A call that needs a result must wait for it.
-If delivery is uncertain, Rui resolves custody before advancing and never repeats an unsafe effect on that evidence.
+If a crash leaves delivery uncertain, Rui checks who owns the work before advancing.
+A missing acknowledgement never justifies repeating an unsafe effect.
 Reoffering an explicitly replay-safe app call does not reopen its permission decision.
 
-During this wait a direct edit to allowed tools, loaded tools, app tools or permission mode returns HTTP 503 with `tool_configuration_busy`.
+While a call awaits a decision or handoff, a direct edit to allowed tools, loaded tools, app tools or permission mode returns HTTP 503 with `tool_configuration_busy`.
 Rui neither applies the edit nor queues it.
 Stop and interruption remain available, and other Sessions can proceed.
 
-An authorized Bash command runs as the user with the user's files, network and credentials; the authorization protocol is not a sandbox.
+An authorized shell command runs as the Host user with access to that user's files, network and credentials.
+The starting directory provides no sandbox or coordination with other writers.
 
 #### Exact Edit
 
@@ -80,7 +92,7 @@ There is no search, fuzzy match, replace-all, multi-file batch, create, delete, 
 Replacement bytes are literal: CR stays exact and nothing is normalized.
 
 The proposal is saved and shown after shape validation without reading the target, so the preview is proposed text; authorization binds exact path, ranges and text.
-Reads and file creation belong to Bash, and there are no Git, repository or Workspace containment rules.
+The `shell` tool can read and create files outside a repository.
 
 After Attempt admission, Edit opens the target without create or truncate, checks every expected slice while streaming the output into charged unlinked scratch, then copies it through the same handle and sets the final length.
 Any failure before the copy leaves the target untouched; Edit never pretruncates or rename-replaces the inode.
@@ -116,7 +128,8 @@ After commit, adapters materialize requests into unlinked scratch, and no transa
 Core reaches effects through private closed inputs and evidence; no public provider module or generic dispatch registry exists.
 A codec is pinned per Session behind one value contract with no Host callbacks, file access or unstored state, so it can later run outside the Host's address space.
 MCP image results follow the [MCP result contract](model-io.md#operations-and-frozen-requests).
-The shell keeps every rule across items and events; the codec answers each event with one value and keeps a small stream state the shell stores.
+The Host keeps every rule across items and events.
+The codec answers each event with one value and keeps a small stream state that the Host stores.
 Transport and tools cannot resend or relaunch an Operation behind core's retry accounting.
 An `app` call waits in its Action's `app_wait_*` columns, holding no custody and no Active Capacity credit.
 Its frozen record's `wait_ms` starts when the call becomes eligible for a claim, after authorization and any earlier required handoff.
@@ -150,7 +163,30 @@ Classification, retries and continuation never read the failure report.
 Local admission and preparation time is not provider inactivity, but waiting for a connection or the peer's stream limit consumes it.
 Provider timeout ends local waiting, not remote processing, and Host policies load at startup with no live reload.
 
-### Bash lifecycle and capture
+### Shell operations
+
+The model calls `shell` with one operation at a time.
+Each operation is an Action subject to the Session's permission mode.
+
+| Operation | Required arguments besides `operation` | Effect |
+| --- | --- | --- |
+| `open` | Absolute `directory` | Return a new `id` and the resolved directory. |
+| `configure` | `id`, absolute `directory` | Change the starting directory for future commands. On failure keep the previous directory. |
+| `run` | `id`, `cmd` | Start a fresh noninteractive Bash process. Optional fields are `stdin`, `timeout_ms` and `description`. |
+| `close` | `id` | Release this shell. |
+
+Wait for `open` to return the ID, a string of 32 lowercase hexadecimal digits.
+`open` and `configure` return JSON with `id`, `directory` and optional `guidance` as tool output.
+Only those operations look for `AGENTS.md`.
+Paths in `cmd` never trigger a scan.
+No default shell exists.
+A closed ID, one from another Session or one lost on Host restart fails without a replacement.
+Children must open their own shells.
+
+Handoff occurs when the shell accepts the invocation into the queue for its ID.
+Operations on one ID run in that order, so a directory change cannot pass an earlier command.
+Operations on different IDs can overlap.
+A `cd` or an environment change in a command ends with that process.
 
 #### Preparing a command
 
@@ -163,12 +199,9 @@ The `timed_out` guidance changes neither deadline policy nor automatic-replay ru
 
 ##### Bash environment
 
-A creation with `parent`, like `start_agent`, snapshots the parent's Host-memory environment and installs it only after the real creation COMMIT and before the Store releases its lock (D169, D176, D178); replays and refusals install nothing.
-The environment never enters the Store, logs or diagnostics.
-The Store calls the intake back after a fresh Message commits and before it releases its lock, so the later admission wins and replays install nothing.
-A `message_agent` delivery carries no environment, never displaces one and fills none.
-Lock order is the Store lock, then the register's leaf mutex; execution takes only the register's, and the register neither allocates nor frees under it.
-Failure to allocate the launch copy of the environment settles `spawn_failed` before launch.
+The shell builds each launch environment from the Host's system path, Rui installation directory, home when available and the call's Rui identity.
+The client sends no environment on Session creation, follow-up Messages or recovery.
+Named MCP servers use their own configuration.
 
 #### Facts tracked independently
 

@@ -22,6 +22,9 @@ Private memory in MB with 100 agents, each holding a model call open, on one 4-c
 
 Install with `npm install ruicode` on Node.js 22.6+.
 It brings the matching `rui` executable and starts it for you.
+Set `OPENAI_API_KEY` and `RUI_MODEL` for a model your account can use.
+Save the example as `example.mts` and run `node --experimental-strip-types example.mts`.
+The agent answers without tools or a project directory.
 
 ```ts
 import { randomUUID } from "node:crypto";
@@ -32,10 +35,10 @@ const rui = await Rui.connect({
 	providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: { env: "OPENAI_API_KEY" } } },
 });
 const agent = await rui.sessions.create(
-	{ workspace: process.cwd(), model: process.env.RUI_MODEL!, tools: ["bash"] },
+	{ model: process.env.RUI_MODEL!, tools: [] },
 	{ idempotencyKey: randomUUID() },
 );
-await agent.send("Summarize what this repository does.", { idempotencyKey: randomUUID() });
+await agent.send("Suggest three ways to make a test repeatable.", { idempotencyKey: randomUUID() });
 for await (const entry of agent.listActivity({ follow: true })) {
 	if (entry.kind === "assistant") console.log(await agent.readContent(entry));
 	if (entry.kind === "turn_ended" && entry.sessionId === agent.id) {
@@ -80,8 +83,12 @@ The installer adds `~/.local/bin` to your `PATH` unless you set `RUI_NO_MODIFY_P
 
 <a id="start-a-conversation"></a>
 
-Run `rui` in your project directory and [choose your first connection](docs/using-rui.md#sign-in). You can use ChatGPT, an OpenAI or Anthropic API key, or a custom Responses API endpoint.
-Bash runs with your full privileges and, by default, without asking; see [approval settings](docs/using-rui.md#approve-bash-commands).
+Run `rui` and [choose your first connection](docs/using-rui.md#sign-in).
+You can use ChatGPT, an OpenAI or Anthropic API key, or a custom Responses API endpoint.
+
+For work on files, tell the agent which absolute directory to open with the `shell` tool.
+Shell commands run with your privileges and, by default, without asking.
+[Set up approvals](docs/using-rui.md#approve-bash-commands) before you send the request.
 
 ## Learn more
 

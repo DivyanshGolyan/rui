@@ -39,7 +39,9 @@ See [Authorizing exact actions](execution.md#authorizing-exact-actions).
 Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted` (its `summary` is the Host-written summary text, null for an opaque provider compaction), `model_call`, `instruction`, `skill`, `agents_md` and `reasoning` (one readable summary or reasoning-text part; encrypted reasoning has no row).
 
 The `session_changed` row for `instructions` stays beside the `instruction` row: configuring the text and giving it to a Turn are two facts at two positions.
-Instruction, skill and AGENTS.md text are public; a private or inconsistent entry fences like assistant text.
+Instruction text and historical `skill` and `agents_md` content remain public.
+New shell guidance appears in `tool_result`.
+A private or inconsistent entry fences like assistant text.
 What a screen draws is decided in the view, never by what Activity holds.
 The optional `view` on `activity_page` defaults to `raw` for transcript readers. The `grouped` and `expanded` views accept the full set of kinds (including boundary aggregates) or the conversation kinds (without aggregates).
 Both views omit inspection details. `grouped` reports consecutive published Tool Results, hosted calls and received peer Messages as one `steps` row when two or more are adjacent. `expanded` returns the individual entries for paging into the run. Open calls remain in the boundary facts.
@@ -103,12 +105,14 @@ A call that names a linked Session uses that Session’s current label, or its r
 
 An indexed `EXISTS` gates the `recovery` read, so a Message without recovery pays nothing and history never grows it.
 The Host serves the work state and the actions, nothing else about the work.
-A reader outside Zig derives what the state asks of the person from `actions.decide`, `state.kind` and, for `bash`, `approvals`.
+The `tool` work state reports `running` and `approvals` counts for active tool work.
+Use `actions.decide` for the current decision target.
 `src/store/domain/session_obligation.zig` alone reconciles tree obligations, so no reader scans attached Sessions or re-derives publication eligibility.
-An `allow_once` decision and a Bash launch claim no position: a decision is ordered against a resolution by time, and `bash` dates from its earliest launch time.
+An `allow_once` decision and a tool launch take no position.
+A decision is ordered against a resolution by time, and `tool` dates from the earliest launch.
 **`pending`** means eligible, not admitted; whether Active Capacity is why it waits is not a Store fact.
 A retry falling due changes the Host's work version without a Store commit: affected Sessions enter the change ring even when execution capacity is full, and a past-due retry reads as `pending`.
-While pending, a Message's `work.state` keeps the full value, and `first_action` may name an actionable sibling while Bash runs.
+While pending, a Message's `work.state` keeps the full value, and `first_action` may name an actionable sibling while a tool runs.
 The Message observation is Store-owned, not a global cross-owner snapshot.
 All waits observe work; they never start or resume it, and later activity cannot retarget one.
 Adapter Session waits select the active Turn, otherwise the oldest queued admission, and the terminal-only wait ignores `waiting_for_permission`.
@@ -124,7 +128,7 @@ Inspection shows the unselected pending-message count beside the current state o
 A lost reply leaves the answer uncertain until recovered, and an indeterminate outcome never implies that an effect did not run or may safely be repeated.
 A `canonical_store_failure` establishes neither rejection nor absence nor whether commit succeeded; the captured Store, target, inputs and original key remain recovery authority, and no answer, replay or execution fields are fabricated.
 Captured JSON pairs the unchanged request handle with an `invocation_error`/`error` event, and fatal diagnosis never replaces the captured identity or demotes an earlier confirmed admission.
-Before a Permission Decision, interactive presentation shows the exact Workspace and complete decoded Bash command, not numeric IDs.
+Before a Permission Decision, interactive presentation shows the tool, any server name and the proposed arguments.
 A decision binds the exact Action target; presentation and inspection grant no authorization.
 Observing a saved Message describes only observed queue dependency and progress, with no invented tool text or retry time and no periodic reminders.
 A failed or cancelled saved Message stays distinct from a later answer.
@@ -132,7 +136,12 @@ A lost submission reply leaves admission uncertain until its request is recovere
 
 ### Wire format and command output
 
-An accepted admission with complete delivery exits zero even if later cleanup fails; nonzero never proves noncommit.
+Host capabilities report connections and make no promise that Bash is installed.
+Current and full Session reports, list rows and new creation receipts have no `workspace`, even when inspecting an older Session.
+A replayed original creation receipt retains its recorded `workspace` if it had one.
+
+An accepted admission with complete delivery exits zero even if later cleanup fails.
+A nonzero exit never proves noncommit.
 A delivered rejection or conflict exits 1 with its saved answer on stdout, and stderr names `rui request recover`, which returns that answer and never resubmits.
 A one-shot observation of pending, rejected, failed or cancelled work exits zero; `request wait` exit 0 reports the observed condition, not success or approval.
 Conversation entry is quiet: no configuration banners or routine IDs.

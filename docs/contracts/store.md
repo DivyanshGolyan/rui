@@ -31,6 +31,11 @@ Wiring the remaining gone-reference outcomes follows in #2371.
 
 Migration choices a reader of the step text cannot recover:
 
+- The old directory, digest and key stay together in a historical origin tied to the Session's birth.
+  A saved creation receipt can still report the original path.
+  New Sessions have no such origin, and current settings and listings never consult it.
+  Stored missing-setting masks retain their original bit assignments, including bit 1 for `workspace`.
+  A new Turn in an older Session can proceed after the directory disappears.
 - Step 63 frees pages that the file keeps until vacuumed.
 - Step 69 pins legacy escalation policy; the old rows did not retain their admission-time window, and migration does not claim to recover it.
 - Steps 75 and 101 match constraints by live catalog name because generated names differ between Stores.

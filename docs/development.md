@@ -87,7 +87,7 @@ Use the action the person saw, even if the Host has since offered another one. D
 zig build bash-walkthrough
 ```
 
-The walkthrough prints real CLI commands, approves one Bash action and saves its answer.
+The walkthrough prints real CLI commands, approves opening a shell, then approves one command and saves its result.
 It then crashes its own Host and recovers the same result.
 It uses a deterministic local provider and deletes its temporary project and Store when it succeeds.
 

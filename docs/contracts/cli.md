@@ -13,14 +13,14 @@ The live human mode handles input, approvals and resume while attached.
 The non-interactive mode serves agents and scripts.
 There is no compatibility waiting mode.
 `request wait` holds no capture record between reads.
-Sessions should use Message delivery and end their turn rather than hold a Bash execution slot waiting.
+Sessions should use Message delivery and end their Turn while waiting for another agent's answer.
 
 `request` means a submitted caller command, not a provider model request.
 A keyed result read never streams private provider items.
 
 #### Search Session history
 
-`rui session search QUERY` reads public Activity across the selected SQLite Store, including archived Sessions and every Workspace.
+`rui session search QUERY` reads public Activity across the selected SQLite Store, including archived Sessions.
 It searches Session labels, a person's Messages, assistant messages, and tool call names and descriptions; label matches come first.
 `--kind user|assistant|call|label` limits results to one kind, and `--limit N` sets the page size from 1 to 16.
 `--json` writes one search page with exact Activity addresses and the continuation cursor.
@@ -30,6 +30,10 @@ The [inspection contract](inspection.md#search-session-history) defines search s
 
 #### Configuration and input
 
+`session configure` without an ID and `session start` both select a model and connection for a new Session.
+The same selection rules apply with `--parent`.
+Only `session configure` accepts a named preset.
+Neither command takes `--workspace` or `--reload-skills`.
 Addressed configuration does not probe existence, inherit the configuring agent's settings or apply creation defaults to an existing peer.
 A later send failure does not undo accepted configuration.
 Domain validation and saved rejection stay with the existing owners.
@@ -53,7 +57,8 @@ Sessions are never deleted, so `created_seq` keeps creation order.
 A full walk lists Sessions newest first. Its `next.before` is the oldest `created_seq` the page took, and a Session created during the walk is above it, so the first page's `since` token reports it.
 Selective archive filters may scan the whole scope before finding eligible rows.
 Like the [history memo](model-io.md#history-memo), the change hint is derived, never durable and never read by recovery.
-A Workspace's key is the `created_seq` of its first Session, which never changes.
+`session list` covers the selected Store.
+It has no directory filter or `--all` option.
 Concurrent captures follow the live-exchange resource contract.
 `rui session list` prints one JSON value only after the last page; a failed page prints nothing and exits nonzero, and a `full` restart drops collected rows.
 This read never starts a Host, imports local records or selects a Session for resume.
@@ -74,8 +79,17 @@ Records are recovery custody, not a Session directory, job database, dispatch qu
 Read-only observation closes its capture reader before waiting.
 If the caller exits before delivering its handle, enumeration cannot reliably correlate one concurrent invocation; callers needing pre-known identity use the explicit key/record capability.
 No automatic retry or fresh-key replacement follows from a failed process exit.
+`request inspect` uses the recorded Store and key to check a saved command without submitting it.
+An incompatible capture remains inspectable, but `request recover` cannot reissue it or translate it into today's format.
 
 ## Client transport and observations
+
+Local requests still identify the selected Store and use the Host instance check.
+The wire version must match before dispatch.
+Messages carry JSON without a caller environment prefix.
+The Host rejects `X-Rui-Environment-Bytes` even when its value is zero.
+The client can still read its own environment for startup and settings.
+Named MCP servers retain their own configured launch settings.
 
 The 100 ms cancellation quantum is not an end-to-end return bound.
 The Zig and TypeScript clients share one 60-second inactivity rule.
