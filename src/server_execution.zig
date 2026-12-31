@@ -486,10 +486,7 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
     }
 
     pub fn runOf(host: *Fixture, execution_state: *execution_owner.Execution) Run {
-        var run = dispatchOf(host);
-        run.execution = execution_state;
-        run.slots.pool = &execution_state.custody;
-        return run;
+        return withSlots(host, execution_state, .{ .pool = &execution_state.custody });
     }
 
     pub fn startRun(host: *Fixture, execution_state: *execution_owner.Execution, records: []execution.CustodyRecord) Run {
@@ -498,7 +495,11 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
     }
 
     pub fn dispatchOf(host: *Fixture) Run {
-        var run: Run = .{ .shared = sharedOf(host), .settings = settingsOf(host), .execution = undefined, .slots = .{ .pool = undefined } };
+        return withSlots(host, undefined, .{ .pool = undefined });
+    }
+
+    fn withSlots(host: *Fixture, execution_state: *execution_owner.Execution, slots: Slots) Run {
+        var run: Run = .{ .shared = sharedOf(host), .settings = settingsOf(host), .execution = execution_state, .slots = slots };
         if (bundled) run.shell.contexts = .{ .allocator = host.allocator, .io = host.io, .facts = host.bash_facts };
         return run;
     }
@@ -7813,8 +7814,10 @@ const PendingOverflowFixture = struct {
         self.host = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &self.lease, .store = &self.storage };
         self.parts.attach(&self.host, &self.lease);
         self.execution.init(&self.records, null, &self.parts.lifecycle, &self.host.scratch_used, null);
-        self.run = testing_parts.runOf(&self.host, &self.execution);
-        self.run.slots.table = Slots.testSlots(&self.slot_entries, &.{});
+        self.run = testing_parts.withSlots(&self.host, &self.execution, .{
+            .pool = &self.execution.custody,
+            .table = Slots.testSlots(&self.slot_entries, &.{}),
+        });
         self.retention = output_retention.Queue.initialize(std.testing.io, self.path(), self.budget(), &self.entries);
         self.run.shared.retention = &self.retention;
         self.work = try pages.Mapped(Workspace).map();
