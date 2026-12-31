@@ -146,6 +146,33 @@ fn bytesRequest(endpoint: http.Endpoint, body: []const u8, sink: []u8) http.Requ
 
 fn hold(_: *Peer, _: *Peer.Stream) void {}
 
+test "HTTP/2 submission waits for the final DATA frame to drain without waiting for a response" {
+    var faults: @import("testing/Faults.zig") = .init(1, .{ .short = 0, .again = 100, .cut = 0 });
+    const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
+    defer harness.destroy();
+    http.test_access.engineOf(&harness.client).env.faults = &faults;
+    var stream: http.Stream = .idle;
+    var sink: [8]u8 = undefined;
+    try harness.launch(&stream, bytesRequest(harness.endpoint, "call", &sink));
+    defer harness.client.cancel(&stream);
+    try harness.runUntil(&stream, struct {
+        fn buffered(_: *Harness, request: *http.Stream) bool {
+            const record = http.test_access.recordOf(request);
+            return record.body_offset == record.body_length;
+        }
+    }.buffered);
+    try std.testing.expect(stream.requestSent());
+    try std.testing.expect(!stream.requestSubmitted());
+    faults.rates.again = 0;
+    try harness.runUntil({}, struct {
+        fn complete(h: *Harness, _: void) bool {
+            return h.peer.streams.items.len != 0 and h.peer.streams.items[0].complete;
+        }
+    }.complete);
+    try std.testing.expect(stream.requestSubmitted());
+    try std.testing.expectEqual(null, stream.end());
+}
+
 test "a request and its response round trip" {
     const harness = try Harness.create(.{});
     defer harness.destroy();

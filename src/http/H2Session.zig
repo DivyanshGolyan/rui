@@ -19,6 +19,7 @@ closing_stream_id: i32 = 0,
 /// nghttp2: mem_send returns a view into its frame buffer, valid until the next
 /// mem_send.
 unsent: []const u8 = &.{},
+unsent_end_stream_id: i32 = 0,
 /// HTTP/2: allows no other frame inside HEADERS + CONTINUATION, so a connection
 /// decodes at most one header block at a time.
 head: Head = .{},
@@ -87,6 +88,12 @@ pub fn send(self: *H2Session, wire: *Wire) Env.Report {
             .bytes => |count| self.unsent = self.unsent[count..],
             .again => return self.finish(.drained, null),
             .closed => return self.finish(.drained, .connection_lost),
+        }
+        if (self.unsent.len == 0 and self.unsent_end_stream_id != 0) {
+            const stream_id = self.unsent_end_stream_id;
+            self.unsent_end_stream_id = 0;
+            const record = self.recordOf(stream_id) orelse continue;
+            if (record.apply(.body_done).retire_body) self.retireBody(record);
         }
     }
     if (c.nghttp2_session_want_read(self.session) == 0 and c.nghttp2_session_want_write(self.session) == 0)
@@ -322,9 +329,7 @@ fn onFrameSend(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
     const self = of(user_data);
     switch (frame.*.hd.type) {
         c.NGHTTP2_HEADERS, c.NGHTTP2_DATA => {
-            if (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM == 0) return 0;
-            const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
-            if (record.apply(.body_done).retire_body) self.retireBody(record);
+            if (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM != 0) self.unsent_end_stream_id = frame.*.hd.stream_id;
         },
         c.NGHTTP2_GOAWAY => if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.violate(),
         else => {},

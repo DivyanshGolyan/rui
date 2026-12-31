@@ -252,7 +252,8 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
             const answer = next catch |err| return self.httpFailure(cause, err);
             const evidence = answer orelse {
                 if (cause != .arrival) return self.httpFailure(cause, error.ConnectionLost);
-                if (launching and self.task == null and http.launched()) return .{ .progress = .accepted };
+                if (self.task == null and http.takeSubmission()) return .{ .progress = .accepted };
+                if (launching and self.task == null) return .{ .progress = .partial };
                 return .waiting;
             };
             if (evidence.interruption != null) return self.interrupted(evidence, cause);
@@ -367,7 +368,7 @@ test "EXR-118 launch arbitration keeps an HTTP call inert until activation and r
     try std.testing.expect(!running.channel.http.launched());
 }
 
-test "EXR-118 a call dropped while active is released: the peer sees it close and the stream is done" {
+test "HTTP invocation submission waits through connection setup, releases before reply and closes on drop" {
     const gpa = std.testing.allocator;
     const transport = try testTransport();
     defer freeTransport(transport);
@@ -380,9 +381,17 @@ test "EXR-118 a call dropped while active is released: the peer sees it close an
         try running.start(gpa, testInput(transport, script.port), 0);
         defer running.deinit();
         try std.testing.expect(running.step(1, .observe) == .waiting);
-        try std.testing.expect(running.step(1, .write).accepted());
+        try std.testing.expectEqual(Step{ .progress = .partial }, running.step(1, .write));
         try std.testing.expect(!running.mayWrite());
-        try std.testing.expect(running.step(1, .write) == .waiting);
+        const Submission = struct {
+            fn check(call: *Running) !bool {
+                const outcome = call.step(1, .observe);
+                try std.testing.expect(outcome != .ended);
+                return outcome.accepted();
+            }
+        };
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), running, Submission.check);
+        try std.testing.expect(running.step(1, .observe) == .waiting);
         try waitForSend(running, &script);
     }
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
