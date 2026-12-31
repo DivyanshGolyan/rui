@@ -1116,7 +1116,7 @@ test "permission cards reject non-asking built-ins, providers and malformed name
             return error.UnexpectedCard;
         }
     };
-    for ([_][]const u8{ "list_mcp_servers", "curr_time", "web_search", "invalid/name" }) |name| {
+    for ([_][]const u8{ "list_mcp_servers", "list_models", "web_search", "invalid/name" }) |name| {
         const tool: ActionTool = .{ .name = try .from(name), .description = .{} };
         try std.testing.expectError(error.InvalidObservation, renderPermissionArguments(std.testing.io, scratch, NoOutput{}, false, true, &tool, "/w"));
     }
