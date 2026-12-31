@@ -13,7 +13,6 @@ const session_id = @import("session_id.zig");
 const session_report = @import("session_report.zig");
 const tool_name = @import("tool_name.zig");
 const tool_presentation = @import("tool_presentation.zig");
-const workspace_path = @import("workspace_path.zig");
 const wire_version = @import("wire_version.zig").wire_version;
 const H = protocol.Hole;
 
@@ -48,7 +47,6 @@ pub fn Reply(comptime Capture: type) type {
             try appendShape(reply.capture, CurrentJson.Settings.head, .{
                 values.reference,
                 values.parent,
-                values.workspace,
                 values.provider.slice(),
                 values.model,
                 values.compaction_trigger,
@@ -206,7 +204,6 @@ pub fn Reply(comptime Capture: type) type {
             try appendShape(reply.capture, shape.head, .{
                 revision.revision,
                 revision.command_key,
-                revision.workspace,
                 revision.provider.slice(),
                 revision.model,
                 revision.compaction_trigger,
@@ -474,7 +471,6 @@ pub const CurrentJson = struct {
         const head = .{
             "{\"reference\":",                     H{ .string = session_id.max_reference_bytes },
             ",\"parent\":",                        H{ .optional_string = session_id.bytes },
-            ",\"workspace\":",                     H{ .string = workspace_path.max_bytes },
             ",\"connection\":\"",                  H{ .text = @import("connection.zig").max_name_bytes },
             "\",\"model\":",                       H{ .string = model_capability.max_model_bytes },
             ",\"compaction_trigger\":",            H.optional_id,
@@ -643,7 +639,6 @@ pub const FullJson = struct {
         const head = .{
             "{\"revision\":\"",         H.decimal,
             "\",\"command_key\":",      H{ .string = idempotency_key.max_bytes },
-            ",\"workspace\":",          H{ .string = workspace_path.max_bytes },
             ",\"connection\":\"",       H{ .text = @import("connection.zig").max_name_bytes },
             "\",\"model\":",            H{ .string = model_capability.max_model_bytes },
             ",\"compaction_trigger\":", H.optional_id,

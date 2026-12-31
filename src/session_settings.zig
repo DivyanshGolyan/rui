@@ -24,7 +24,6 @@ pub const Entry = struct {
 };
 
 pub const entries = [_]Entry{
-    .{ .field = "workspace", .spec = "workspace", .kind = .{ .text = 4096 }, .changeable = false, .cli = .{ .name = "workspace" }, .column = "workspace", .revision_tag = null },
     .{ .field = "provider", .spec = "connection", .kind = .{ .choice = 16 }, .changeable = true, .cli = .{ .name = "connection", .group = .binding }, .column = "provider", .revision_tag = 0 },
     .{ .field = "model", .spec = "model", .kind = .{ .text = 256 }, .create = .must_value, .changeable = true, .cli = .{ .name = "model", .group = .binding }, .column = "model", .revision_tag = 1 },
     .{ .field = "instructions", .spec = "instructions", .kind = .content, .cli = .{ .name = "instructions", .on_start = false }, .column = "instructions_content_id", .revision_tag = 2 },

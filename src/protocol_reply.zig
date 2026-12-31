@@ -100,7 +100,7 @@ pub const ActivityPage = struct {
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
-        const Work = struct { creator: ?JsonString(protocol.session_id_bytes), read_version: JsonString(protocol.SinceToken.max_bytes), state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, revision: JsonString(20), workspace: JsonString(protocol.max_workspace_bytes) };
+        const Work = struct { creator: ?JsonString(protocol.session_id_bytes), read_version: JsonString(protocol.SinceToken.max_bytes), state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, revision: JsonString(20) };
         const Queued = struct { count: JsonString(20), oldest_position: JsonString(20), newest_admission: JsonString(20), newest_position: JsonString(20), newest_content: ?JsonAvailableContent };
         const Wire = struct { version: JsonString(8), type: JsonString(32), delta: JsonEnum(enum { full }), since: ?JsonString(SessionToken.max_bytes), end: JsonString(20), direction: JsonEnum(@FieldType(ActivityCursor, "direction")), items: Items, more: bool, aggregates: ?struct { as_of: JsonString(20), call_activity: struct { total: JsonString(20), entries: Calls }, queued: Queued }, work: Work };
         var storage: [2 * activity_reply.max_page_bytes]u8 = undefined;
@@ -317,8 +317,6 @@ pub const ActivityPage = struct {
         }
         facts.read_version = protocol.SinceToken.parse(wire.work.read_version.slice()) catch return error.InvalidActivityPage;
         facts.revision = try id(wire.work.revision, false);
-        if (!std.fs.path.isAbsolute(wire.work.workspace.slice())) return error.InvalidActivityPage;
-        facts.workspace.set(wire.work.workspace.slice()) catch return error.InvalidActivityPage;
         return page;
     }
 
@@ -533,7 +531,6 @@ fn parseHostInfoFacts(body: []const u8, store: []const u8) !HostInfoFacts {
         .innodb_doublewrite = doublewrite,
         .settings_digest = settings_digest,
         .capabilities = .{
-            .bash = info.capabilities.bash,
             .connections = try connectionFacts(info.capabilities.connections),
         },
     };
@@ -610,12 +607,11 @@ test "Host information parses the settings digest only as 64 lowercase hex chara
 }
 
 test "Host information is bounded and rejects ambiguous identities and capacity" {
-    const golden = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"17\",\"paused\":true,\"capabilities\":{\"bash\":true,\"connections\":[]}}";
+    const golden = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"17\",\"paused\":true,\"capabilities\":{\"connections\":[]}}";
     const result = try parseHostInfo(golden, "/one");
     try std.testing.expect(result.ready.store.eql("/one"));
     try std.testing.expectEqual(@as(usize, 17), result.ready.active_capacity);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &result.ready.instance);
-    try std.testing.expect(result.ready.capabilities.bash);
     try std.testing.expectEqual(protocol.Route.unserved, result.ready.capabilities.connections.route("codex"));
     try std.testing.expectEqual(@as(u64, 1792918800), result.ready.started_at);
     try std.testing.expectEqual(@as(usize, 17), result.ready.custody_occupied);
@@ -640,15 +636,15 @@ test "Host information is bounded and rejects ambiguous identities and capacity"
     }
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(golden, "/other"));
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0F\",\"active_capacity\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0F\",\"active_capacity\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"connections\":[]}}",
         "/one",
     ));
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"connections\":[]}}",
         "/one",
     ));
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"01\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"01\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"connections\":[]}}",
         "/one",
     ));
     for ([_][]const u8{ "intake_capacity", "descriptor_limit" }) |field| {
@@ -669,7 +665,7 @@ test "Host information is bounded and rejects ambiguous identities and capacity"
     try std.testing.expectEqual(@as(?usize, null), result.ready.descriptor_limit);
     for ([_]struct { needle: []const u8, replacement: []const u8 }{
         .{ .needle = "\"store\":\"/one\"", .replacement = "\"store\":\"/other\",\"store\":\"/one\"" },
-        .{ .needle = "\"bash\":true", .replacement = "\"bash\":false,\"bash\":true" },
+        .{ .needle = "\"connections\":[]", .replacement = "\"connections\":[],\"connections\":[]" },
     }) |case| {
         const duplicated = try std.mem.replaceOwned(u8, std.testing.allocator, golden, case.needle, case.replacement);
         defer std.testing.allocator.free(duplicated);
@@ -677,7 +673,7 @@ test "Host information is bounded and rejects ambiguous identities and capacity"
     }
 }
 
-const host_info_fields_after_version = ",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{\"bash\":true,\"connections\":[{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}]}}";
+const host_info_fields_after_version = ",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{\"connections\":[{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}]}}";
 const current_host_info = "{\"version\":\"" ++ protocol.wire_version ++ "\"" ++ host_info_fields_after_version;
 
 test "Host information requires complete current-wire facts" {
@@ -691,7 +687,7 @@ test "Host information requires complete current-wire facts" {
     try std.testing.expectEqual(@as(usize, 3), facts.custody_occupied);
     try std.testing.expectEqual(@as(u64, 1792918800), facts.started_at);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &facts.instance);
-    try std.testing.expect(facts.paused and facts.capabilities.bash);
+    try std.testing.expect(facts.paused);
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(current_host_info, "/other"));
     const missing_route = try std.mem.replaceOwned(u8, std.testing.allocator, current_host_info, ",\"route\":\"endpoint\"", "");
     defer std.testing.allocator.free(missing_route);
@@ -1006,7 +1002,6 @@ pub const Current = struct {
     pub const Settings = struct {
         reference: JsonString(protocol.max_session_bytes),
         parent: ?JsonString(protocol.session_id_bytes),
-        workspace: JsonString(protocol.max_workspace_bytes),
         connection: JsonString(connection.max_name_bytes),
         model: JsonString(protocol.max_model_bytes),
         revision: ReportId,
@@ -1259,7 +1254,7 @@ pub const Current = struct {
         var body = file_reader.interface.limited(.limited64(bytes), &input);
         var scanner_storage: [protocol.content_window_bytes]u8 = undefined;
         var scanner_allocator = std.heap.FixedBufferAllocator.init(&scanner_storage);
-        var token_storage: [2 * protocol.max_workspace_bytes]u8 = undefined;
+        var token_storage: [2 * protocol.content_window_bytes]u8 = undefined;
         var token_allocator = std.heap.FixedBufferAllocator.init(&token_storage);
         var reader = std.json.Reader.init(scanner_allocator.allocator(), &body.interface);
         defer reader.deinit();
@@ -1278,7 +1273,7 @@ pub const Current = struct {
                 wire.rejected_calls.value != null or wire.actionable_permissions.value != null or wire.background_actions.value != null) return error.InvalidObservation;
             return .unconfigured;
         };
-        if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or !std.fs.path.isAbsolute(settings.workspace.slice()) or settings.model.slice().len == 0 or
+        if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or settings.model.slice().len == 0 or
             (if (settings.parent) |parent| !protocol.validSessionId(parent.slice()) or parent.eql(session) else false) or
             (if (settings.label) |label| !protocol.validLabel(label.slice()) else false) or
             (if (settings.context_estimate.value) |estimate| estimate != null and settings.compaction_trigger == null else false) or
@@ -1489,9 +1484,9 @@ pub const SessionListReply = union(enum) {
     page: SessionListPage,
     failure: ReadFailure,
 
-    pub fn decode(io: std.Io, file: std.Io.File, workspace: ?[]const u8, cursor: SessionListCursor, reply: ReportReply) !SessionListReply {
+    pub fn decode(io: std.Io, file: std.Io.File, cursor: SessionListCursor, reply: ReportReply) !SessionListReply {
         return switch (reply) {
-            .report => |report| .{ .page = try SessionListPage.read(io, file, report.bytes, workspace, cursor) },
+            .report => |report| .{ .page = try SessionListPage.read(io, file, report.bytes, cursor) },
             .command => |command| .{ .failure = try decodeReadFailure(command, false) },
         };
     }
@@ -1512,7 +1507,6 @@ pub const SessionListPage = struct {
                 archive_seq: ?JsonString(20),
                 parent: ?JsonString(protocol.session_id_bytes),
                 creator: ?JsonString(protocol.session_id_bytes),
-                workspace: JsonString(protocol.max_workspace_bytes),
                 connection: JsonString(connection.max_name_bytes),
                 model: JsonString(protocol.max_model_bytes),
                 tools: ReportTools,
@@ -1542,7 +1536,6 @@ pub const SessionListPage = struct {
                 .archive_seq = if (wire.archive_seq) |key| try ActivityPage.id(key, false) else null,
                 .parent = if (wire.parent) |parent| parent.value else null,
                 .creator = if (wire.creator) |creator| creator.value else null,
-                .workspace = wire.workspace.value,
                 .provider = connection.Name.parse(wire.connection.value.slice()) orelse return error.InvalidSessionRow,
                 .model = wire.model.value,
                 .tools = wire.tools.names,
@@ -1569,7 +1562,6 @@ pub const SessionListPage = struct {
                 .reference = wire.reference.slice(),
                 .parent = if (wire.parent) |*parent| parent.slice() else null,
                 .creator = if (wire.creator) |*creator| creator.slice() else null,
-                .workspace = wire.workspace.value.slice(),
                 .model = wire.model.value.slice(),
                 .label = if (wire.label) |*label| label.slice() else null,
             })) return error.InvalidCharacter;
@@ -1599,21 +1591,21 @@ pub const SessionListPage = struct {
             after_reference: ?JsonString(protocol.max_session_bytes) = null,
         },
     };
-    pub fn read(io: std.Io, file: std.Io.File, bytes: u64, workspace: ?[]const u8, cursor: SessionListCursor) !SessionListPage {
+    pub fn read(io: std.Io, file: std.Io.File, bytes: u64, cursor: SessionListCursor) !SessionListPage {
         if (bytes == 0 or bytes > protocol.session_list_reply.max_bytes) return error.InvalidSessionPage;
         cursor.validate() catch return error.InvalidSessionPage;
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
-        var storage: [2 * protocol.max_workspace_bytes + protocol.content_window_bytes]u8 = undefined;
+        var storage: [3 * protocol.content_window_bytes]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
         var reader = std.json.Reader.init(fixed.allocator(), &body.interface);
         defer reader.deinit();
         const wire = std.json.parseFromTokenSourceLeaky(Wire, fixed.allocator(), &reader, .{ .ignore_unknown_fields = true }) catch return error.InvalidSessionPage;
         if (body.remaining != .nothing) return error.InvalidSessionPage;
-        return judge(wire, workspace, cursor);
+        return judge(wire, cursor);
     }
-    fn judge(wire: Wire, workspace: ?[]const u8, cursor: SessionListCursor) error{InvalidSessionPage}!SessionListPage {
+    fn judge(wire: Wire, cursor: SessionListCursor) error{InvalidSessionPage}!SessionListPage {
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("session_list")) return error.InvalidSessionPage;
         var result: SessionListPage = .{
             .count = wire.sessions.count,
@@ -1623,7 +1615,6 @@ pub const SessionListPage = struct {
         };
         for (result.rows[0..result.count], wire.sessions.slice()) |*row, json| row.* = json.value;
         for (result.rows[0..result.count], 0..) |*row, index| {
-            if (workspace) |scope| if (!row.workspace.eql(scope)) return error.InvalidSessionPage;
             for (result.rows[0..index]) |*previous| if (previous.reference.eql(row.reference.slice())) return error.InvalidSessionPage;
         }
         if (result.count + result.left_out.count > protocol.session_list_page_size) return error.InvalidSessionPage;
@@ -1751,7 +1742,7 @@ pub const ArchivedWindowPage = struct {
         var input_buffer: [protocol.content_window_bytes]u8 = undefined;
         var file_reader = file.reader(io, &.{});
         var body = file_reader.interface.limited(.limited64(bytes), &input_buffer);
-        var storage: [2 * protocol.max_workspace_bytes + protocol.content_window_bytes]u8 = undefined;
+        var storage: [3 * protocol.content_window_bytes]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
         var reader = std.json.Reader.init(fixed.allocator(), &body.interface);
         defer reader.deinit();
@@ -2172,12 +2163,11 @@ fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(Accepte
         .configure => {
             try protocol.writeShape(writer, shapes.revision, .{ value.revision, value.created });
             if (value.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
-            if (value.skills) |status| try protocol.writeShape(writer, protocol.configuration_reply.skills, .{status});
-            if (value.configuration) |*config| try writeConfiguration(writer, config);
+            if (value.configuration) |*config| try protocol.writeCreationConfiguration(writer, config);
         },
         .message => {
             try protocol.writeShape(writer, protocol.message_reply.admission, .{value.admission});
-            if (value.configuration) |*config| try writeConfiguration(writer, config);
+            if (value.configuration) |*config| try protocol.writeCreationConfiguration(writer, config);
         },
         .session_stop => try protocol.writeShape(writer, shapes.selection, .{ value.turn, value.admission_cutoff }),
         .session_archive => try protocol.writeShape(writer, shapes.archived, .{value.archived}),
@@ -2187,11 +2177,6 @@ fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(Accepte
         .action_background => try protocol.writeShape(writer, shapes.action_selection, .{ value.kind, value.position }),
         .model_interruption, .permission_decision => {},
     }
-}
-
-fn writeConfiguration(writer: *std.Io.Writer, config: *const @import("creation_receipt.zig").Configuration) !void {
-    const NamesJson = @import("creation_receipt_wire.zig").NamesJson;
-    try protocol.writeShape(writer, protocol.creation_configuration_shape, .{ config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), NamesJson{ .value = config.tools.slice() }, NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger });
 }
 
 pub fn validateInvocationDiagnostic(status: u16, version: []const u8, diagnostic: InvocationDiagnostic) error{InvalidResponse}!void {
@@ -2473,7 +2458,7 @@ pub const JsonWorkState = struct {
                 .cause = wire.cause.value.?.value,
                 .attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter,
             } },
-            .bash => .{ .bash = .{
+            .tool => .{ .tool = .{
                 .since = since,
                 .call = if (wire.call.value) |text| number(text, true) catch return error.InvalidCharacter else null,
                 .description = if (wire.description.value.?) |text| text.value else null,
@@ -2630,9 +2615,6 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
         .presentation = .{ .line = maximum.value.value.line, .sign = .failed, .code = .infrastructure_shutdown, .publication_position = std.math.maxInt(i64) },
     };
     facts.work = .{ .read_version = .{ .instance = @splat(0xab), .generation = std.math.maxInt(u64) }, .work = .{ .state = .{ .approval = .{ .since = std.math.maxInt(i64) } }, .turn = std.math.maxInt(i64), .operation = std.math.maxInt(i64) - 1, .first_action = std.math.maxInt(i64) - 2 }, .revision = std.math.maxInt(i64) };
-    @memset(facts.work.workspace.bytes[0..protocol.max_workspace_bytes], 0x01);
-    facts.work.workspace.bytes[0] = '/';
-    facts.work.workspace.len = protocol.max_workspace_bytes;
     var page_buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var page_writer = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writePage(&page_writer, &facts);
@@ -2651,7 +2633,6 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
 test "a grouped Activity reply continues outside its last range and rejects overlaps and raw readers" {
     const range: activity_facts.StepRange = .{ .first = .{ .position = 3, .ordinal = 1 }, .last = .{ .position = 7, .ordinal = 3 }, .first_at = 200, .last_at = 100, .count = 6 };
     var facts: protocol.ActivityFacts = .{ .end = 9, .more = true, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/work");
     var buffer: [4096]u8 = undefined;
     for ([_]@FieldType(ActivityCursor, "direction"){ .forward, .backward }) |direction| {
         const cursor: ActivityCursor = .{ .view = .grouped, .limit = 1, .direction = direction };
@@ -2709,7 +2690,6 @@ test "activity page preserves its work" {
         .revision = 1,
         .work = .{ .state = .{ .finished = .{ .since = 2 } }, .turn = 1, .operation = 1 },
     } };
-    try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     {
         var out = std.Io.Writer.fixed(&buffer);
@@ -2731,7 +2711,6 @@ test "Activity work carries a lossless retry offer and accepts its absence" {
         },
     } };
     try facts.work.work.state.failed.code.set("provider_authentication_failed");
-    try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     try activity_reply.writePage(&out, &facts);
@@ -2762,7 +2741,6 @@ test "CLI-17 activity_served_work" {
         .revision = 1,
         .work = .{ .state = .{ .working = .{ .since = 1 } }, .turn = 1, .operation = 2, .actions = .{ .stop = true, .interrupt = .{ .turn = 1, .operation = 2 } } },
     } };
-    try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     for (0..2) |i| {
         if (i == 1) facts.work.work.actions.interrupt = null;
@@ -2783,7 +2761,6 @@ test "CLI-17 activity_served_work" {
 
 test "an instruction row carries a Turn and a revision together, or neither" {
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/work");
     const content: @import("content_value.zig").Reference = .{ .length = 3, .digest = @splat(0xab) };
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     for ([_]struct { turn: ?u64, revision: ?u64, valid: bool }{
@@ -2811,7 +2788,6 @@ test "an instruction row carries a Turn and a revision together, or neither" {
 
 test "a skill row carries a valid name and a text no larger than a SKILL.md may be" {
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     const largest = @import("skill_reference.zig").max_skill_bytes;
     for ([_]struct { name: []const u8, length: u64, valid: bool }{
@@ -2842,7 +2818,6 @@ test "a skill row carries a valid name and a text no larger than a SKILL.md may 
 
 test "activity page creator is required nullable canonical provenance" {
     var facts: protocol.ActivityFacts = .{ .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     for ([_]?[]const u8{ null, "cr3at0" }) |creator| {
         facts.work.creator = if (creator) |reference| try .from(reference) else null;
@@ -2869,7 +2844,6 @@ test "activity page creator is required nullable canonical provenance" {
 
 test "activity page requires a canonical read version" {
     var facts: protocol.ActivityFacts = .{ .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1 } };
-    try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     try activity_reply.writePage(&out, &facts);
@@ -2906,7 +2880,6 @@ test "activity page delta variants validate tokens and preserve the cursor" {
     }) |invalid| try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(invalid, .{}));
 
     var facts: protocol.ActivityFacts = .{ .end = 40, .aggregates = .{ .as_of = 40 }, .token = token, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/w");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try activity_reply.writePage(&writer, &facts);
@@ -2930,7 +2903,6 @@ test "activity page delta variants validate tokens and preserve the cursor" {
 
 test "INS-7 the integration empty queue matches the Activity writer and decoder" {
     var facts: protocol.ActivityFacts = .{ .end = 40, .aggregates = .{ .as_of = 40 }, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-    try facts.work.workspace.set("/w");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try activity_reply.writePage(&writer, &facts);
@@ -2941,7 +2913,6 @@ test "INS-7 the integration empty queue matches the Activity writer and decoder"
 
 test "an activity page's queued Messages are none or a span at its boundary" {
     var facts: protocol.ActivityFacts = .{ .end = 40, .aggregates = .{ .as_of = 40 }, .work = .{ .work = .{ .state = .{ .working = .{ .since = 1 } } }, .revision = 1 } };
-    try facts.work.workspace.set("/w");
     const Case = struct { queued: protocol.Queued, valid: bool };
     const reference: content_value.Reference = .{ .length = 1, .digest = @splat(1) };
     const text: content_value.Available = .{ .value = .{ .text = reference } };
@@ -2983,7 +2954,6 @@ test "an activity page's aggregates are read exactly when every kind is asked fo
             var facts: protocol.ActivityFacts = .{ .end = 40, .direction = direction, .count = rows, .more = more, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
             if (rows != 0) facts.items[0] = .{ .position = 7, .at = 1, .value = .{ .session_changed = .{ .revision = 2, .field = .label } } };
             if (as_of) |value| facts.aggregates = .{ .as_of = value };
-            try facts.work.workspace.set("/w");
             var buffer: [activity_reply.max_page_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
             try activity_reply.writePage(&writer, &facts);
@@ -3024,7 +2994,6 @@ test "a turn_ended row's ending agrees with its saved code, content and report, 
         var facts: protocol.ActivityFacts = .{ .end = 2, .aggregates = .{ .as_of = 2 }, .count = 2, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = case.ending == .done } } };
         facts.items[1] = .{ .position = 2, .at = 1, .value = .{ .turn_ended = .{ .session = .{ .bytes = "k7m2qx".*, .len = 6 }, .turn = 1, .operation = 1, .ending = case.ending, .code = code, .content = case.content, .report = case.report orelse .empty } } };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -3050,7 +3019,6 @@ test "an activity row carries its time, and a Message's rows carry its admission
     }) |case| {
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = case.at, .value = case.value };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -3060,7 +3028,6 @@ test "an activity row carries its time, and a Message's rows carry its admission
     }
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
     facts.items[0] = .{ .position = 1, .at = 7, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = content.text } } } } };
-    try facts.work.workspace.set("/w");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try activity_reply.writePage(&writer, &facts);
@@ -3078,7 +3045,6 @@ test "an activity Message's content travels as its value or as unavailable on ev
         const message: protocol.ActivityItem.Message = .{ .admission = 1, .key = .{}, .turn = 1, .state = .applied, .content = content, .admitted_at = 7 };
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 7, .value = if (kind == .user) .{ .user = message } else .{ .admission = message } };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -3094,7 +3060,6 @@ test "an assistant row's answer travels as text or as unavailable, and a parts a
     for ([_]content_value.Available{ .{ .value = .{ .text = reference } }, .unavailable, .{ .value = .{ .parts = .{ .identity = reference, .owner = .{ .message = 1 } } } } }) |content| {
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 7, .value = .{ .assistant = .{ .content = content, .final = true } } };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -3127,7 +3092,6 @@ test "a tool result, instruction, skill, AGENTS.md, reasoning or compaction summ
             errdefer std.debug.print("{s} with {s} content\n", .{ @tagName(value), @tagName(content) });
             var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
             facts.items[0] = .{ .position = 1, .ordinal = if (value == .tool_result) 1 else 0, .at = 7, .value = value };
-            try facts.work.workspace.set("/w");
             var buffer: [activity_reply.max_page_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
             try activity_reply.writePage(&writer, &facts);
@@ -3163,7 +3127,6 @@ test "an activity Message's origin travels as one value and its row kind must ad
         };
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 7, .value = value };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -3202,9 +3165,9 @@ test "SUI-47 work state wire preserves owned facts" {
         .{ .working = .{ .since = 3 } },
         .{ .working = .{ .since = 3, .compaction = true } },
         .{ .retrying = .{ .since = 4, .due_at_ms = 4_500, .cause = cause, .attempt = 2 } },
-        .{ .bash = .{ .since = 5, .call = 0, .description = description, .running = 1, .approvals = 0 } },
-        .{ .bash = .{ .since = 5, .call = 3, .description = null, .running = 2, .approvals = 3 } },
-        .{ .bash = .{ .since = 5, .call = null, .description = description, .running = 1, .approvals = 0 } },
+        .{ .tool = .{ .since = 5, .call = 0, .description = description, .running = 1, .approvals = 0 } },
+        .{ .tool = .{ .since = 5, .call = 3, .description = null, .running = 2, .approvals = 3 } },
+        .{ .tool = .{ .since = 5, .call = null, .description = description, .running = 1, .approvals = 0 } },
         .{ .approval = .{ .since = 6 } },
         .{ .stopping = .{ .since = 7 } },
         .{ .finished = .{ .since = 8 } },
@@ -3235,12 +3198,12 @@ test "SUI-47 work state wire preserves owned facts" {
         }
     }
     for ([_][]const u8{
-        "{\"kind\":\"bash\",\"since\":\"5\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":\"3\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":\"3\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
     }, [_]?u64{ null, 3 }) |bytes, call| {
         const parsed = try std.json.parseFromSlice(JsonWorkState, std.testing.allocator, bytes, .{});
         defer parsed.deinit();
-        try std.testing.expectEqual(call, parsed.value.value.bash.call);
+        try std.testing.expectEqual(call, parsed.value.value.tool.call);
     }
     for ([_]bool{ false, true }) |compaction| {
         var bytes: [80]u8 = undefined;
@@ -3252,7 +3215,7 @@ test "SUI-47 work state wire preserves owned facts" {
     for ([_][]const u8{
         "{\"kind\":\"idle\",\"since\":\"1\",\"cause\":\"stop\"}",
         "{\"kind\":\"retrying\",\"since\":\"4\",\"due_at_ms\":\"4500\",\"cause\":\"c\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"running\":\"1\",\"approvals\":\"0\"}",
         "{\"kind\":\"working\",\"since\":\"3\",\"call\":\"0\"}",
         "{\"kind\":\"pending\",\"since\":\"3\",\"compaction\":true}",
         "{\"kind\":\"working\",\"since\":\"3\",\"compaction\":null}",
@@ -3261,9 +3224,9 @@ test "SUI-47 work state wire preserves owned facts" {
         "{\"kind\":\"pending\",\"since\":\"0\"}",
         "{\"kind\":\"pending\",\"since\":2}",
         "{\"kind\":\"later\",\"since\":\"2\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":\"0\",\"description\":\"\",\"running\":\"1\",\"approvals\":\"0\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":\"0\",\"description\":null,\"running\":\"0\",\"approvals\":\"0\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":0,\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":\"0\",\"description\":\"\",\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":\"0\",\"description\":null,\"running\":\"0\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":0,\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
         "{\"kind\":\"failed\",\"since\":\"9\",\"code\":\"\",\"resets_at\":null}",
         "{\"kind\":\"failed\",\"since\":\"9\",\"code\":\"provider_http_401\",\"resets_at\":\"5\"}",
         "{\"kind\":\"stopped\",\"since\":\"10\",\"cause\":\"timeout\"}",
@@ -3602,12 +3565,12 @@ fn listValidationCase0() !void {
     const digest = @as([64]u8, @splat('a'));
     const facts = "\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"parent\":\"p33rs1\",\"creator\":\"cr3at0\",\"label\":\"Review \\u0050R\",\"created_at\":\"1792925000\",\"state_change_at\":\"1792925300\",\"subtree_state_change_at\":\"1792925400\",\"descendant_count\":\"2\",\"descendant_needs_you_count\":\"1\",\"revision\":\"3\",\"end\":\"9\"," ++
         "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":{\"session\":\"p33rs1\"},\"content\":{\"type\":\"text\",\"bytes\":\"5\",\"sha256\":\"" ++ digest ++ "\"}}," ++
-        "\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1792925300\",\"call\":\"0\",\"description\":\"Run the tests\",\"running\":\"1\",\"approvals\":\"0\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"},\"decide\":null,\"retry_offer\":null}}," ++
+        "\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1792925300\",\"call\":\"0\",\"description\":\"Run the tests\",\"running\":\"1\",\"approvals\":\"0\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"},\"decide\":null,\"retry_offer\":null}}," ++
         "\"peers\":{\"from_person_at\":\"1792925200\"}";
-    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2q\\u0078\",\"archive_seq\":null,\"workspace\":\"/w\\nµ\",\"connection\":\"codex\",\"model\":\"m\\\"\",\"tools\":[\"bash\"],\"permission_mode\":\"ask\"," ++
+    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2q\\u0078\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\\\"\",\"tools\":[\"shell\"],\"permission_mode\":\"ask\"," ++
         facts ++ ",\"extra\":[null,{\"discard\":true}]}" ++ testing_list_facts ++ "null,\"extra\":1}";
     try file.writePositionalAll(io, wire, 0);
-    const decoded = try SessionListReply.decode(io, file, "/w\nµ", .{}, .{ .report = .{ .bytes = wire.len } });
+    const decoded = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = wire.len } });
     const page = &decoded.page;
     try file.writePositionalAll(io, &@as([wire.len]u8, @splat('x')), 0);
     try std.testing.expectEqual(@as(usize, 1), page.count);
@@ -3615,7 +3578,6 @@ fn listValidationCase0() !void {
     try std.testing.expectEqualStrings("k7m2qx", row.reference.slice());
     try std.testing.expectEqualStrings("p33rs1", row.parent.?.slice());
     try std.testing.expectEqualStrings("cr3at0", row.creator.?.slice());
-    try std.testing.expectEqualStrings("/w\nµ", row.workspace.slice());
     try std.testing.expectEqualStrings("Review PR", row.label.?.slice());
     try std.testing.expectEqual(@as(u64, 1792925000), row.created_at);
     try std.testing.expectEqual(@as(u64, 1792925300), row.state_change_at);
@@ -3625,13 +3587,13 @@ fn listValidationCase0() !void {
     try std.testing.expectEqual(@as(u64, 9), row.end);
     try std.testing.expectEqualStrings("p33rs1", row.first_message.?.sender.?.session.slice());
     try std.testing.expectEqual(@as(u64, 1792925300), row.work.state.since());
-    try std.testing.expectEqualStrings("Run the tests", row.work.state.bash.description.?.slice());
+    try std.testing.expectEqualStrings("Run the tests", row.work.state.tool.description.?.slice());
     try std.testing.expectEqualDeep(@import("session_work.zig").Actions{ .stop = true, .interrupt = .{ .turn = 2, .operation = 6 } }, row.work.actions);
     try std.testing.expectEqual(@as(?u64, 1792925200), row.peers.from_person_at);
     var output: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output);
     try page.writeJson(&writer);
-    try std.testing.expectEqualStrings("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/w\\nµ\",\"connection\":\"codex\",\"model\":\"m\\\"\",\"tools\":[\"bash\"],\"permission_mode\":\"ask\"," ++
+    try std.testing.expectEqualStrings("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"reference\":\"k7m2qx\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\\\"\",\"tools\":[\"shell\"],\"permission_mode\":\"ask\"," ++
         "\"parent\":\"p33rs1\",\"creator\":\"cr3at0\",\"label\":\"Review PR\"" ++ facts["\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"parent\":\"p33rs1\",\"creator\":\"cr3at0\",\"label\":\"Review \\u0050R\"".len..] ++ "}" ++ testing_list_facts ++ "null}", writer.buffered());
     var exhausted = std.Io.Writer.fixed(&.{});
     try std.testing.expectError(error.WriteFailed, page.writeJson(&exhausted));
@@ -3642,12 +3604,12 @@ fn listValidationCase0() !void {
         const missing = try std.mem.replaceOwned(u8, std.testing.allocator, wire, field, "");
         defer std.testing.allocator.free(missing);
         try file.writePositionalAll(io, missing, 0);
-        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, missing.len, "/w\nµ", .{}));
+        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, missing.len, .{}));
     }
     const collision = try std.mem.replaceOwned(u8, std.testing.allocator, wire, "\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"}", "\"interrupt\":null");
     defer std.testing.allocator.free(collision);
     try file.writePositionalAll(io, collision, 0);
-    const decoded_collision = try SessionListReply.decode(io, file, "/w\nµ", .{}, .{ .report = .{ .bytes = collision.len } });
+    const decoded_collision = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = collision.len } });
     const other = decoded_collision.page.rows[0].work;
     try std.testing.expectEqualDeep(row.work.state, other.state);
     try std.testing.expectEqual(row.work.turn, other.turn);
@@ -3664,7 +3626,7 @@ test "Session list reply owns read failure facts without asserting absence or ad
     const file = try tmp.dir.createFile(io, "empty-report", .{ .read = true });
     defer file.close(io);
     var wire = ("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"extension\":null}").*;
-    const reply = try SessionListReply.decode(io, file, null, .{}, .{ .command = .{ .status = 503, .body = &wire } });
+    const reply = try SessionListReply.decode(io, file, .{}, .{ .command = .{ .status = 503, .body = &wire } });
     @memset(&wire, 'x');
     try std.testing.expectEqual(@as(u16, 503), reply.failure.status);
     try std.testing.expectEqualStrings("busy", reply.failure.diagnostic.type.slice());
@@ -3680,7 +3642,7 @@ test "Session list byte range rejects zero instead of decoding an older page" {
     defer file.close(io);
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire, 0);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = 0 } }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = 0 } }));
 }
 
 test "Session list byte range reads a shorter overwritten prefix without changing borrowed storage" {
@@ -3689,11 +3651,11 @@ test "Session list byte range reads a shorter overwritten prefix without changin
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "page", .{ .read = true });
     defer file.close(io);
-    const old = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"old\",\"archive_seq\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"}" ++ testing_list_facts ++ "null}";
+    const old = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"old\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"}" ++ testing_list_facts ++ "null}";
     const current = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, old, 0);
     try file.writePositionalAll(io, current, 0);
-    const reply = try SessionListReply.decode(io, file, "/w", .{}, .{ .report = .{ .bytes = current.len } });
+    const reply = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = current.len } });
     try std.testing.expectEqual(@as(usize, 0), reply.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
     var bytes: [old.len]u8 = undefined;
@@ -3714,7 +3676,7 @@ test "Session list byte range rejects physical EOF before promised completion" {
     defer file.close(io);
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire, 0);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = wire.len + 1 } }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = wire.len + 1 } }));
 }
 
 test "Session list byte range rejects a promise excluding the final delimiter" {
@@ -3725,7 +3687,7 @@ test "Session list byte range rejects a promise excluding the final delimiter" {
     defer file.close(io);
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire, 0);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = wire.len - 1 } }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = wire.len - 1 } }));
 }
 
 test "Session list byte range validates junk inside and ignores junk outside the promise" {
@@ -3736,11 +3698,11 @@ test "Session list byte range validates junk inside and ignores junk outside the
     defer file.close(io);
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire ++ "false", 0);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = wire.len + 5 } }));
-    const reply = try SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = wire.len } });
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = wire.len + 5 } }));
+    const reply = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = wire.len } });
     try std.testing.expectEqual(@as(usize, 0), reply.page.count);
     try file.writePositionalAll(io, wire ++ " \n\r", 0);
-    const spaced = try SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = wire.len + 3 } });
+    const spaced = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = wire.len + 3 } });
     try std.testing.expectEqual(@as(usize, 0), spaced.page.count);
 }
 
@@ -3748,7 +3710,7 @@ fn listValidationCase1() !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const row = "{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/other\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}";
+    const row = "{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}";
     inline for (.{
         "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
@@ -3761,11 +3723,11 @@ fn listValidationCase1() !void {
         const file = try tmp.dir.createFile(io, std.fmt.comptimePrint("page-{d}", .{index}), .{ .read = true });
         defer file.close(io);
         try file.writePositionalAll(io, wire, 0);
-        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, null, .{}));
+        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, .{}));
     }
-    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/other\",\"connection\":\"codex\",\"model\":\"m\",";
+    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\",";
     inline for (.{
-        "\"tools\":[\"bash\",\"bash\"],\"permission_mode\":\"ask\"",
+        "\"tools\":[\"shell\",\"shell\"],\"permission_mode\":\"ask\"",
         "\"tools\":null,\"permission_mode\":\"ask\"",
         "\"tools\":[0],\"permission_mode\":\"ask\"",
         "\"tools\":[],\"permission_mode\":0",
@@ -3777,7 +3739,7 @@ fn listValidationCase1() !void {
         defer file.close(io);
         const wire = prefix ++ suffix ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
         try file.writePositionalAll(io, wire, 0);
-        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, null, .{}));
+        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, .{}));
     }
     const settings = prefix ++ "\"tools\":[],\"permission_mode\":\"ask\"";
     {
@@ -3785,7 +3747,7 @@ fn listValidationCase1() !void {
         defer file.close(io);
         const wire = settings ++ testing_started_row_facts ++ "}" ++ testing_list_facts ++ "null}";
         try file.writePositionalAll(io, wire, 0);
-        const page = try SessionListPage.read(io, file, wire.len, null, .{});
+        const page = try SessionListPage.read(io, file, wire.len, .{});
         try std.testing.expectEqual(@as(?protocol.Peer, null), page.rows[0].first_message.?.sender);
     }
     for ([_][2][]const u8{
@@ -3841,7 +3803,7 @@ fn listValidationCase1() !void {
         var buffer: [2048]u8 = undefined;
         const wire = try std.fmt.bufPrint(&buffer, "{s}{s}{s}{s}}}" ++ testing_list_facts ++ "null}}", .{ settings, facts[0..at], case[1], facts[at + case[0].len ..] });
         try file.writePositionalAll(io, wire, 0);
-        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, null, .{}));
+        try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, .{}));
     }
 }
 
@@ -3850,7 +3812,7 @@ fn testingListPage(buffer: []u8, references: []const []const u8, facts: []const 
     try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[");
     for (references, 0..) |reference, index| {
         if (index != 0) try writer.writeAll(",");
-        try writer.print("{{\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"reference\":\"{s}\",\"archive_seq\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"", .{reference});
+        try writer.print("{{\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"reference\":\"{s}\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"", .{reference});
         try writer.writeAll(testing_row_details ++ "}");
     }
     try writer.writeAll(facts);
@@ -3900,10 +3862,10 @@ test "a since reply answers its request's token: unchanged, changed rows in ID o
         const wire = try testingListPage(&buffer, case.references, case.facts);
         try file.writePositionalAll(io, wire, 0);
         if (!case.valid) {
-            try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, null, case.cursor));
+            try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, wire.len, case.cursor));
             continue;
         }
-        const page = try SessionListPage.read(io, file, wire.len, null, case.cursor);
+        const page = try SessionListPage.read(io, file, wire.len, case.cursor);
         try std.testing.expectEqual(case.references.len, page.count);
         var output: [8192]u8 = undefined;
         var writer = std.Io.Writer.fixed(&output);
@@ -3912,7 +3874,7 @@ test "a since reply answers its request's token: unchanged, changed rows in ID o
     }
     const wire = try testingListPage(&buffer, &eight, "],\"left_out\":[],\"delta\":\"changed\",\"since\":\"abababababababababababababababab.48\",\"next\":{\"through\":\"48\",\"after_reference\":\"d00007\"}}");
     try file.writePositionalAll(io, wire, 0);
-    const changed = try SessionListPage.read(io, file, wire.len, null, asked);
+    const changed = try SessionListPage.read(io, file, wire.len, asked);
     try std.testing.expectEqualDeep(SessionListCursor{ .since = since, .changed = .{ .through = 48, .after_reference = "d00007".* } }, changed.next.?);
     try changed.next.?.validate();
 }
@@ -3954,17 +3916,17 @@ test "Session list page without a next cursor ends both initial and continuing w
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "terminal", .{ .read = true });
     defer file.close(io);
-    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
+    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire, 0);
     inline for (.{ SessionListCursor{}, SessionListCursor{ .before = 8 } }) |cursor| {
-        const reply = try SessionListReply.decode(io, file, null, cursor, .{ .report = .{ .bytes = wire.len } });
+        const reply = try SessionListReply.decode(io, file, cursor, .{ .report = .{ .bytes = wire.len } });
         try std.testing.expectEqual(@as(usize, 1), reply.page.count);
         try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
     }
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, null, .{ .before = 1 }, .{ .report = .{ .bytes = wire.len } }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, .{ .before = 1 }, .{ .report = .{ .bytes = wire.len } }));
     const empty = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, empty, 0);
-    const reply = try SessionListReply.decode(io, file, null, .{ .before = 1 }, .{ .report = .{ .bytes = empty.len } });
+    const reply = try SessionListReply.decode(io, file, .{ .before = 1 }, .{ .report = .{ .bytes = empty.len } });
     try std.testing.expectEqual(@as(usize, 0), reply.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), reply.page.next);
 }
@@ -3977,7 +3939,7 @@ test "Session list reads an empty full page that continues" {
     defer file.close(io);
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "{\"before\":\"8\"}}";
     try file.writePositionalAll(io, wire, 0);
-    const page = try SessionListPage.read(io, file, wire.len, null, .{});
+    const page = try SessionListPage.read(io, file, wire.len, .{});
     try std.testing.expectEqual(@as(usize, 0), page.count);
     try std.testing.expectEqual(@as(u64, 8), page.next.?.before);
 }
@@ -3988,14 +3950,14 @@ test "Session list rows retain host tool names" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "tools", .{ .read = true });
     defer file.close(io);
-    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[\"bash\",\"fetch_page\"],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
+    const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"connection\":\"codex\",\"model\":\"m\",\"tools\":[\"fetch_page\",\"shell\"],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}" ++ testing_list_facts ++ "null}";
     try file.writePositionalAll(io, wire, 0);
-    const page = try SessionListPage.read(io, file, wire.len, null, .{});
-    try std.testing.expectEqualStrings("bash fetch_page", page.rows[0].tools.names.slice());
+    const page = try SessionListPage.read(io, file, wire.len, .{});
+    try std.testing.expectEqualStrings("fetch_page shell", page.rows[0].tools.names.slice());
     var buffer: [protocol.session_list_reply.max_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try page.writeRowsJson(&writer);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"tools\":[\"bash\",\"fetch_page\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"tools\":[\"fetch_page\",\"shell\"]") != null);
 }
 
 fn listValidationCase2() !void {
@@ -4004,8 +3966,6 @@ fn listValidationCase2() !void {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "maximum", .{ .read = true });
     defer file.close(io);
-    var workspace = @as([protocol.max_workspace_bytes]u8, @splat(1));
-    workspace[0] = '/';
     const model = @as([protocol.max_model_bytes]u8, @splat(1));
     const text = @as([protocol.max_label_bytes]u8, @splat(1));
     var bytes: [protocol.content_window_bytes]u8 = undefined;
@@ -4013,13 +3973,12 @@ fn listValidationCase2() !void {
     const writer = &output.interface;
     try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[");
     const largest = std.math.maxInt(i64);
-    var maximal: protocol.SessionRow = .{ .read_version = .{ .instance = @splat(0xab), .generation = std.math.maxInt(u64) }, .archive_state = .archiving, .provider = @import("connection.zig").Name.parse("codex").?, .tools = try .of(&.{"bash"}), .permission_mode = .bypass, .label = .{}, .created_at = largest, .state_change_at = largest, .subtree_state_change_at = largest, .descendant_count = largest, .descendant_needs_you_count = largest, .revision = largest, .end = largest };
+    var maximal: protocol.SessionRow = .{ .read_version = .{ .instance = @splat(0xab), .generation = std.math.maxInt(u64) }, .archive_state = .archiving, .provider = @import("connection.zig").Name.parse("codex").?, .tools = try .of(&.{"shell"}), .permission_mode = .bypass, .label = .{}, .created_at = largest, .state_change_at = largest, .subtree_state_change_at = largest, .descendant_count = largest, .descendant_needs_you_count = largest, .revision = largest, .end = largest };
     maximal.archive_seq = largest;
     maximal.creator = .{};
     try maximal.creator.?.set("zzzzzz");
     maximal.parent = .{};
     try maximal.parent.?.set("zzzzzz");
-    try maximal.workspace.set(&workspace);
     try maximal.model.set(&model);
     try maximal.label.?.set(&text);
     maximal.first_message = .{ .position = largest, .admission = largest, .admitted_at = largest, .sender = .{ .session = .{} }, .content = .{ .value = .{ .parts = .{ .identity = .{ .length = protocol.max_sqlite_content_bytes, .digest = @splat(0xff) }, .owner = .{ .message = largest } } } } };
@@ -4027,7 +3986,7 @@ fn listValidationCase2() !void {
     const call_text = @as([protocol.max_tool_description_bytes]u8, @splat(1));
     var description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
     try description.set(&call_text);
-    maximal.work = .{ .state = .{ .bash = .{ .since = largest, .call = largest, .description = description, .running = largest, .approvals = largest } }, .turn = largest, .operation = largest, .first_action = largest };
+    maximal.work = .{ .state = .{ .tool = .{ .since = largest, .call = largest, .description = description, .running = largest, .approvals = largest } }, .turn = largest, .operation = largest, .first_action = largest };
     maximal.peers = .{ .from_person_at = largest };
     for (0..8) |index| {
         if (index != 0) try writer.writeAll(",");
@@ -4041,30 +4000,28 @@ fn listValidationCase2() !void {
     const length = try file.length(io);
     try std.testing.expect(length > protocol.content_window_bytes);
     try std.testing.expect(length <= protocol.session_list_reply.max_bytes);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, protocol.session_list_reply.max_bytes + 1, &workspace, .{ .before = 23 }));
-    const page = try SessionListPage.read(io, file, length, &workspace, .{ .before = 23 });
+    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, protocol.session_list_reply.max_bytes + 1, .{ .before = 23 }));
+    const page = try SessionListPage.read(io, file, length, .{ .before = 23 });
     try std.testing.expectEqual(@as(usize, 8), page.count);
     try std.testing.expectEqual(@as(u64, 19), page.next.?.before);
     for (page.rows[0..8], 0..) |*row, index| {
         try std.testing.expectEqualDeep(maximal.read_version, row.read_version);
         try std.testing.expectEqual(@as(u8, @intCast('0' + index)), row.reference.bytes[0]);
         try std.testing.expectEqual(protocol.session_id_bytes, row.reference.len);
-        try std.testing.expectEqualStrings(&workspace, row.workspace.slice());
         try std.testing.expectEqualStrings(&model, row.model.slice());
-        try std.testing.expect(std.mem.eql(u8, row.tools.names.slice(), "bash") and row.permission_mode == .bypass);
+        try std.testing.expect(std.mem.eql(u8, row.tools.names.slice(), "shell") and row.permission_mode == .bypass);
         try std.testing.expectEqualStrings(&text, row.label.?.slice());
-        try std.testing.expectEqualStrings(&call_text, row.work.state.bash.description.?.slice());
+        try std.testing.expectEqualStrings(&call_text, row.work.state.tool.description.?.slice());
     }
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, "/wrong", .{}));
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .before = 19 }));
-    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .before = 11 }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, .{ .before = 19 }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, .{ .before = 11 }));
     const tail = testing_list_facts ++ "{\"before\":\"19\"}}";
     const prefix_length = length - tail.len;
     try file.writePositionalAll(io, testing_list_facts ++ "{\"before\":\"01\"}}", prefix_length);
-    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, &workspace, .{}, .{ .report = .{ .bytes = length } }));
+    try std.testing.expectError(error.InvalidSessionPage, SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = length } }));
     const terminal = testing_list_facts ++ "null}";
     try file.writePositionalAll(io, terminal, prefix_length);
-    const last = try SessionListReply.decode(io, file, &workspace, .{}, .{ .report = .{ .bytes = prefix_length + terminal.len } });
+    const last = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = prefix_length + terminal.len } });
     try std.testing.expectEqual(@as(usize, 8), last.page.count);
     try std.testing.expectEqual(@as(?SessionListCursor, null), last.page.next);
     try (SessionListCursor{ .before = 23 }).validate();
@@ -4091,7 +4048,7 @@ test "ADM-27 keyed observation preserves input identity across states" {
     const address = try MessageAddress.init("/store", "k7m2qx", "k");
     inline for (.{
         .{ "queued", "", ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1762329000\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
-        .{ "processing", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
+        .{ "processing", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
         .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
         .{ "waiting_for_permission", "", ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
         .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
@@ -4398,7 +4355,7 @@ test "keyed observation rejects contradictory permission work variants" {
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = body }, "k"));
     }
     const body = testing_observation_prefix ++ testing_observation_message ++ ",\"state\":\"processing\"" ++ testing_observation_input ++ testing_observation_queue ++ testing_observation_binding ++
-        ",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"1\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}";
+        ",\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"1\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}";
     const observed = try CommandObservation.parse(.{ .status = 200, .body = body }, "k");
     try std.testing.expectEqual(.processing, observed.state.?);
     try std.testing.expectEqual(@as(?u64, 57), observed.work.?.first_action);
@@ -4520,7 +4477,7 @@ test "Current reads deleted instructions, output schema and answer as unavailabl
     const file = try tmp.dir.createFile(io, "current", .{ .read = true });
     defer file.close(io);
     const unavailable = "{\"type\":\"unavailable\"}";
-    const session = "{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ unavailable ++ ",\"output_schema\":" ++ unavailable ++ ",\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
+    const session = "{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ unavailable ++ ",\"output_schema\":" ++ unavailable ++ ",\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
     const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":" ++ session ++ ",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"finished\",\"since\":\"1\"},\"turn\":\"1\",\"operation\":\"1\",\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":{\"code\":\"completed\",\"content\":" ++ unavailable ++ "}},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
     try file.writePositionalAll(io, report, 0);
     const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } });
@@ -4549,7 +4506,7 @@ test "Current settings preserve decimal token heuristics in projections" {
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "current", .{ .read = true });
     defer file.close(io);
-    const wire = "{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":\"high\",\"reasoning_effort_override\":\"high\",\"compaction_trigger\":\"100000\",\"output_reservation\":\"16384\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
+    const wire = "{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":\"high\",\"reasoning_effort_override\":\"high\",\"compaction_trigger\":\"100000\",\"output_reservation\":\"16384\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
     const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":" ++ wire ++ ",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
     try file.writePositionalAll(io, report, 0);
     const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } });
@@ -4558,15 +4515,15 @@ test "Current settings preserve decimal token heuristics in projections" {
     try std.testing.expectEqual(protocol.ReasoningEffort.high, reply.current.settings.reasoning_effort.?.value);
     try std.testing.expectEqual(protocol.ReasoningEffort.high, reply.current.settings.reasoning_effort_override.?.value);
     for ([_]struct { fields: []const u8, names: []const u8, loaded: u8 }{
-        .{ .fields = "\"tools\":[\"bash\"],\"loaded_tools\":[]", .names = "bash", .loaded = 0 },
-        .{ .fields = "\"tools\":[\"bash\",\"fetch_page\"],\"loaded_tools\":[\"bash\",\"fetch_page\"]", .names = "bash fetch_page", .loaded = 2 },
+        .{ .fields = "\"tools\":[\"message_agent\"],\"loaded_tools\":[]", .names = "message_agent", .loaded = 0 },
+        .{ .fields = "\"tools\":[\"fetch_page\",\"message_agent\"],\"loaded_tools\":[\"fetch_page\",\"message_agent\"]", .names = "fetch_page message_agent", .loaded = 2 },
     }) |case| {
         const changed = try std.mem.replaceOwned(u8, std.testing.allocator, report, "\"tools\":[],\"loaded_tools\":[]", case.fields);
         defer std.testing.allocator.free(changed);
         try file.writePositionalAll(io, changed, 0);
         const settings = (try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = changed.len } })).current.settings;
         try std.testing.expectEqualStrings(case.names, settings.tools.names.names.slice());
-        try std.testing.expect(settings.tools.set.contains(.bash) and !settings.tools.set.contains(.web_search));
+        try std.testing.expect(settings.tools.set.contains(.message_agent) and !settings.tools.set.contains(.web_search));
         try std.testing.expectEqual(case.loaded, settings.loaded_tools.names.count);
     }
     try file.writePositionalAll(io, report, 0);
@@ -4684,7 +4641,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
     var output = file.writerStreaming(io, &buffer);
     const writer = &output.interface;
     const reference = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @bitCast(@as([4][16]u8, @splat("0123456789abcdef".*)))) ++ "\"}";
-    try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":\"p33rs1\",\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"exact\\u0001model\",\"revision\":\"17\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ reference ++ ",\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":\"Review PR 412\",\"created_at\":\"1792925000\"},\"pending_messages\":\"2\",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1792925300\"},\"turn\":\"37\",\"operation\":\"91\",\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":{\"code\":\"failed_saved\",\"content\":null}},\"peers\":{\"from_person_at\":\"1792925300\"},\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,\"content\":" ++ reference ++ "},\"selected_message\":\"\",\"recent_messages\":[");
+    try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":\"p33rs1\",\"connection\":\"codex\",\"model\":\"exact\\u0001model\",\"revision\":\"17\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":" ++ reference ++ ",\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":\"Review PR 412\",\"created_at\":\"1792925000\"},\"pending_messages\":\"2\",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1792925300\"},\"turn\":\"37\",\"operation\":\"91\",\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":{\"code\":\"failed_saved\",\"content\":null}},\"peers\":{\"from_person_at\":\"1792925300\"},\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,\"content\":" ++ reference ++ "},\"selected_message\":\"\",\"recent_messages\":[");
     for (0..10) |i| {
         if (i != 0) try writer.writeAll(",");
         try writer.print("{{\"turn\":\"{d}\",\"message\":\"key/{d}\",\"outcome\":\"completed\"}}", .{ 30 - i, i });
@@ -4730,7 +4687,7 @@ const background_presentation = "{\"line\":{\"before\":\"Run parser tests\",\"pe
 const background_latest = "{\"ordinal\":\"1\",\"published_at\":\"1792925450\",\"text\":" ++ background_reference ++ ",\"line\":\"watching the release\"}";
 
 fn backgroundReport(comptime rows: []const u8) []const u8 {
-    return "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[" ++ rows ++ "],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+    return "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":{\"reference\":\"k7m2qx\",\"parent\":null,\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":null,\"reasoning_effort_override\":null,\"compaction_trigger\":null,\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"},\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[" ++ rows ++ "],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
 }
 
 fn backgroundRow(comptime tool: []const u8, comptime server: []const u8, comptime values: []const u8, comptime latest: []const u8) []const u8 {
@@ -4744,7 +4701,7 @@ test "Current background actions decode their values and latest value and re-enc
     const file = try tmp.dir.createFile(io, "current", .{ .read = true });
     defer file.close(io);
     const valid = backgroundReport(
-        "{\"action\":\"2001\",\"tool\":\"bash\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":" ++ background_latest ++ "}," ++
+        "{\"action\":\"2001\",\"tool\":\"shell\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":" ++ background_latest ++ "}," ++
             "{\"action\":\"2002\",\"tool\":\"watch_github\",\"server\":\"docs\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}",
     );
     try file.writePositionalAll(io, valid, 0);
@@ -4752,15 +4709,15 @@ test "Current background actions decode their values and latest value and re-enc
     var rendered: [8192]u8 = undefined;
     var json = std.Io.Writer.fixed(&rendered);
     try reply.current.writeJson(io, file, &json);
-    const expected = "\"background_actions\":[{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2001\",\"tool\":\"bash\",\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":" ++ background_latest ++ "}," ++
+    const expected = "\"background_actions\":[{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2001\",\"tool\":\"shell\",\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":" ++ background_latest ++ "}," ++
         "{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2002\",\"tool\":\"watch_github\",\"server\":\"docs\",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}],\"execution\":";
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), expected) != null);
 
     const invalid = [_][]const u8{
-        backgroundReport(backgroundRow("bash", "", "0", background_latest)),
-        backgroundReport(backgroundRow("bash", "", "2", background_latest)),
-        backgroundReport(backgroundRow("bash", "", "1", "null")),
-        backgroundReport(backgroundRow("bash", ",\"server\":\"\"", "0", "null")),
+        backgroundReport(backgroundRow("shell", "", "0", background_latest)),
+        backgroundReport(backgroundRow("shell", "", "2", background_latest)),
+        backgroundReport(backgroundRow("shell", "", "1", "null")),
+        backgroundReport(backgroundRow("shell", ",\"server\":\"\"", "0", "null")),
         backgroundReport(backgroundRow("", "", "0", "null")),
     };
     for (invalid) |bad| {
@@ -4848,7 +4805,6 @@ test "Current reads every field and list the Host writes and writes each back un
     const current: session_report.Current = .{
         .reference = "k7m2qx",
         .parent = "09azvw",
-        .workspace = "/w",
         .provider = connection.Name.parse("codex").?,
         .model = "m",
         .compaction_trigger = 9000,
@@ -4859,8 +4815,8 @@ test "Current reads every field and list the Host writes and writes each back un
         .reasoning_effort = .high,
         .reasoning_effort_override = .high,
         .revision = 17,
-        .tools = &.{"bash"},
-        .loaded_tools = &.{"bash"},
+        .tools = &.{"shell"},
+        .loaded_tools = &.{"shell"},
         .app_tools = &.{"notify"},
         .permission_mode = .ask,
         .instructions = text,
@@ -4966,7 +4922,6 @@ test "a background Action's tool name a database team deleted travels as unavail
 test "a hosted call travels as its presentation alone, in the activity, a deleted target as unavailable" {
     const presentation: protocol.ToolPresentation = .{ .line = try protocol.ToolLine.plain("Search \"zig\""), .code = .failed, .sign = .failed, .publication_position = 7 };
     var facts: protocol.ActivityFacts = .{ .end = 9, .aggregates = .{ .as_of = 9 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-    try facts.work.workspace.set("/w");
     var action: protocol.ActivityItem.HostedAction = .{ .kind = .search, .targets_total = 3, .pattern = .unavailable };
     try action.targets.append(.{ .text = .{ .length = 4, .digest = @splat(1) } });
     try action.targets.append(.unavailable);
@@ -5005,7 +4960,6 @@ test "a hosted call's action names nothing under none and serves as many targets
         var action: protocol.ActivityItem.HostedAction = .{ .kind = case.kind, .targets_total = case.total, .pattern = if (case.pattern) .{ .text = .{ .length = 2, .digest = @splat(9) } } else null };
         for (0..case.served) |index| try action.targets.append(.{ .text = .{ .length = index, .digest = @splat(1) } });
         var facts: protocol.ActivityFacts = .{ .end = 9, .aggregates = .{ .as_of = 9 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-        try facts.work.workspace.set("/w");
         facts.items[0] = .{ .position = 7, .at = 5, .value = .{ .hosted_call = .{ .presentation = presentation, .action = action } } };
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -5023,7 +4977,6 @@ test "INS-21 a session_changed row decodes with a report only for a refused late
             for ([_]bool{ false, true }) |has_text| {
                 for ([_]bool{ false, true }) |has_provider| {
                     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 2 } };
-                    try facts.work.workspace.set("/w");
                     facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .session_changed = .{ .revision = revision, .field = field, .provider = if (has_provider) @import("connection.zig").Name.parse("work") else null } } };
                     if (has_text) {
                         facts.items[0].value.session_changed.report = failure_report.Report.ofMessage("unsupported_value: high \"effort\" is not supported");
@@ -5049,7 +5002,6 @@ test "approval activity accepts own and forwarded ordinals and validates child s
             var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
             facts.items[0] = .{ .position = 1, .ordinal = ordinal, .at = 1, .value = .{ .approval_requested = .{ .session = .{}, .action = 1, .operation = 1, .call_ordinal = 0 } } };
             try facts.items[0].value.approval_requested.session.set(session);
-            try facts.work.workspace.set("/w");
             var buffer: [activity_reply.max_page_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
             try activity_reply.writePage(&writer, &facts);
@@ -5077,7 +5029,6 @@ test "call and approval activity round trip saved inline description tool and se
     }) |value| {
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 1, .value = value };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -5097,7 +5048,6 @@ test "a call's name, call id and arguments each travel as text or as unavailable
         fields[deleted] = null;
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .call = .{ .position = 1, .operation = 2, .turn = 1, .call_ordinal = 0, .action = 3, .rejection = null, .fields = fields } } };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -5126,7 +5076,6 @@ test "approval and ending activity require a valid explicit child session" {
     }) |value| {
         var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         facts.items[0] = .{ .position = 1, .at = 1, .value = value };
-        try facts.work.workspace.set("/w");
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
@@ -5135,6 +5084,61 @@ test "approval and ending activity require a valid explicit child session" {
             const malformed = try std.mem.replaceOwned(u8, std.testing.allocator, writer.buffered(), "\"session\":\"k7m2qx\",", replacement);
             defer std.testing.allocator.free(malformed);
             try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(malformed, .{}));
+        }
+    }
+}
+
+test "only historical creation receipts retain the original directory across Host and client rendering" {
+    const replies = @import("command_reply.zig");
+    const host = @import("host_reply.zig");
+    const session = try protocol.Bounded(protocol.max_session_bytes).from("k7m2qx");
+    const content: protocol.content_value.Reference = .{ .length = 3, .digest = @splat(1) };
+    const targets = [_]MutationTarget{ .configure, .{ .message = .{ .creates_session = true, .bytes = content.length, .digest = content.digest } } };
+    for (targets) |target| {
+        for (std.enums.values(enum { fresh, replay, historical })) |scenario| {
+            const replay = scenario != .fresh;
+            var configuration: replies.CreationConfiguration = .{
+                .connection = connection.Name.parse("codex").?,
+                .model = try .from("example-model"),
+                .reasoning_effort = null,
+                .tools = .{},
+                .loaded_tools = .{},
+                .permission_mode = .ask,
+                .compaction_trigger = null,
+            };
+            if (scenario == .historical) {
+                configuration.workspace = .{};
+                try configuration.workspace.?.set("/removed/\"project\"");
+                try configuration.tools.set("bash");
+            }
+            var response: protocol.ResponseBuffer = .{};
+            switch (target) {
+                .configure => try response.render(host.renderConfigureReply, .{ "", replies.ConfigureReply{ .accepted = .{
+                    .session = session,
+                    .replayed = replay,
+                    .revision = 1,
+                    .created = true,
+                    .configuration = &configuration,
+                } } }),
+                .message => try response.render(host.renderMessageReply, .{ "", replies.MessageReply{ .accepted = .{
+                    .session = session,
+                    .replayed = replay,
+                    .admission_id = 1,
+                    .content = .{ .text = content },
+                    .configuration = &configuration,
+                } } }),
+                else => unreachable,
+            }
+            const answer = try decodeMutationReply(.{ .status = 200, .body = response.slice() }, "", target).answer;
+            var buffer: [2048]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            try writeMutationAnswerJson(&writer, &answer, session.slice(), target);
+            try std.testing.expect(std.mem.indexOf(u8, response.slice(), writer.buffered()) != null);
+            if (scenario == .historical) {
+                try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"workspace\":\"/removed/\\\"project\\\"\",\"tools\":[\"bash\"]") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, response.slice(), "\"workspace\"") == null);
+            }
         }
     }
 }
@@ -5198,7 +5202,7 @@ test "Configure choice is a closed object on addressed acceptances only" {
     }
     const rejected = "\"status\":\"rejected\",\"code\":\"unknown_session\"";
     const member = ",\"choice\":" ++ valid;
-    inline for (.{ accepted ++ "true", accepted ++ "false,\"skills\":\"reloaded\"", rejected }) |fields| {
+    inline for (.{ accepted ++ "true", rejected }) |fields| {
         const invalid = direct ++ direct_address ++ fields ++ member ++ direct_tail;
         try std.testing.expectError(error.InvalidResponse, decodeMutationReply(.{ .status = 200, .body = invalid }, "k7m2qx", .configure).answer);
     }
@@ -5260,96 +5264,10 @@ test "keyed observation requires valid delta since and shape-specific facts" {
     }
 }
 
-pub fn decodeSkillSuggestions(gpa: std.mem.Allocator, bytes: []const u8, query: []const u8) !@import("skill_suggestions.zig").Page {
-    const suggestion = @import("skill_suggestions.zig");
-    const completion = @import("skill_completion.zig");
-    const Text = @import("json_scalar.zig").Text;
-    const Entry = struct { name: Text, description: Text };
-    const Entries = struct {
-        values: []const Entry,
-        pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-            if (try source.next() != .array_begin) return error.UnexpectedToken;
-            var values: std.ArrayList(Entry) = .empty;
-            while (try source.peekNextTokenType() != .array_end) {
-                if (values.items.len == suggestion.capacity) return error.LengthMismatch;
-                const entry = try std.json.innerParse(Entry, a, source, options);
-                if (entry.name.slice.len == 0 or entry.name.slice.len > 64 or entry.description.slice.len == 0 or entry.description.slice.len > 4096) return error.LengthMismatch;
-                if (!std.unicode.utf8ValidateSlice(entry.name.slice) or !std.unicode.utf8ValidateSlice(entry.description.slice)) return error.InvalidCharacter;
-                try values.append(a, entry);
-            }
-            _ = try source.next();
-            return .{ .values = values.items };
-        }
-    };
-    const Wire = struct { version: JsonString(8), type: JsonString(32), revision: JsonString(20), total: JsonString(20), entries: Entries };
-    if (bytes.len > protocol.skill_suggestions_reply.max_bytes) return error.InvalidResponse;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .max_value_len = 4096 }) catch return error.InvalidResponse;
-    if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("skill_suggestions")) return error.InvalidResponse;
-    const revision = std.fmt.parseInt(u64, wire.revision.slice(), 10) catch return error.InvalidResponse;
-    const total = std.fmt.parseInt(usize, wire.total.slice(), 10) catch return error.InvalidResponse;
-    if (total > 4096 or wire.entries.values.len != @min(total, suggestion.capacity)) return error.InvalidResponse;
-    var previous: ?struct { name: []const u8, matched: completion.Match } = null;
-    for (wire.entries.values) |entry| {
-        const name = entry.name.slice;
-        const matched = completion.match(query, name, entry.description.slice) orelse return error.InvalidResponse;
-        if (previous) |last| {
-            if (completion.order(last.matched, last.name, matched, name) != .lt) return error.InvalidResponse;
-        }
-        previous = .{ .name = name, .matched = matched };
-    }
-    const entries = try gpa.alloc(suggestion.Entry, wire.entries.values.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (entries[0..initialized]) |entry| {
-            gpa.free(entry.name);
-            gpa.free(entry.description);
-        }
-        gpa.free(entries);
-    }
-    for (wire.entries.values, 0..) |entry, index| {
-        const name = try gpa.dupe(u8, entry.name.slice);
-        errdefer gpa.free(name);
-        const description = try gpa.dupe(u8, entry.description.slice);
-        entries[index] = .{ .name = name, .description = description };
-        initialized += 1;
-    }
-    return .{ .entries = entries, .revision = revision, .total = total };
-}
-
-test "CM-48 inline skills suggestion replies preserve Host relevance order" {
-    const header = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"skill_suggestions\",\"revision\":\"7\",\"total\":";
-    const exact = "{\"name\":\"research\",\"description\":\"Investigate a question\"}";
-    const prefix = "{\"name\":\"research-notes\",\"description\":\"Write notes\"}";
-    const inside = "{\"name\":\"market-research\",\"description\":\"Study a market\"}";
-    const description = "{\"name\":\"govuk-style\",\"description\":\"Edit research write-ups\"}";
-    const other_description = "{\"name\":\"writing\",\"description\":\"Summarise research\"}";
-    const ranked = header ++ "\"5\",\"entries\":[" ++ exact ++ "," ++ prefix ++ "," ++ inside ++ "," ++ description ++ "," ++ other_description ++ "]}";
-    var page = try decodeSkillSuggestions(std.testing.allocator, ranked, "RESEARCH");
-    defer page.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 7), page.revision);
-    try std.testing.expectEqual(@as(usize, 5), page.total);
-    const expected = [_][]const u8{ "research", "research-notes", "market-research", "govuk-style", "writing" };
-    for (expected, page.entries) |name, entry| try std.testing.expectEqualStrings(name, entry.name);
-    const single = header ++ "\"1\",\"entries\":[";
-    const pair = header ++ "\"2\",\"entries\":[";
-    for ([_][]const u8{
-        single ++ "{\"name\":\"research\",\"description\":\"A skill\",\"path\":\"/not-public\"}]}",
-        single ++ "]}",
-        single ++ "{\"name\":3,\"description\":\"A skill\"}]}",
-        single ++ "{\"name\":\"unrelated\",\"description\":\"A skill\"}]}",
-        pair ++ description ++ "," ++ exact ++ "]}",
-        pair ++ other_description ++ "," ++ description ++ "]}",
-        pair ++ exact ++ "," ++ exact ++ "]}",
-    }) |wire| try std.testing.expectError(error.InvalidResponse, decodeSkillSuggestions(std.testing.allocator, wire, "research"));
-}
-
 test "activity golden model call null evidence and zero usage roundtrip" {
     const facts = try std.testing.allocator.create(protocol.ActivityFacts);
     defer std.testing.allocator.destroy(facts);
-    facts.* = .{ .end = 4, .aggregates = .{ .as_of = 4 }, .count = 1, .work = .{ .revision = 1, .workspace = .{ .len = 0 }, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/w");
+    facts.* = .{ .end = 4, .aggregates = .{ .as_of = 4 }, .count = 1, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     facts.items[0] = .{ .position = 4, .at = 7, .value = .{ .model_call = .{
         .operation = 4,
         .model = .{ .len = 0 },
@@ -5413,7 +5331,7 @@ test "Session pin list ranks round trip as positive decimal strings" {
     const pinned = try std.mem.replaceOwned(u8, std.testing.allocator, unpinned, "\"pin_order\":null", "\"pin_order\":\"9223372036854775807\"");
     defer std.testing.allocator.free(pinned);
     try file.writePositionalAll(io, pinned, 0);
-    const decoded = try SessionListReply.decode(io, file, "/w", .{}, .{ .report = .{ .bytes = pinned.len } });
+    const decoded = try SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = pinned.len } });
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(i64)), decoded.page.rows[0].pin_order);
     var output: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&output);
@@ -6002,7 +5920,6 @@ test "session search page preserves exact Activity addresses and rejects invalid
 
 test "Activity diagnostics retain timer provenance and refuse a different model operation" {
     var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-    try facts.work.workspace.set("/w");
     facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .turn_ended = .{
         .session = try .from("k7m2qx"),
         .turn = 1,

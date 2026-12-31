@@ -24,7 +24,6 @@ pub const AcceptedConfiguration = struct {
     revision: u64 = 0,
     created: bool = false,
     configuration: ?*const CreationConfiguration = null,
-    skills: ?mutation_answer.SkillsReloadStatus = null,
     choice: ?@import("chat_choice.zig").Choice = null,
     session: Bounded(session_id.max_reference_bytes) = .{},
 };
@@ -709,7 +708,7 @@ test "shape decoder refuses foreign fields by object path and preserves rejectio
 test "shape decoder reads the protocol configure reply shape" {
     const D = Decoder(protocol.configuration_reply.accepted, .{
         protocol.configuration_reply.accepted,
-        protocol.configuration_reply.accepted_skills,
+        protocol.configuration_reply.accepted_choice,
         protocol.configuration_reply.rejected,
         protocol.configuration_reply.conflict,
     });

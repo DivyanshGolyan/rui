@@ -40,15 +40,11 @@ pub const Spec = struct {
 
     pub fn replyShapes(comptime self: Spec, comptime Wire: type) type {
         const r = self.Reply(Wire);
-        if (@hasDecl(r, "accepted_choice")) return Shapes(.{ r.accepted, r.accepted_create, r.accepted_skills, r.accepted_choice, r.rejected });
-        return Shapes(if (@hasDecl(r, "accepted_create"))
-            (if (@hasDecl(r, "accepted_skills")) .{ r.accepted, r.accepted_create, r.accepted_skills, r.rejected } else if (@hasDecl(r, "rejected_parts")) .{ r.accepted, r.accepted_create, r.rejected, r.rejected_parts } else .{ r.accepted, r.accepted_create, r.rejected })
-        else if (@hasDecl(r, "accepted_skills"))
-            .{ r.accepted, r.accepted_skills, r.rejected }
-        else if (@hasDecl(r, "rejected_parts"))
-            .{ r.accepted, r.rejected, r.rejected_parts }
-        else
-            .{ r.accepted, r.rejected });
+        return switch (kindFor(self)) {
+            .configure => Shapes(.{ r.accepted, r.accepted_create, r.legacy_accepted_create, r.accepted_choice, r.rejected }),
+            .message => Shapes(.{ r.accepted, r.accepted_create, r.legacy_accepted_create, r.rejected, r.rejected_parts }),
+            else => Shapes(.{ r.accepted, r.rejected }),
+        };
     }
 
     pub fn observationDecoderShapes(comptime self: Spec, comptime Wire: type) type {
@@ -208,7 +204,6 @@ const ConfigureRequest = struct {
     pub fn schema(comptime S: type) type {
         const r = S.Wire.configure_request;
         return Shape(r.head ++ .{S.Configuration} ++ .{
-            S.Optional(r.reload_skills),
             S.Optional(r.require_model),
             S.Optional(r.preset),
         } ++ r.tail);
@@ -267,7 +262,7 @@ pub fn spec(comptime kind: CommandKind) Spec {
             .fence_message = "message save",
             .route = "/v1/message",
             .reply_type = "message_reply",
-            .summary = "Sends a Message to a Session, or creates the Session when `session` is empty. Retried by its key. Each `/name` word in the text that names a skill in the recipient's catalog appends that skill to what the model reads; the text is saved as written. Only an empty `session` carries (and requires) `configuration`; `require_model` refuses the Message unless the Session's provider, or the new Session's, is served. The body starts with the client environment, `X-Rui-Environment-Bytes` long, before the JSON.",
+            .summary = "Sends a Message to a Session, or creates the Session when `session` is empty. Retried by its key. Only an empty `session` carries (and requires) `configuration`; `require_model` refuses the Message unless the Session's provider, or the new Session's, is served.",
             .Request = MessageRequest,
             .Observation = MessageObservation,
             .is_control = false,

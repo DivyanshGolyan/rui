@@ -3,7 +3,6 @@ const Bounded = @import("bounded.zig").Bounded;
 const session_archive = @import("session_archive.zig");
 const session_id = @import("session_id.zig");
 const store_path = @import("store_path.zig");
-const workspace_path = @import("workspace_path.zig");
 const change_ring = @import("change_ring.zig");
 const cli_value = @import("cli_value.zig");
 const ToolsField = @import("command_input.zig").ToolsField;
@@ -22,7 +21,6 @@ pub const ListDelta = enum { not_modified, changed, full, window };
 pub const ListSessions = struct {
     archive: session_archive.Filter = .active,
     store: Bounded(store_path.max_bytes) = .{},
-    workspace: ?Bounded(workspace_path.max_bytes) = null,
     before: u64 = 0,
     since: ?change_ring.Token = null,
     changed: ?ChangedCursor = null,
@@ -48,7 +46,7 @@ pub const ListSessions = struct {
         if (self.before > std.math.maxInt(i64)) return error.InvalidCursor;
         if (self.since != null and self.before != 0) return error.InvalidCursor;
         if (self.window) |window| {
-            if (self.archive != .archived or self.workspace != null or self.since != null or self.changed != null or self.before != 0) return error.InvalidCursor;
+            if (self.archive != .archived or self.since != null or self.changed != null or self.before != 0) return error.InvalidCursor;
             if (window.rows == 0 or window.rows > max_window_rows) return error.InvalidCursor;
             switch (window.cursor) {
                 .head, .tail => {},
@@ -71,7 +69,6 @@ pub const Row = struct {
     archive_seq: ?ArchiveSeq = null,
     parent: ?[]const u8,
     creator: ?[]const u8 = null,
-    workspace: []const u8,
     provider: connection.Name,
     model: []const u8,
     tools: []const []const u8,
@@ -93,7 +90,6 @@ pub const RowText = struct {
     reference: []const u8,
     parent: ?[]const u8,
     creator: ?[]const u8,
-    workspace: []const u8,
     model: []const u8,
     label: ?[]const u8,
 };
@@ -101,12 +97,12 @@ pub const RowText = struct {
 pub fn validRow(row: *const Row) bool {
     if (connection.Name.parse(row.provider.slice()) == null) return false;
     _ = ToolsField.of(row.tools) catch return false;
-    return validFields(row, .{ .reference = row.reference, .parent = row.parent, .creator = row.creator, .workspace = row.workspace, .model = row.model, .label = row.label });
+    return validFields(row, .{ .reference = row.reference, .parent = row.parent, .creator = row.creator, .model = row.model, .label = row.label });
 }
 
 pub fn validFields(row: anytype, text: RowText) bool {
     if (!session_id.valid(text.reference) or !validLink(text.parent, text.reference) or !validLink(text.creator, text.reference)) return false;
-    if ((text.workspace.len != 0 and !validText(text.workspace, workspace_path.max_bytes)) or !validText(text.model, model_capability.max_model_bytes) or !validLabel(text.label)) return false;
+    if (!validText(text.model, model_capability.max_model_bytes) or !validLabel(text.label)) return false;
     if (!validOptionalNumber(row.pin_order) or !validOptionalNumber(row.archive_seq) or !validOptionalNumber(row.peers.from_person_at)) return false;
     if (!validNumber(row.created_at) or !validNumber(row.state_change_at) or !validNumber(row.subtree_state_change_at) or !validNumber(row.revision)) return false;
     if (row.descendant_count > max_number or row.end > max_number) return false;

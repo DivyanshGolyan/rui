@@ -42,7 +42,6 @@ pub const max_key_bytes = idempotency_key.max_bytes;
 pub const reserved_key_prefix = idempotency_key.reserved_prefix;
 pub const max_session_bytes = session_id.max_reference_bytes;
 pub const max_store_bytes = store_path.max_bytes;
-pub const max_workspace_bytes = workspace_path.max_bytes;
 const spec_content_count = count: {
     var total: usize = 0;
     for (session_settings.entries) |entry| {
@@ -51,7 +50,6 @@ const spec_content_count = count: {
     break :count total;
 };
 pub const max_request_contents = 1 + spec_content_count;
-pub const max_environment_bytes = 64 * 1024;
 pub const max_model_bytes = model_capability.max_model_bytes;
 pub const max_code_bytes = outcome_code.max_bytes;
 pub const max_report_bytes = outcome_code.max_report_bytes;
@@ -105,7 +103,6 @@ pub const ConnectionFact = struct {
 };
 
 pub const HostCapabilities = struct {
-    bash: bool,
     connections: Connections = .{},
 };
 
@@ -273,18 +270,10 @@ pub const Kind = enum {
     activity_content,
     public_parts,
     public_part_content,
-    skill_suggestions,
     model_list,
     mcp_manage,
     tools_reload,
     tools_status,
-};
-
-pub const SkillsReloadStatus = mutation_answer.SkillsReloadStatus;
-
-pub const SkillRequest = struct {
-    operation: enum { invoke, reload } = .invoke,
-    name: ?Bounded(64) = null,
 };
 
 pub const SessionStopCommand = command_input.SessionStopCommand;
@@ -301,7 +290,7 @@ pub const CommandKind = cli_value.CommandKind;
 
 pub fn CommandField(comptime kind: CommandKind) type {
     return switch (kind) {
-        .configure => enum { key, session, configuration, preset, require_model, reload_skills },
+        .configure => enum { key, session, configuration, preset, require_model },
         .message => enum { key, session, configuration, text, parts, require_model },
         .session_stop => enum { key, session },
         .session_archive => enum { key, session, archived },
@@ -427,7 +416,6 @@ pub const HostInfo = struct {
     innodb_doublewrite: ?[]const u8 = null,
     settings_digest: ?[]const u8 = null,
     capabilities: struct {
-        bash: bool,
         connections: []const struct {
             name: []const u8,
             label: []const u8,
@@ -573,12 +561,6 @@ pub const SessionField = session_settings.SessionField;
 pub const ActivityItem = activity_facts.Item;
 
 pub const ReadActivityContent = activity_read.ReadActivityContent;
-pub const ReadSkillSuggestions = struct {
-    store: Bounded(max_store_bytes) = .{},
-    session: ?Bounded(max_session_bytes) = null,
-    workspace: ?Bounded(max_workspace_bytes) = null,
-    prefix: Bounded(64) = .{},
-};
 
 pub const CallActivity = activity_facts.CallActivity;
 pub const Queued = activity_facts.Queued;
@@ -601,20 +583,20 @@ pub const WorkStateJson = struct {
     pub const plain_shape = .{ "{\"kind\":\"", Hole{ .tag = PlainKind }, "\",\"since\":\"", Hole.decimal, "\"}" };
     pub const compacting_shape = .{ "{\"kind\":\"working\",\"since\":\"", Hole.decimal, "\",\"compaction\":true}" };
     pub const retrying_shape = .{ "{\"kind\":\"retrying\",\"since\":\"", Hole.decimal, "\",\"due_at_ms\":\"", Hole.decimal, "\",\"cause\":", Hole{ .string = max_code_bytes }, ",\"attempt\":\"", Hole.decimal, "\"}" };
-    pub const older_bash_shape = .{ "{\"kind\":\"bash\",\"since\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
-    pub const bash_shape = .{ "{\"kind\":\"bash\",\"since\":\"", Hole.decimal, "\",\"call\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
+    pub const older_tool_shape = .{ "{\"kind\":\"tool\",\"since\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
+    pub const tool_shape = .{ "{\"kind\":\"tool\",\"since\":\"", Hole.decimal, "\",\"call\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
     pub const failed_shape = .{ "{\"kind\":\"failed\",\"since\":\"", Hole.decimal, "\",\"code\":", Hole{ .string = max_code_bytes }, ",\"resets_at\":", Hole.optional_id, "}" };
     pub const stopped_shape = .{ "{\"kind\":\"stopped\",\"since\":\"", Hole.decimal, "\",\"cause\":\"", Hole{ .tag = session_work.StopCause }, "\"}" };
-    pub const openapi_shapes = .{ plain_shape, compacting_shape, retrying_shape, bash_shape, older_bash_shape, failed_shape, stopped_shape };
+    pub const openapi_shapes = .{ plain_shape, compacting_shape, retrying_shape, tool_shape, older_tool_shape, failed_shape, stopped_shape };
     pub const max_json_bytes = maxShapeBytes(openapi_shapes);
 
     pub fn writeJson(self: *const WorkStateJson, out: *std.Io.Writer) !void {
         switch (self.state) {
             .working => |value| if (value.compaction) try writeShape(out, compacting_shape, .{value.since}) else try writeShape(out, plain_shape, .{ PlainKind.working, value.since }),
             .retrying => |value| try writeShape(out, retrying_shape, .{ value.since, value.due_at_ms, value.cause.slice(), value.attempt }),
-            .bash => |value| {
+            .tool => |value| {
                 const description = if (value.description) |text| text.slice() else null;
-                if (value.call) |call| try writeShape(out, bash_shape, .{ value.since, call, description, value.running, value.approvals }) else try writeShape(out, older_bash_shape, .{ value.since, description, value.running, value.approvals });
+                if (value.call) |call| try writeShape(out, tool_shape, .{ value.since, call, description, value.running, value.approvals }) else try writeShape(out, older_tool_shape, .{ value.since, description, value.running, value.approvals });
             },
             .failed => |value| try writeShape(out, failed_shape, .{ value.since, value.code.slice(), value.resets_at }),
             .stopped => |value| try writeShape(out, stopped_shape, .{ value.since, value.cause }),
@@ -726,7 +708,6 @@ pub const SessionRow = struct {
     pin_order: ?u64 = null,
     reference: Bounded(max_session_bytes) = .{},
     archive_seq: ?u64 = null,
-    workspace: Bounded(max_workspace_bytes) = .{},
     provider: connection.Name = connection.Name.parse("codex").?,
     model: Bounded(max_model_bytes) = .{},
     tools: ToolsField = .{ .state = .value },
@@ -746,10 +727,11 @@ pub const SessionRow = struct {
     peers: PeerFacts = .{},
 
     pub const json_shape = .{
-        "{\"read_version\":\"", Hole{ .text = change_ring.Token.max_bytes }, "\",\"archive_state\":\"", Hole{ .tag = SessionArchiveState }, "\",\"pin_order\":",         Hole.optional_id,                          ",\"reference\":",                   Hole{ .string = max_session_bytes }, ",\"archive_seq\":",          Hole.optional_id,                            ",\"workspace\":",                      Hole{ .string = max_workspace_bytes },
-        ",\"connection\":\"",   Hole{ .text = connection.max_name_bytes },   "\",\"model\":",           Hole{ .string = max_model_bytes },  ",\"tools\":",               Hole{ .text = max_tool_names_json_bytes }, ",\"permission_mode\":\"",           Hole{ .tag = PermissionMode },       "\",\"parent\":",             Hole{ .optional_string = session_id_bytes }, ",\"creator\":",                        Hole{ .optional_string = session_id_bytes },
-        ",\"label\":",          Hole{ .optional_string = max_label_bytes },  ",\"created_at\":\"",      Hole.decimal,                       "\",\"state_change_at\":\"", Hole.decimal,                              "\",\"subtree_state_change_at\":\"", Hole.decimal,                        "\",\"descendant_count\":\"", Hole.decimal,                                "\",\"descendant_needs_you_count\":\"", Hole.decimal,
-        "\",\"revision\":\"",   Hole.decimal,                                "\",\"end\":\"",           Hole.decimal,                       "\",\"first_message\":",     Hole{ .optional_json = FirstMessage },     ",\"work\":",                        Hole{ .json = SessionWork },         ",\"peers\":",                Hole{ .json = PeerFacts },                   "}",
+        "{\"read_version\":\"",       Hole{ .text = change_ring.Token.max_bytes }, "\",\"archive_state\":\"",              Hole{ .tag = SessionArchiveState },         "\",\"pin_order\":",  Hole.optional_id,                          ",\"reference\":",           Hole{ .string = max_session_bytes }, ",\"archive_seq\":",                 Hole.optional_id,
+        ",\"connection\":\"",         Hole{ .text = connection.max_name_bytes },   "\",\"model\":",                        Hole{ .string = max_model_bytes },          ",\"tools\":",        Hole{ .text = max_tool_names_json_bytes }, ",\"permission_mode\":\"",   Hole{ .tag = PermissionMode },       "\",\"parent\":",                    Hole{ .optional_string = session_id_bytes },
+        ",\"creator\":",              Hole{ .optional_string = session_id_bytes }, ",\"label\":",                          Hole{ .optional_string = max_label_bytes }, ",\"created_at\":\"", Hole.decimal,                              "\",\"state_change_at\":\"", Hole.decimal,                        "\",\"subtree_state_change_at\":\"", Hole.decimal,
+        "\",\"descendant_count\":\"", Hole.decimal,                                "\",\"descendant_needs_you_count\":\"", Hole.decimal,                               "\",\"revision\":\"", Hole.decimal,                              "\",\"end\":\"",             Hole.decimal,                        "\",\"first_message\":",             Hole{ .optional_json = FirstMessage },
+        ",\"work\":",                 Hole{ .json = SessionWork },                 ",\"peers\":",                          Hole{ .json = PeerFacts },                  "}",
     };
     pub const max_json_bytes = shapeBytes(json_shape);
     pub const budget_bytes = 36 * 1024;
@@ -763,7 +745,6 @@ pub const SessionRow = struct {
         pin_order: ?u64 = null,
         reference: []const u8,
         archive_seq: ?u64 = null,
-        workspace: []const u8,
         provider: connection.Name,
         model: []const u8,
         tools: []const u8,
@@ -787,9 +768,10 @@ pub const SessionRow = struct {
         pub fn writeJson(f: *const Fields, out: *std.Io.Writer) !void {
             var token_buffer: [change_ring.Token.max_bytes]u8 = undefined;
             try writeShape(out, json_shape, .{
-                f.read_version.format(&token_buffer), f.archive_state,              f.pin_order, f.reference, f.archive_seq,   f.workspace,  f.provider.slice(), f.model,
-                f.tools,                              f.permission_mode,            f.parent,    f.creator,   f.label,         f.created_at, f.state_change_at,  f.subtree_state_change_at,
-                f.descendant_count,                   f.descendant_needs_you_count, f.revision,  f.end,       f.first_message, f.work,       f.peers,
+                f.read_version.format(&token_buffer), f.archive_state,    f.pin_order,                  f.reference, f.archive_seq, f.provider.slice(), f.model,
+                f.tools,                              f.permission_mode,  f.parent,                     f.creator,   f.label,       f.created_at,       f.state_change_at,
+                f.subtree_state_change_at,            f.descendant_count, f.descendant_needs_you_count, f.revision,  f.end,         f.first_message,    f.work,
+                f.peers,
             });
         }
     };
@@ -812,7 +794,6 @@ pub const SessionRow = struct {
             .pin_order = self.pin_order,
             .reference = self.reference.slice(),
             .archive_seq = self.archive_seq,
-            .workspace = self.workspace.slice(),
             .provider = self.provider,
             .model = self.model.slice(),
             .tools = tools_writer.buffered(),
@@ -925,7 +906,6 @@ fn RequestOf(comptime Custody: type) type {
         activity_content: ReadActivityContent,
         public_parts: PublicParts,
         public_part_content: PublicPartContent,
-        skill_suggestions: ReadSkillSuggestions,
         model_list: struct {
             store: Bounded(max_store_bytes) = .{},
             mode: enum { list, snapshot, refresh, observe, resolve } = .list,
@@ -945,7 +925,7 @@ fn RequestOf(comptime Custody: type) type {
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
                 .app_call_result => |*command| try command.text.removeTemporaryContent(io),
                 .history_import_item => |*command| try command.item.removeTemporaryContent(io),
-                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .diagnostics, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .mcp_manage, .tools_reload, .tools_status => {},
+                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .diagnostics, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .model_list, .mcp_manage, .tools_reload, .tools_status => {},
             }
         }
 
@@ -1050,7 +1030,7 @@ fn ParserOf(comptime Custody: type) type {
                     try self.endCommand(&members);
                 },
                 .configure => {
-                    out.* = .{ .configure = .{ .store = store, .configuration = .{ .workspace = .{ .value = .{ .len = 0 } } } } };
+                    out.* = .{ .configure = .{ .store = store } };
                     try self.parseConfigure(&out.configure, &members);
                 },
                 .message => {
@@ -1168,25 +1148,6 @@ fn ParserOf(comptime Custody: type) type {
                 .public_part_content => {
                     out.* = .{ .public_part_content = .{ .store = store } };
                     try self.parsePublicPartContent(&out.public_part_content, &members);
-                },
-                .skill_suggestions => {
-                    out.* = .{ .skill_suggestions = .{ .store = store } };
-                    const Field = enum { session, workspace, prefix };
-                    var seen: std.enums.EnumSet(Field) = .empty;
-                    while (try self.nextCommandField(Field, &members, &seen)) |field| switch (field) {
-                        .session => {
-                            out.skill_suggestions.session = .{};
-                            try self.readSmallString(&out.skill_suggestions.session.?);
-                        },
-                        .workspace => {
-                            out.skill_suggestions.workspace = .{};
-                            try self.readSmallString(&out.skill_suggestions.workspace.?);
-                        },
-                        .prefix => try self.readSmallString(&out.skill_suggestions.prefix),
-                    };
-                    if (seen.contains(.session) == seen.contains(.workspace) or !seen.contains(.prefix)) return error.MissingField;
-                    if (out.skill_suggestions.session) |session| if (!validSessionId(session.slice())) return error.InvalidSession;
-                    if (out.skill_suggestions.workspace) |workspace| if (workspace.len == 0) return error.InvalidWorkspace;
                 },
             }
             if (!self.source.atEnd()) {
@@ -1513,7 +1474,6 @@ fn ParserOf(comptime Custody: type) type {
                     try self.readSmallString(&out.preset.?);
                 },
                 .require_model => out.require_model = try self.readBoolean(),
-                .reload_skills => out.reload_skills = try self.readBoolean(),
             };
             try require(Field, seen, &.{ .key, .session, .configuration });
         }
@@ -1619,7 +1579,7 @@ fn ParserOf(comptime Custody: type) type {
                 .key => try self.readCommandKey(&out.key),
                 .session => try self.readSmallString(&out.session),
                 .configuration => {
-                    out.configuration = .{ .workspace = .{ .value = .{ .len = 0 } } };
+                    out.configuration = .{};
                     try self.parseConfiguration(&out.configuration.?);
                 },
                 .text => try self.readContent(&out.text, false, true),
@@ -1978,17 +1938,13 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseListSessions(self: *Parser, out: *ListSessions, members: *Members) !void {
-            const Field = enum { workspace, archive, before, since, through, after_reference, window, limit };
+            const Field = enum { archive, before, since, through, after_reference, window, limit };
             var seen: std.enums.EnumSet(Field) = .empty;
             var through: u64 = 0;
             var cursor: ?session_list.ArchivedCursor = null;
             var rows: u64 = 0;
             var reference: Bounded(session_id_bytes) = .{};
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
-                .workspace => if (!try self.readNull()) {
-                    out.workspace = .{ .len = 0 };
-                    try self.readSmallString(&out.workspace.?);
-                },
                 .archive => {
                     var archive: Bounded(16) = .{};
                     try self.readSmallString(&archive);
@@ -2014,7 +1970,7 @@ fn ParserOf(comptime Custody: type) type {
             };
             if (seen.contains(.window) != seen.contains(.limit)) return error.InvalidCursor;
             if (cursor) |at| out.window = .{ .cursor = at, .rows = std.math.cast(u8, rows) orelse return error.InvalidCursor };
-            try require(Field, seen, &.{ .workspace, .before });
+            try require(Field, seen, &.{.before});
             if (seen.contains(.through) or seen.contains(.after_reference)) {
                 if (!seen.contains(.through) or !seen.contains(.after_reference) or out.since == null) return error.InvalidCursor;
                 out.changed = .{ .through = through, .after_reference = reference.bytes[0..session_id_bytes].* };
@@ -2388,7 +2344,7 @@ pub fn parseAgentSpec(comptime Custody: type, arena: std.mem.Allocator, spec: st
     const bytes = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = metadata }, .{});
     var source: MetadataSource = .{ .input = bytes };
     var parser: Requests(Custody).Parser = .{ .source = &source, .captured = captured[0..content_count] };
-    configuration.* = .{ .workspace = .{ .value = .{ .len = 0 } } };
+    configuration.* = .{};
     parser.parseConfiguration(configuration) catch |err| {
         if (parser.spec_field.eql("tools") or parser.spec_field.eql("loadedTools"))
             return try std.fmt.allocPrint(arena, "spec.{s} must be a list of distinct tool names", .{parser.spec_field.slice()});
@@ -2680,14 +2636,6 @@ pub const observe_command_request = struct {
     pub const all = head ++ since ++ tail;
 };
 pub const host_info_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"host_info\",\"store\":", store_hole, "}" };
-pub const skill_suggestions_session_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"skill_suggestions\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"prefix\":", Hole{ .string = 64 }, "}" };
-pub const skill_suggestions_workspace_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"skill_suggestions\",\"store\":", store_hole, ",\"workspace\":", Hole{ .string = max_workspace_bytes }, ",\"prefix\":", Hole{ .string = 64 }, "}" };
-pub const skill_suggestions_reply = struct {
-    pub const entry = .{ "{\"name\":", Hole{ .string = 64 }, ",\"description\":", Hole{ .string = 4096 }, "}" };
-    pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"skill_suggestions\",\"revision\":\"", Hole.decimal, "\",\"total\":\"", Hole.decimal, "\",\"entries\":[" };
-    pub const tail = "]}";
-    pub const max_bytes = shapeBytes(head) + jsonListBytes(24, shapeBytes(entry)) + tail.len;
-};
 pub const model_list_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, "}" };
 pub const model_snapshot_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"snapshot\"}" };
 pub const model_refresh_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"refresh\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, "}" };
@@ -2724,7 +2672,7 @@ pub const inspect_session_request = struct {
     pub const max_bytes = maxShapeBytes(.{ head ++ since ++ tail, head ++ profile ++ tail, head ++ failed_response ++ tail });
 };
 pub const list_sessions_request = struct {
-    pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":", store_hole, ",\"workspace\":", Hole{ .optional_string = max_workspace_bytes } };
+    pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":", store_hole };
     pub const archive = .{ ",\"archive\":\"", Hole{ .tag = SessionArchiveFilter }, "\"" };
     pub const archived_archive = .{",\"archive\":\"archived\""};
     pub const cursor = .{ ",\"before\":\"", Hole.decimal, "\"" };
@@ -2970,7 +2918,6 @@ pub const activity_content_request = struct {
 };
 pub const configure_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"configure\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole, ",\"configuration\":" };
-    pub const reload_skills = .{",\"reload_skills\":true"};
     pub const require_model = .{",\"require_model\":true"};
     pub const preset = .{ ",\"preset\":", Hole{ .string = max_preset_name_bytes } };
     pub const tail = .{"}"};
@@ -2993,15 +2940,14 @@ pub const max_tools_status_request_bytes = shapeBytes(tools_status_request);
 pub const max_inspect_session_request_bytes = inspect_session_request.max_bytes;
 pub const max_session_search_request_bytes = maxShapeBytes(.{ session_search_request.all, session_search_request.head ++ session_search_request.continuation });
 pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, diagnostics_request.max_bytes, max_session_search_request_bytes, maxShapeBytes(.{
-    observe_command_request.all,     host_info_request,                 host_stop_request,
-    host_drain_request,              host_pause_request,                read_result_request,
-    list_sessions_request.all,       read_action_request.all,           read_action_arguments_request,
-    read_action_call_id_request,     activity_search_request.all,       activity_page_request.all,
-    activity_content_request.all,    skill_suggestions_session_request, skill_suggestions_workspace_request,
-    model_list_request,              model_snapshot_request,            model_refresh_request,
-    model_observe_request,           model_resolve_request,             public_parts_request,
-    public_part_content_request.all, tools_reload_request.all,          tools_reload_request.named,
-    tools_status_request,
+    observe_command_request.all,  host_info_request,               host_stop_request,
+    host_drain_request,           host_pause_request,              read_result_request,
+    list_sessions_request.all,    read_action_request.all,         read_action_arguments_request,
+    read_action_call_id_request,  activity_search_request.all,     activity_page_request.all,
+    activity_content_request.all, model_list_request,              model_snapshot_request,
+    model_refresh_request,        model_observe_request,           model_resolve_request,
+    public_parts_request,         public_part_content_request.all, tools_reload_request.all,
+    tools_reload_request.named,   tools_status_request,
 }));
 
 pub fn jsonListBytes(count: usize, comptime item_bytes: usize) usize {
@@ -3011,7 +2957,21 @@ pub fn jsonListBytes(count: usize, comptime item_bytes: usize) usize {
 pub const content_reference_shape = .{ "{\"type\":\"text\",\"bytes\":\"", Hole.decimal, "\",\"sha256\":\"", Hole{ .hex = 32 }, "\"}" };
 pub const parts_reference_shape = .{ "{\"type\":\"parts\",\"bytes\":\"", Hole.decimal, "\",\"sha256\":\"", Hole{ .hex = 32 }, "\"}" };
 
-pub const creation_configuration_shape = .{ ",\"configuration\":{\"connection\":\"", Hole{ .text = connection.max_name_bytes }, "\",\"model\":", Hole{ .string = max_model_bytes }, ",\"reasoning_effort\":", Hole{ .optional_tag = ReasoningEffort }, ",\"workspace\":", Hole{ .string = max_workspace_bytes }, ",\"tools\":", Hole{ .json = @import("creation_receipt_wire.zig").NamesJson }, ",\"loaded_tools\":", Hole{ .json = @import("creation_receipt_wire.zig").NamesJson }, ",\"permission_mode\":\"", Hole{ .tag = cli_value.PermissionMode }, "\",\"compaction_trigger\":", Hole.optional_id, "}" };
+const CreationNames = @import("creation_receipt_wire.zig").NamesJson;
+const creation_head = .{ ",\"configuration\":{\"connection\":\"", Hole{ .text = connection.max_name_bytes }, "\",\"model\":", Hole{ .string = max_model_bytes }, ",\"reasoning_effort\":", Hole{ .optional_tag = ReasoningEffort } };
+const creation_tail = .{ ",\"tools\":", Hole{ .json = CreationNames }, ",\"loaded_tools\":", Hole{ .json = CreationNames }, ",\"permission_mode\":\"", Hole{ .tag = cli_value.PermissionMode }, "\",\"compaction_trigger\":", Hole.optional_id, "}" };
+pub const creation_configuration_shape = creation_head ++ creation_tail;
+pub const legacy_creation_configuration_shape = creation_head ++ .{ ",\"workspace\":", Hole{ .string = workspace_path.max_bytes } } ++ creation_tail;
+
+pub fn writeCreationConfiguration(out: *std.Io.Writer, config: *const @import("creation_receipt.zig").Configuration) !void {
+    const head = .{ config.connection.slice(), config.model.slice(), config.reasoning_effort };
+    const tail = .{ CreationNames{ .value = config.tools.slice() }, CreationNames{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger };
+    if (config.workspace) |*original| {
+        try writeShape(out, legacy_creation_configuration_shape, head ++ .{original.slice()} ++ tail);
+    } else {
+        try writeShape(out, creation_configuration_shape, head ++ tail);
+    }
+}
 
 pub const ChatChoiceJson = struct {
     value: @import("chat_choice.zig").Choice,
@@ -3050,17 +3010,19 @@ pub const mutation_session = .{ ",\"session\":", session_hole };
 pub const configuration_reply = struct {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"" ++ command_spec.spec(.configure).reply_type ++ "\",\"answer\":{\"status\":";
     const execution = "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
-    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session;
+    const replayed = head ++ "\"accepted\",\"replayed\":";
+    const accepted_head = .{ replayed, Hole.boolean } ++ mutation_session;
     const created = command_observation_reply.revision;
     const addressed = command_observation_reply.existing_revision;
-    pub const skills = .{ ",\"skills\":\"", Hole{ .tag = SkillsReloadStatus }, "\"" };
-    pub const accepted = accepted_head ++ created ++ .{execution};
-    pub const accepted_create = accepted_head ++ created ++ creation_configuration_shape ++ .{execution};
-    pub const accepted_skills = accepted_head ++ addressed ++ skills ++ .{execution};
+    pub const accepted_create_head = accepted_head ++ created;
+    pub const accepted_create_tail = .{execution};
+    pub const accepted = accepted_create_head ++ accepted_create_tail;
+    pub const accepted_create = accepted_create_head ++ creation_configuration_shape ++ accepted_create_tail;
+    pub const legacy_accepted_create = .{replayed ++ "true"} ++ mutation_session ++ created ++ legacy_creation_configuration_shape ++ accepted_create_tail;
     pub const accepted_choice = accepted_head ++ addressed ++ ChatChoiceJson.member ++ .{execution};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = ConfigurationRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, execution };
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"" ++ execution };
-    pub const max_bytes = maxShapeBytes(.{ accepted, accepted_create, accepted_skills, accepted_choice, rejected, conflict });
+    pub const max_bytes = maxShapeBytes(.{ accepted, accepted_create, legacy_accepted_create, accepted_choice, rejected, conflict });
 };
 
 pub const message_reply = struct {
@@ -3068,15 +3030,17 @@ pub const message_reply = struct {
     const execution = ",\"execution\":{\"status\":\"queued\"}}";
     pub const admission = .{ ",\"admission\":\"", Hole.decimal, "\"" };
     pub const queue = .{ ",\"queue\":{\"status\":\"queued\",\"admission\":\"", Hole.decimal, "\"}" };
-    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ admission;
-    const accepted_tail = .{ "},\"input\":", Hole{ .json = MessageInputJson } } ++ queue ++ .{execution};
-    pub const accepted = accepted_head ++ accepted_tail;
-    pub const accepted_create = accepted_head ++ creation_configuration_shape ++ accepted_tail;
+    const replayed = head ++ "\"accepted\",\"replayed\":";
+    pub const accepted_create_head = .{ replayed, Hole.boolean } ++ mutation_session ++ admission;
+    pub const accepted_create_tail = .{ "},\"input\":", Hole{ .json = MessageInputJson } } ++ queue ++ .{execution};
+    pub const accepted = accepted_create_head ++ accepted_create_tail;
+    pub const accepted_create = accepted_create_head ++ creation_configuration_shape ++ accepted_create_tail;
+    pub const legacy_accepted_create = .{replayed ++ "true"} ++ mutation_session ++ admission ++ legacy_creation_configuration_shape ++ accepted_create_tail;
     const rejection = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = MessageRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, "},\"input\":" };
     pub const rejected = rejection ++ content_reference_shape ++ .{execution};
     pub const rejected_parts = rejection ++ parts_reference_shape ++ .{execution};
     pub const conflict = .{ head ++ "\"conflict\",\"replayed\":false,\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"idempotency_key_conflict\"}" ++ execution };
-    pub const max_bytes = maxShapeBytes(.{ accepted, accepted_create, rejected, rejected_parts, conflict });
+    pub const max_bytes = maxShapeBytes(.{ accepted, accepted_create, legacy_accepted_create, rejected, rejected_parts, conflict });
 };
 
 pub const session_stop_reply = struct {
@@ -3320,7 +3284,7 @@ pub const host_info_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_info\",\"store\":", Hole{ .string = max_store_bytes }, ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"active_capacity\":\"", Hole.decimal, "\",\"intake_capacity\":\"", Hole.decimal, "\",\"descriptor_limit\":\"", Hole{ .text = Hole.maxBytes(.decimal) }, "\",\"started_at\":\"", Hole.decimal, "\",\"custody_occupied\":\"", Hole.decimal, "\",\"paused\":", Hole.boolean };
     pub const doublewrite = .{ ",\"innodb_doublewrite\":", Hole{ .string = 32 } };
     pub const settings_digest = .{ ",\"settings_digest\":\"", Hole{ .hex = 32 }, "\"" };
-    pub const connections_head = ",\"capabilities\":{\"bash\":true,\"connections\":[";
+    pub const connections_head = ",\"capabilities\":{\"connections\":[";
     pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"account\":", Hole{ .optional_json = AccountEmailJson }, ",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
     pub const connections_tail = "]}}";
     pub const max_bytes = shapeBytes(head) + shapeBytes(doublewrite) + shapeBytes(settings_digest) + shapeBytes(.{connections_head}) +
@@ -3383,7 +3347,6 @@ pub const max_diagnostic_buffer_bytes = blk: {
     for (std.meta.tags(CommandKind)) |kind| {
         const reply = command_spec.spec(kind).Reply(Protocol);
         bytes = @max(bytes, maxShapeBytes(.{ reply.accepted, reply.rejected, reply.conflict }));
-        if (@hasDecl(reply, "accepted_skills")) bytes = @max(bytes, shapeBytes(reply.accepted_skills));
     }
     break :blk @max(@max(bytes, max_host_info_response_bytes), @max(@max(host_stop_ack.len, shapeBytes(host_drain_reply)), shapeBytes(host_pause_reply)));
 };
@@ -3576,8 +3539,6 @@ test "every request renders as JSON with all of its optional members and with no
         .{ host_pause_request, .{ text, true } },
         .{ host_stop_request, .{text} },
         .{ host_drain_request, .{ text, id } },
-        .{ skill_suggestions_session_request, .{ text, text, text } },
-        .{ skill_suggestions_workspace_request, .{ text, text, text } },
         .{ model_list_request, .{text} },
         .{ model_snapshot_request, .{text} },
         .{ model_refresh_request, .{ text, text } },
@@ -3593,9 +3554,9 @@ test "every request renders as JSON with all of its optional members and with no
         .{ inspect.head ++ inspect.since ++ inspect.tail, .{ text, text, no_text } },
         .{ inspect.head ++ inspect.profile ++ inspect.tail, .{ text, text } },
         .{ inspect.head ++ inspect.failed_response ++ inspect.tail, .{ text, text, FailedResponsePart.metadata, id, id } },
-        .{ list.all, .{ text, @as(?[]const u8, text), SessionArchiveFilter.archived, id, text, id, reference[0..] } },
-        .{ list.head ++ list.tail, .{ text, no_text } },
-        .{ list.head ++ list.archived_archive ++ list.cursor ++ list.window ++ list.tail, .{ text, no_text, id, text, id } },
+        .{ list.all, .{ text, SessionArchiveFilter.archived, id, text, id, reference[0..] } },
+        .{ list.head ++ list.cursor ++ list.tail, .{ text, id } },
+        .{ list.head ++ list.archived_archive ++ list.cursor ++ list.window ++ list.tail, .{ text, id, text, id } },
         .{ read_action_request.all, .{ text, text, id, id, id } },
         .{ read_action_request.head ++ read_action_request.tail, .{ text, text, id } },
         .{ read_action_arguments_request, .{ text, text, id } },
@@ -3615,7 +3576,7 @@ test "every request renders as JSON with all of its optional members and with no
         .{ public_part_content_request.head ++ public_part_content_request.tail, .{ text, text, owner, id, id } },
         .{ activity_content_request.all, .{ text, text, id, id, id } },
         .{ activity_content_request.head ++ activity_content_request.tail, .{ text, text, id, id } },
-        .{ configure_request.head ++ object ++ configure_request.reload_skills ++ configure_request.require_model ++ configure_request.preset ++ configure_request.tail, .{ text, text, text, text } },
+        .{ configure_request.head ++ object ++ configure_request.require_model ++ configure_request.preset ++ configure_request.tail, .{ text, text, text, text } },
         .{ configure_request.head ++ object ++ configure_request.tail, .{ text, text, text } },
         .{ message.head ++ message.configuration ++ object ++ message.text ++ string ++ message.text_tail ++ message.require_model ++ message.tail, .{ text, text, text } },
         .{ message.head ++ message.parts ++ array ++ message.require_model ++ message.tail, .{ text, text, text } },
@@ -3926,10 +3887,10 @@ test "Session inspection selects a closed report profile or exact failed respons
     }
 }
 
-test "Session listing wire distinguishes all, exact workspace, continuation, since and invalid cursor" {
-    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"0\"";
+test "Session listing wire distinguishes archive filters, continuation, since and invalid cursor" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"before\":\"0\"";
     const since = ",\"since\":\"abababababababababababababababab.42\"";
-    const Case = struct { json: []const u8, workspace: ?[]const u8 = null, archive: SessionArchiveFilter = .active, before: u64 = 0, since: ?u64 = null, through: ?u64 = null, failure: ?anyerror = null };
+    const Case = struct { json: []const u8, archive: SessionArchiveFilter = .active, before: u64 = 0, since: ?u64 = null, through: ?u64 = null, failure: ?anyerror = null };
     const cases = [_]Case{
         .{ .json = head ++ "}" },
         .{ .json = head ++ ",\"archive\":\"active\"}" },
@@ -3938,12 +3899,14 @@ test "Session listing wire distinguishes all, exact workspace, continuation, sin
         .{ .json = head ++ ",\"archive\":\"archiving\"}", .failure = error.InvalidArchiveFilter },
         .{ .json = head ++ ",\"archive\":null}", .failure = error.InvalidJsonShape },
 
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\\u0001b\",\"before\":\"12\"}", .workspace = "/a\x01b", .before = 12 },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"9223372036854775808\"}", .failure = error.InvalidCursor },
+        .{ .json = head ++ ",\"workspace\":null}", .failure = error.UnexpectedField },
+        .{ .json = head ++ ",\"workspace\":\"/a\"}", .failure = error.UnexpectedField },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"before\":\"12\"}", .before = 12 },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"before\":\"9223372036854775808\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ "}", .since = 42 },
         .{ .json = head ++ since ++ ",\"through\":\"48\",\"after_reference\":\"k7m2qx\"}", .since = 42, .through = 48 },
         .{ .json = head ++ since ++ ",\"through\":\"42\",\"after_reference\":\"k7m2qx\"}", .since = 42, .through = 42 },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"12\"" ++ since ++ "}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"before\":\"12\"" ++ since ++ "}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ ",\"through\":\"41\",\"after_reference\":\"k7m2qx\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ ",\"through\":\"48\",\"after_reference\":\"k7m2qX\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ since ++ ",\"through\":\"48\",\"after_reference\":\"k7m2q\"}", .failure = error.InvalidCursor },
@@ -3960,7 +3923,6 @@ test "Session listing wire distinguishes all, exact workspace, continuation, sin
         const request = (try parseForTest(&parser)).list_sessions;
         try std.testing.expectEqual(case.archive, request.archive);
         try std.testing.expectEqual(case.before, request.before);
-        if (case.workspace) |workspace| try std.testing.expectEqualStrings(workspace, request.workspace.?.slice()) else try std.testing.expect(request.workspace == null);
         try std.testing.expectEqual(case.since, if (request.since) |token| token.generation else null);
         if (request.since) |token| try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xab)), &token.instance);
         try std.testing.expectEqual(case.through, if (request.changed) |changed| changed.through else null);
@@ -3969,7 +3931,7 @@ test "Session listing wire distinguishes all, exact workspace, continuation, sin
 }
 
 test "Archived window wire: the window and its row limit decode both ways, refuse other combinations, and rows and tails encode" {
-    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"archived\",\"before\":\"0\"";
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"archive\":\"archived\",\"before\":\"0\"";
     const Case = struct { json: []const u8, window: ?session_list.ArchivedWindow = null, failure: ?anyerror = null };
     const cases = [_]Case{
         .{ .json = head ++ ",\"window\":\"head\",\"limit\":\"12\"}", .window = .{ .cursor = .head, .rows = 12 } },
@@ -3989,9 +3951,9 @@ test "Archived window wire: the window and its row limit decode both ways, refus
         .{ .json = head ++ ",\"window\":\"below:\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ ",\"window\":\"sideways:4\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ ",\"window\":\"above:9223372036854775808\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"active\",\"before\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\",\"archive\":\"archived\",\"before\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
-        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":null,\"archive\":\"archived\",\"before\":\"12\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"archive\":\"active\",\"before\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"workspace\":\"/a\",\"archive\":\"archived\",\"before\":\"0\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.UnexpectedField },
+        .{ .json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":\"s\",\"archive\":\"archived\",\"before\":\"12\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
         .{ .json = head ++ ",\"since\":\"abababababababababababababababab.42\",\"window\":\"head\",\"limit\":\"12\"}", .failure = error.InvalidCursor },
     };
     for (cases) |case| {
@@ -4013,7 +3975,7 @@ test "Archived window wire: the window and its row limit decode both ways, refus
         out.end = 0;
         var text: [session_list.archived_cursor_text_bytes]u8 = undefined;
         try writeShape(&out, list_sessions_request.head ++ list_sessions_request.archive ++ list_sessions_request.cursor ++ list_sessions_request.window ++ list_sessions_request.tail, .{
-            "s", @as(?[]const u8, null), SessionArchiveFilter.archived, @as(u64, 0), session_list.formatArchivedCursor(cursor, &text), @as(u64, rows),
+            "s", SessionArchiveFilter.archived, @as(u64, 0), session_list.formatArchivedCursor(cursor, &text), @as(u64, rows),
         });
         var source: MetadataSource = .{ .input = out.buffered() };
         var parser = Tested.Parser{ .source = &source };
@@ -4123,10 +4085,9 @@ test "omitted loaded tools preserve pre-T4a Configure and creating Message diges
 test "SessionRow borrowed fields preserve offered tool names" {
     const fields: SessionRow.Fields = .{
         .reference = "peer",
-        .workspace = "/w",
         .provider = connection.Name.parse("codex").?,
         .model = "model",
-        .tools = "[\"bash\",\"offered_tool\"]",
+        .tools = "[\"echo\",\"offered_tool\"]",
         .permission_mode = .ask,
         .parent = null,
         .label = null,
@@ -4144,7 +4105,8 @@ test "SessionRow borrowed fields preserve offered tool names" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try fields.writeJson(&out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"tools\":[\"bash\",\"offered_tool\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"tools\":[\"echo\",\"offered_tool\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"workspace\"") == null);
     try std.testing.expect(out.written().len <= SessionRow.max_json_bytes);
 }
 
@@ -4227,6 +4189,8 @@ test "WIR-1 wire_object_grammar" {
     const i64_past = "\"9223372036854775808\"";
     const cases = [_]struct { json: []const u8, failure: ?anyerror = null, route: ?Kind = null }{
         .{ .json = "{\"version\":\"" ++ other_wire_version ++ "\",\"kind\":\"host_info\",\"store\":\"s\"}", .failure = error.WrongWireVersion },
+        .{ .json = "{\"kind\":\"configure\",\"store\":\"s\",\"key\":\"k\",\"session\":\"\",\"configuration\":{\"model\":\"m\"},\"version\":\"" ++ other_wire_version ++ "\"}", .failure = error.WrongWireVersion },
+        .{ .json = v ++ "\"kind\":\"skill_suggestions\",\"store\":\"s\",\"session\":\"k7m2qx\",\"prefix\":\"\"}", .failure = error.UnknownCommand },
         .{ .json = v ++ "\"kind\":\"host_info\",\"store\":\"s\"}" },
         .{ .json = v ++ "\"kind\":\"host_info\"}", .failure = error.MissingField },
         .{ .json = "{\"kind\":\"host_info\",\"store\":\"s\"}", .failure = error.MissingField },
@@ -4407,30 +4371,32 @@ test "session archive digest binds the domain session and intent not transport i
     try std.testing.expect(!std.mem.eql(u8, &digest, &stop.semanticDigest()));
 }
 
-test "skills native wire preserves explicit reload intent and has no skill request field" {
-    const reload = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"configure\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",\"configuration\":{},\"reload_skills\":true}";
-    var source: MetadataSource = .{ .input = reload };
-    var parser: Tested.Parser = .{ .source = &source };
-    const request = try parseForTest(&parser);
-    try std.testing.expect(request.configure.reload_skills);
-    const digest = request.configure.semanticDigest();
-    var plain = request.configure;
-    plain.reload_skills = false;
-    try std.testing.expect(!std.mem.eql(u8, &digest, &plain.semanticDigest()));
-    const message = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",";
-    for ([_][]const u8{ message ++ "\"skill\":\"demo\"}", message ++ "\"skills\":[\"demo\"]}" }) |removed| {
-        source = .{ .input = removed };
-        parser = .{ .source = &source };
+test "Session requests refuse retired workspace and skill fields" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"store\":\"s\",\"key\":\"k\",\"session\":\"\",";
+    const configure = head ++ "\"kind\":\"configure\",\"configuration\":";
+    const message = head ++ "\"kind\":\"message\",\"configuration\":";
+    const text = ",\"text\":{\"state\":\"value\",\"value\":\"\"}}";
+    for ([_][]const u8{
+        configure ++ "{\"workspace\":\"/old\"}}",
+        configure ++ "{\"workspace\":null}}",
+        configure ++ "{},\"reload_skills\":true}",
+        configure ++ "{},\"reload_skills\":false}",
+        message ++ "{\"workspace\":\"/old\"}" ++ text,
+        message ++ "{},\"skill\":\"demo\"" ++ text,
+        message ++ "{},\"skills\":[\"demo\"]" ++ text,
+    }) |removed| {
+        var source: MetadataSource = .{ .input = removed };
+        const captured: Tested.ContentField = .{ .state = .value, .length = 3, .digest = contentDigest("abc") };
+        var parser: Tested.Parser = .{ .source = &source, .captured = &.{captured} };
         try std.testing.expectError(error.UnexpectedField, parseForTest(&parser));
     }
 }
 
-test "inline skills leave every existing canonical mutation digest unchanged" {
+test "requests without a workspace retain their canonical mutation digests" {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"store\":\"s\",\"key\":\"old\",";
     const Case = struct { body: []const u8, digest: []const u8 };
     const cases = [_]Case{
         .{ .body = head ++ "\"kind\":\"configure\",\"session\":\"k7m2qx\",\"configuration\":{}}", .digest = "db4015965f28197d8bfae4b13f61edb8b1047904643d764a7cc8ce10f9680e30" },
-        .{ .body = head ++ "\"kind\":\"configure\",\"session\":\"k7m2qx\",\"configuration\":{},\"reload_skills\":true}", .digest = "14764e8bb9e20125961c2b950bac15e919dfc6653fe2cc7359b027faa0ee89b5" },
         .{ .body = head ++ "\"kind\":\"message\",\"session\":\"k7m2qx\",\"text\":{\"state\":\"value\",\"value\":\"\"}}", .digest = "8d3fdad56d92ab61dc23c434c660689e1f34c4faef3ce2a7cab6031b25c9b601" },
         .{ .body = head ++ "\"kind\":\"session_stop\",\"session\":\"k7m2qx\"}", .digest = "f8e8c1514a14cc72fe18bad111508cffa2b5b55812f6ba2deaed959740940d48" },
         .{ .body = head ++ "\"kind\":\"session_archive\",\"session\":\"k7m2qx\",\"archived\":true}", .digest = "ab777e65fc2476bbadf1d8eb793e2bf4d7d3bd49334bd79b4ca15a0f0c536d6b" },
@@ -4462,8 +4428,6 @@ test "Session settings configure digest golden" {
     try std.testing.expectEqualStrings("db4015965f28197d8bfae4b13f61edb8b1047904643d764a7cc8ce10f9680e30", &std.fmt.bytesToHex(command.semanticDigest(), .lower));
     command.require_model = true;
     const c = &command.configuration;
-    c.workspace.state = .value;
-    try c.workspace.value.set("/tmp/workspace");
     c.provider.state = .value;
     try c.provider.value.set("openai");
     c.model.state = .value;
@@ -4481,12 +4445,11 @@ test "Session settings configure digest golden" {
     try c.reasoning_effort.value.set("high");
     c.label.state = .value;
     try c.label.value.set("Golden Session");
-    try std.testing.expectEqualStrings("46c2a9eafbd26d33d6584f2758bad73383b642adf2b6d1655dea294136399522", &std.fmt.bytesToHex(command.semanticDigest(), .lower));
+    try std.testing.expectEqualStrings("aac2a59a72d49f74902af4849fb93f0c7ad3050a8a85cc3df70d1c9fa698224e", &std.fmt.bytesToHex(command.semanticDigest(), .lower));
 }
 
 test "Session settings preserve omitted and nullable wire states for every field" {
     inline for (.{
-        .{ "workspace", "workspace", false },
         .{ "provider", "connection", false },
         .{ "model", "model", false },
         .{ "instructions", "instructions", false },
@@ -4517,20 +4480,19 @@ test "Session settings preserve omitted and nullable wire states for every field
     }
 }
 
-test "creation parsers leave Workspace completeness to Host admission" {
+test "creation accepts a model with omitted, empty or explicit tools" {
     inline for (.{
         .{ "configure", "" },
         .{ "configure", ",\"preset\":\"review\"" },
         .{ "message", ",\"text\":{\"state\":\"value\",\"value\":\"\"}" },
     }) |surface| {
-        inline for (.{ "", "\"tools\":[]", "\"tools\":[\"bash\"]" }) |members| {
+        inline for (.{ "", "\"tools\":[]", "\"tools\":[\"shell\"]" }) |members| {
             const json = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"" ++ surface[0] ++ "\",\"store\":\"s\",\"key\":\"k\",\"session\":\"\",\"require_model\":true,\"configuration\":{\"model\":\"model\"" ++ (if (members.len == 0) "" else ",") ++ members ++ "}" ++ surface[1] ++ "}";
             var source: MetadataSource = .{ .input = json };
             const captured: Tested.ContentField = .{ .state = .value, .length = 3, .digest = contentDigest("abc") };
             var parser: Tested.Parser = .{ .source = &source, .captured = &.{captured} };
             const request = try parseForTest(&parser);
             const configuration = if (comptime std.mem.eql(u8, surface[0], "message")) &request.message.configuration.? else &request.configure.configuration;
-            try std.testing.expectEqual(FieldState.omitted, configuration.workspace.state);
             try std.testing.expectEqual(FieldState.value, configuration.model.state);
             if (comptime std.mem.eql(u8, surface[0], "message")) {
                 try std.testing.expect(request.message.require_model);
@@ -4540,16 +4502,21 @@ test "creation parsers leave Workspace completeness to Host admission" {
     }
 }
 
-test "parent spec relation parses creation without a workspace and rejects null or duplicate fields" {
+test "parent spec relation preserves an explicit connection and rejects null or duplicate fields" {
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"configure\",\"store\":\"s\",\"key\":\"k\",\"session\":\"\",\"configuration\":{";
-    const required = "\"model\":\"model-a\",\"effort\":null,\"compactAt\":1000,\"tools\":[\"bash\"],\"permissionMode\":\"ask\"";
+    const required = "\"model\":\"model-a\",\"effort\":null,\"compactAt\":1000,\"tools\":[\"shell\"],\"permissionMode\":\"ask\"";
     inline for (.{ "\"parent\":\"k7m2qx\"," ++ required, required ++ ",\"parent\":\"k7m2qx\"" }) |members| {
         var source: MetadataSource = .{ .input = head ++ members ++ "}}" };
         var parser: Tested.Parser = .{ .source = &source };
         const request = try parseForTest(&parser);
         try std.testing.expectEqualStrings("k7m2qx", request.configure.configuration.parent.value.slice());
-        try std.testing.expectEqual(FieldState.omitted, request.configure.configuration.workspace.state);
         try std.testing.expectEqual(FieldState.omitted, request.configure.configuration.provider.state);
+    }
+    {
+        var source: MetadataSource = .{ .input = head ++ required ++ ",\"parent\":\"k7m2qx\",\"connection\":\"openai\"}}" };
+        var parser: Tested.Parser = .{ .source = &source };
+        const request = try parseForTest(&parser);
+        try std.testing.expectEqualStrings("openai", request.configure.configuration.provider.value.slice());
     }
     inline for (.{
         .{ required ++ ",\"parent\":null", error.InvalidFieldState },
@@ -4708,7 +4675,6 @@ test "diagnostic buffer retains the noncreation response bound" {
         try std.testing.expect(max_diagnostic_buffer_bytes >= shapeBytes(reply.accepted));
         try std.testing.expect(max_diagnostic_buffer_bytes >= shapeBytes(reply.rejected));
         try std.testing.expect(max_diagnostic_buffer_bytes >= shapeBytes(reply.conflict));
-        if (@hasDecl(reply, "accepted_skills")) try std.testing.expect(max_diagnostic_buffer_bytes >= shapeBytes(reply.accepted_skills));
     }
 }
 

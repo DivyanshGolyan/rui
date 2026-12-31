@@ -7,7 +7,6 @@ const change_ring = @import("change_ring.zig");
 const command_reply = @import("command_reply.zig");
 const command_spec = @import("command_spec.zig");
 const AttemptBinding = @import("attempt.zig").AttemptBinding;
-const skill_suggestions = @import("skill_suggestions.zig");
 const activity_reply = @import("activity_reply.zig");
 const CallText = @import("activity_read.zig").CallText;
 
@@ -39,8 +38,8 @@ pub fn renderConfigureReply(
 ) !void {
     const shapes = protocol.configuration_reply;
     try switch (result) {
-        .accepted => |value| if (value.configuration) |config| response.appendShape(shapes.accepted_create, .{ value.replayed, value.session.slice(), value.revision, value.created, config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), @import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }, @import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger }) else if (value.skills) |status|
-            response.appendShape(shapes.accepted_skills, .{ value.replayed, value.session.slice(), value.revision, status })
+        .accepted => |value| if (value.configuration) |config|
+            renderCreation(response, shapes, .{ value.replayed, value.session.slice(), value.revision, value.created }, config, .{})
         else if (!value.created and value.choice != null)
             response.appendShape(shapes.accepted_choice, .{ value.replayed, value.session.slice(), value.revision, protocol.ChatChoiceJson{ .value = value.choice.? } })
         else
@@ -60,7 +59,14 @@ pub fn renderMessageReply(
 ) !void {
     const shapes = protocol.message_reply;
     try switch (result) {
-        .accepted => |value| if (value.configuration) |config| response.appendShape(shapes.accepted_create, .{ value.replayed, value.session.slice(), value.admission_id, config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), @import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }, @import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger, protocol.MessageInputJson{ .value = value.content }, value.admission_id }) else response.appendShape(shapes.accepted, .{ value.replayed, value.session.slice(), value.admission_id, protocol.MessageInputJson{ .value = value.content }, value.admission_id }),
+        .accepted => |value| accepted: {
+            const head = .{ value.replayed, value.session.slice(), value.admission_id };
+            const tail = .{ protocol.MessageInputJson{ .value = value.content }, value.admission_id };
+            break :accepted if (value.configuration) |config|
+                renderCreation(response, shapes, head, config, tail)
+            else
+                response.appendShape(shapes.accepted, head ++ tail);
+        },
         .rejected => |value| switch (value.form) {
             .bytes => renderToolRejection(response, session, value, shapes.rejected),
             .parts => renderToolRejection(response, session, value, shapes.rejected_parts),
@@ -69,6 +75,12 @@ pub fn renderMessageReply(
         .session_damaged => renderStatic(response, .observation_error, "SessionDamaged"),
         .infrastructure_failure => renderStatic(response, .invocation_error, "canonical_store_failure"),
     };
+}
+
+fn renderCreation(response: protocol.JsonOut, comptime shapes: type, head: anytype, config: *const command_reply.CreationConfiguration, tail: anytype) !void {
+    try response.appendShape(shapes.accepted_create_head, head);
+    protocol.writeCreationConfiguration(response.writer, config) catch return error.BufferTooLarge;
+    try response.appendShape(shapes.accepted_create_tail, tail);
 }
 
 noinline fn renderToolRejection(response: protocol.JsonOut, session: []const u8, value: anytype, comptime shape: anytype) !void {
@@ -309,15 +321,6 @@ pub fn renderSessionsNotModified(response: protocol.JsonOut, since: protocol.Sin
     try response.appendShape(protocol.session_list_reply.head ++ protocol.session_list_reply.last_tail, .{ protocol.LeftOutJson{ .references = &.{} }, protocol.ListDelta.not_modified, since.format(&token) });
 }
 
-pub fn renderSkillSuggestions(out: protocol.JsonOut, page: *const skill_suggestions.Page) error{BufferTooLarge}!void {
-    try out.appendShape(protocol.skill_suggestions_reply.head, .{ page.revision, page.total });
-    for (page.entries, 0..) |entry, index| {
-        if (index != 0) try out.append(",");
-        try out.appendShape(protocol.skill_suggestions_reply.entry, .{ entry.name, entry.description });
-    }
-    try out.append(protocol.skill_suggestions_reply.tail);
-}
-
 pub fn renderToolsReload(response: protocol.JsonOut, instance: protocol.InstanceId, asked: anytype) error{BufferTooLarge}!void {
     try response.appendShape(protocol.tools_reload_reply.head, .{instance});
     for (asked, 0..) |ask, index| {
@@ -448,8 +451,8 @@ test "every command observation's widest value fits the bytes reserved for it" {
 
     var description: protocol.Bounded(protocol.max_tool_description_bytes) = .{};
     try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
-    var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
-    try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
+    var tool_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
+    try tool_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
     var message = command_reply.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
         .content = .{ .value = .{ .parts = .{
             .identity = .{ .length = max, .digest = @splat(0xff) },
@@ -457,7 +460,7 @@ test "every command observation's widest value fits the bytes reserved for it" {
         } } },
         .queue = .{ .admission_id = max, .state = .{ .processing = .{ .session = "abcdef".*, .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
-        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
+        .work = .{ .state = .{ .tool = .{ .since = max, .call = max, .description = tool_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
     } } };
     try message.target.set(&escaped_session);
     message.kind.message.?.recovery.count = protocol.message_recovery_limit;
@@ -522,8 +525,8 @@ test "the widest activity page renders at exactly its bound" {
     try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
     var label: protocol.Bounded(protocol.max_label_bytes) = .{};
     try label.set(&@as([protocol.max_label_bytes]u8, @splat(1)));
-    var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
-    try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
+    var tool_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
+    try tool_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
     var line: protocol.ToolLine = .{ .link = .{ .at = 100, .peer = .{ .session = .{}, .label = .{} } } };
     try line.words.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
     try line.link.?.peer.session.set(&@as([protocol.max_session_bytes]u8, @splat(1)));
@@ -592,7 +595,7 @@ test "the widest activity page renders at exactly its bound" {
     var longest_state_bytes: usize = 0;
     for ([_]protocol.WorkState{
         .{ .retrying = .{ .since = max, .due_at_ms = max, .cause = code, .attempt = max } },
-        .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } },
+        .{ .tool = .{ .since = max, .call = max, .description = tool_description, .running = max, .approvals = max } },
         .{ .failed = .{ .since = max, .code = code, .resets_at = max } },
         .{ .stopped = .{ .since = max, .cause = Worst.tag(protocol.session_work.StopCause) } },
         .{ .approval = .{ .since = max } },
@@ -611,26 +614,10 @@ test "the widest activity page renders at exactly its bound" {
         .work = .{ .state = longest_state, .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
         .revision = max,
     };
-    @memset(facts.work.workspace.bytes[0..protocol.max_workspace_bytes], 0x01);
-    facts.work.workspace.len = protocol.max_workspace_bytes;
     var page_buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var page_writer = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writeFullPage(&page_writer, &facts, &@as([change_ring.SessionToken.max_bytes]u8, @splat(1)));
     try std.testing.expectEqual(activity_reply.max_page_bytes, page_writer.end);
-}
-
-test "the widest Skill suggestions render at exactly their bound" {
-    const max = std.math.maxInt(u64);
-    const longest_name = @as([64]u8, @splat(1));
-    const longest_description = @as([4096]u8, @splat(1));
-    const suggestions: skill_suggestions.Page = .{
-        .entries = &@as([skill_suggestions.capacity]skill_suggestions.Entry, @splat(.{ .name = &longest_name, .description = &longest_description })),
-        .revision = max,
-        .total = max,
-    };
-    var suggestions_response: protocol.FixedJsonBuffer(protocol.skill_suggestions_reply.max_bytes) = .{};
-    try suggestions_response.render(renderSkillSuggestions, .{&suggestions});
-    try std.testing.expectEqual(protocol.skill_suggestions_reply.max_bytes, suggestions_response.len);
 }
 
 test "Action read JSON reaches its exact bound with an escaped final window" {

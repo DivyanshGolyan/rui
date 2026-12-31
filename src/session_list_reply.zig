@@ -27,7 +27,6 @@ pub fn Reply(comptime Capture: type) type {
                 .archive_seq = values.archive_seq,
                 .parent = values.parent,
                 .creator = values.creator,
-                .workspace = values.workspace,
                 .provider = values.provider,
                 .model = values.model,
                 .tools = tools.buffered(),

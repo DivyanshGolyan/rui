@@ -57,7 +57,7 @@ pub const Ingress = struct {
     request: Request = undefined,
 
     const metadata_limit = 2 * (6 * (protocol.max_store_bytes + protocol.max_key_bytes + protocol.max_session_bytes +
-        protocol.max_workspace_bytes + protocol.max_connection_bytes + protocol.max_model_bytes + 16 + 2 * protocol.max_tool_list_name_bytes + 128 * 32) + (128 + 2 * protocol.max_tools) * 8);
+        protocol.max_connection_bytes + protocol.max_model_bytes + 16 + 2 * protocol.max_tool_list_name_bytes + 128 * 32) + (128 + 2 * protocol.max_tools) * 8);
 
     pub fn init(self: *Ingress, allocator: std.mem.Allocator, options: ParseOptions) void {
         self.* = .{ .allocator = allocator, .options = options };
@@ -990,6 +990,7 @@ test "incremental ingress preserves grammar and releases both captures after lat
         .{ .bytes = configure ++ ",\"require_model\":t rue}", .failure = error.InvalidJsonShape },
         .{ .bytes = configure ++ "} ", .failure = error.TrailingInput },
         .{ .bytes = configure ++ ",\"extra\":true}", .failure = error.UnexpectedField },
+        .{ .bytes = configure ++ ",\"reload_skills\":false}", .failure = error.UnexpectedField },
         .{ .bytes = configure ++ "}", .kind = .session_stop, .failure = error.RouteKindMismatch },
         .{ .bytes = configure, .failure = error.UnexpectedEndOfBody },
     };
@@ -1108,6 +1109,8 @@ test "an order-free request still names each member once, carries every required
     const configuration = "{\"model\":\"custom\",\"effort\":null,\"compactAt\":1000,\"tools\":[],\"permissionMode\":\"ask\"";
     const cases = [_]struct { json: []const u8, failure: ?anyerror = null }{
         .{ .json = "{\"session\":\"x\",\"key\":\"k\",\"kind\":\"session_stop\"," ++ header ++ "}" },
+        .{ .json = "{\"text\":" ++ value ++ ",\"session\":\"\",\"key\":\"k\",\"kind\":\"message\",\"configuration\":" ++ configuration ++ ",\"workspace\":\"/old\"}," ++ header ++ "}", .failure = error.UnexpectedField },
+        .{ .json = "{\"text\":" ++ value ++ ",\"session\":\"x\",\"key\":\"k\",\"kind\":\"message\",\"store\":\"s\",\"version\":\"" ++ protocol.other_wire_version ++ "\"}", .failure = error.WrongWireVersion },
         .{ .json = "{\"archived\":false,\"session\":\"x\",\"key\":\"k\"," ++ header ++ ",\"kind\":\"session_archive\"}" },
         .{ .json = "{\"target\":{\"operation\":\"2\",\"turn\":\"1\",\"session\":\"x\"},\"key\":\"k\"," ++ header ++ ",\"kind\":\"model_interruption\"}" },
         .{ .json = "{\"text\":" ++ value ++ ",\"sender_handle\":null,\"sender\":{\"session\":\"k7m2qx\",\"store\":\"/s\"},\"session\":\"x\",\"key\":\"k\"," ++ header ++ ",\"kind\":\"message\"}", .failure = error.UnexpectedField },

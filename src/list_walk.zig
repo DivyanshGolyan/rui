@@ -126,7 +126,7 @@ test "a walk asks for the page after an empty one that says there is more" {
     const file = try tmp.dir.createFile(io, "empty-page", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, wire, 0);
-    const fetched = try protocol_reply.SessionListPage.read(io, file, wire.len, null, .{});
+    const fetched = try protocol_reply.SessionListPage.read(io, file, wire.len, .{});
     var walk: Self = .start(.{ .since = null, .archive = .active });
     var rows: [view.max_page_rows]view.Listed = undefined;
     const shown = walk.page(&fetched, &rows);

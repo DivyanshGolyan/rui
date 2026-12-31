@@ -9,7 +9,6 @@ const max_store_bytes = @import("store_path.zig").max_bytes;
 const max_key_bytes = @import("idempotency_key.zig").max_bytes;
 const max_session_bytes = session_id.max_reference_bytes;
 const validSessionId = session_id.valid;
-const max_workspace_bytes = @import("workspace_path.zig").max_bytes;
 pub const max_connection_bytes = @import("connection.zig").max_name_bytes;
 const max_model_bytes = @import("model_capability.zig").max_model_bytes;
 const max_label_bytes = @import("tool_presentation.zig").max_label_bytes;
@@ -207,7 +206,6 @@ fn ConfigurationOf(comptime Custody: type) type {
     return struct {
         const Configuration = @This();
 
-        workspace: OptionalBounded(max_workspace_bytes) = .{},
         provider: OptionalBounded(max_connection_bytes) = .{},
         model: OptionalBounded(max_model_bytes) = .{},
         instructions: ContentField = .{},
@@ -276,19 +274,13 @@ fn ConfigureCommandOf(comptime Custody: type) type {
         configuration: Configuration = .{},
         preset: ?Bounded(max_preset_name_bytes) = null,
         require_model: bool = false,
-        reload_skills: bool = false,
 
         pub fn removeTemporaryContent(self: *ConfigureCommand, io: Custody.Io) !void {
             return self.configuration.removeTemporaryContent(io);
         }
 
         pub fn semanticDigest(self: *const ConfigureCommand) [32]u8 {
-            const base = configureDigest(self.session.slice(), &self.configuration, self.require_model);
-            if (!self.reload_skills) return base;
-            var hash = std.crypto.hash.sha2.Sha256.init(.{});
-            hash.update("rui/core/reload-skills/v1");
-            hash.update(&base);
-            return hash.finalResult();
+            return configureDigest(self.session.slice(), &self.configuration, self.require_model);
         }
 
         pub fn presetRequestDigest(self: *const ConfigureCommand) [32]u8 {
@@ -306,6 +298,8 @@ fn configureDigest(session: []const u8, configuration: anytype, require_model: b
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashField(&hash, "rui/core/configure/v1");
     hashField(&hash, session);
+    const omitted_v1_workspace = @backingInt(FieldState.omitted);
+    hash.update(&.{omitted_v1_workspace});
     var complete_v1_content = true;
     inline for (session_settings.entries) |entry| {
         const name = entry.field;

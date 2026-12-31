@@ -210,16 +210,13 @@
     "/v1/message": {
       "post": {
         "operationId": "message",
-        "summary": "Sends a Message to a Session, or creates the Session when `session` is empty. Retried by its key. Each `/name` word in the text that names a skill in the recipient's catalog appends that skill to what the model reads; the text is saved as written. Only an empty `session` carries (and requires) `configuration`; `require_model` refuses the Message unless the Session's provider, or the new Session's, is served. The body starts with the client environment, `X-Rui-Environment-Bytes` long, before the JSON.",
+        "summary": "Sends a Message to a Session, or creates the Session when `session` is empty. Retried by its key. Only an empty `session` carries (and requires) `configuration`; `require_model` refuses the Message unless the Session's provider, or the new Session's, is served.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
           },
           {
             "$ref": "#/components/parameters/HostInstance"
-          },
-          {
-            "$ref": "#/components/parameters/EnvironmentBytes"
           }
         ],
         "requestBody": {
@@ -1338,7 +1335,7 @@
     "/v1/list-sessions": {
       "post": {
         "operationId": "listSessions",
-        "summary": "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`.",
+        "summary": "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`. A full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first. It requires `archive` = `archived`, no `since`, and zero `before`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
@@ -1720,52 +1717,6 @@
                 "required": false,
                 "schema": {
                   "$ref": "#/components/schemas/Decimal"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "A refusal or failure.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorReply"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/skill-suggestions": {
-      "post": {
-        "operationId": "skillSuggestions",
-        "summary": "Bounded skill metadata from a Session catalog or prospective Workspace discovery.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/WireVersion"
-          },
-          {
-            "$ref": "#/components/parameters/HostInstance"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SkillSuggestionsRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "The reply.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SkillSuggestionsReply"
                 }
               }
             }
@@ -4409,9 +4360,6 @@
             "type": "string",
             "maxLength": 16,
             "x-maxBytes": 16
-          },
-          "workspace": {
-            "type": "string"
           }
         },
         "additionalProperties": false,
@@ -4925,11 +4873,6 @@
       "Configuration": {
         "type": "object",
         "properties": {
-          "workspace": {
-            "type": "string",
-            "maxLength": 4096,
-            "x-rui-max-bytes": 4096
-          },
           "connection": {
             "type": "string",
             "maxLength": 16,
@@ -5293,6 +5236,146 @@
                           null
                         ]
                       },
+                      "tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "maxItems": 128,
+                        "uniqueItems": true,
+                        "x-rui-max-bytes": 4096,
+                        "description": "None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers."
+                      },
+                      "loaded_tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "maxItems": 128,
+                        "uniqueItems": true,
+                        "x-rui-max-bytes": 4096,
+                        "description": "None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers."
+                      },
+                      "permission_mode": {
+                        "type": "string",
+                        "enum": [
+                          "ask",
+                          "bypass"
+                        ]
+                      },
+                      "compaction_trigger": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "connection",
+                      "model",
+                      "reasoning_effort",
+                      "tools",
+                      "loaded_tools",
+                      "permission_mode",
+                      "compaction_trigger"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "status",
+                  "replayed",
+                  "session",
+                  "revision",
+                  "created",
+                  "configuration"
+                ],
+                "additionalProperties": false
+              },
+              "execution": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "unavailable"
+                  },
+                  "reason": {
+                    "const": "direct_reply_does_not_wait_for_model_processing"
+                  }
+                },
+                "required": [
+                  "status",
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "type",
+              "answer",
+              "execution"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "type": {
+                "const": "configuration_reply"
+              },
+              "answer": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "replayed": {
+                    "const": true
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "revision": {
+                    "$ref": "#/components/schemas/Decimal"
+                  },
+                  "created": {
+                    "type": "boolean"
+                  },
+                  "configuration": {
+                    "type": "object",
+                    "properties": {
+                      "connection": {
+                        "type": "string",
+                        "x-rui-max-bytes": 16
+                      },
+                      "model": {
+                        "type": "string",
+                        "maxLength": 256,
+                        "x-rui-max-bytes": 256
+                      },
+                      "reasoning_effort": {
+                        "enum": [
+                          "none",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max",
+                          "persistent",
+                          null
+                        ]
+                      },
                       "workspace": {
                         "type": "string",
                         "maxLength": 4096,
@@ -5358,78 +5441,6 @@
                   "revision",
                   "created",
                   "configuration"
-                ],
-                "additionalProperties": false
-              },
-              "execution": {
-                "type": "object",
-                "properties": {
-                  "status": {
-                    "const": "unavailable"
-                  },
-                  "reason": {
-                    "const": "direct_reply_does_not_wait_for_model_processing"
-                  }
-                },
-                "required": [
-                  "status",
-                  "reason"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "version",
-              "type",
-              "answer",
-              "execution"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "type": {
-                "const": "configuration_reply"
-              },
-              "answer": {
-                "type": "object",
-                "properties": {
-                  "status": {
-                    "const": "accepted"
-                  },
-                  "replayed": {
-                    "type": "boolean"
-                  },
-                  "session": {
-                    "type": "string",
-                    "maxLength": 128,
-                    "x-rui-max-bytes": 128
-                  },
-                  "revision": {
-                    "$ref": "#/components/schemas/Decimal"
-                  },
-                  "created": {
-                    "const": false
-                  },
-                  "skills": {
-                    "type": "string",
-                    "enum": [
-                      "reloaded",
-                      "unchanged"
-                    ]
-                  }
-                },
-                "required": [
-                  "status",
-                  "replayed",
-                  "session",
-                  "revision",
-                  "created",
-                  "skills"
                 ],
                 "additionalProperties": false
               },
@@ -5698,9 +5709,6 @@
           },
           "configuration": {
             "$ref": "#/components/schemas/Configuration"
-          },
-          "reload_skills": {
-            "const": true
           },
           "require_model": {
             "const": true
@@ -7114,9 +7122,6 @@
           "capabilities": {
             "type": "object",
             "properties": {
-              "bash": {
-                "const": true
-              },
               "connections": {
                 "type": "array",
                 "items": {
@@ -7125,7 +7130,6 @@
               }
             },
             "required": [
-              "bash",
               "connections"
             ],
             "additionalProperties": false
@@ -7806,7 +7810,7 @@
                   }
                 },
                 "additionalProperties": false,
-                "description": "The built-in Bash tool."
+                "description": "The shell tool’s Bash process settings."
               },
               "mcp": {
                 "type": "object",
@@ -9283,18 +9287,6 @@
                 "maxLength": 492,
                 "x-rui-max-bytes": 492
               },
-              "workspace": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 4096,
-                    "x-rui-max-bytes": 4096
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "archive": {
                 "type": "string",
                 "enum": [
@@ -9323,7 +9315,6 @@
               "version",
               "kind",
               "store",
-              "workspace",
               "before"
             ],
             "additionalProperties": false
@@ -9341,18 +9332,6 @@
                 "type": "string",
                 "maxLength": 492,
                 "x-rui-max-bytes": 492
-              },
-              "workspace": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "maxLength": 4096,
-                    "x-rui-max-bytes": 4096
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "archive": {
                 "const": "archived"
@@ -9374,7 +9353,6 @@
               "version",
               "kind",
               "store",
-              "workspace",
               "archive",
               "before",
               "window",
@@ -10384,6 +10362,159 @@
                   },
                   "replayed": {
                     "type": "boolean"
+                  },
+                  "session": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  "admission": {
+                    "$ref": "#/components/schemas/Decimal"
+                  },
+                  "configuration": {
+                    "type": "object",
+                    "properties": {
+                      "connection": {
+                        "type": "string",
+                        "x-rui-max-bytes": 16
+                      },
+                      "model": {
+                        "type": "string",
+                        "maxLength": 256,
+                        "x-rui-max-bytes": 256
+                      },
+                      "reasoning_effort": {
+                        "enum": [
+                          "none",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max",
+                          "persistent",
+                          null
+                        ]
+                      },
+                      "tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "maxItems": 128,
+                        "uniqueItems": true,
+                        "x-rui-max-bytes": 4096,
+                        "description": "None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers."
+                      },
+                      "loaded_tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                        },
+                        "maxItems": 128,
+                        "uniqueItems": true,
+                        "x-rui-max-bytes": 4096,
+                        "description": "None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers."
+                      },
+                      "permission_mode": {
+                        "type": "string",
+                        "enum": [
+                          "ask",
+                          "bypass"
+                        ]
+                      },
+                      "compaction_trigger": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/Decimal"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "connection",
+                      "model",
+                      "reasoning_effort",
+                      "tools",
+                      "loaded_tools",
+                      "permission_mode",
+                      "compaction_trigger"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "status",
+                  "replayed",
+                  "session",
+                  "admission",
+                  "configuration"
+                ],
+                "additionalProperties": false
+              },
+              "input": {
+                "$ref": "#/components/schemas/MessageInput"
+              },
+              "queue": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "queued"
+                  },
+                  "admission": {
+                    "$ref": "#/components/schemas/Decimal"
+                  }
+                },
+                "required": [
+                  "status",
+                  "admission"
+                ],
+                "additionalProperties": false
+              },
+              "execution": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "queued"
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "version",
+              "type",
+              "answer",
+              "input",
+              "queue",
+              "execution"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "type": {
+                "const": "message_reply"
+              },
+              "answer": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "accepted"
+                  },
+                  "replayed": {
+                    "const": true
                   },
                   "session": {
                     "type": "string",
@@ -15171,11 +15302,6 @@
           },
           "revision": {
             "$ref": "#/components/schemas/Decimal"
-          },
-          "workspace": {
-            "type": "string",
-            "maxLength": 4096,
-            "x-rui-max-bytes": 4096
           }
         },
         "required": [
@@ -15186,8 +15312,7 @@
           "operation",
           "first_action",
           "actions",
-          "revision",
-          "workspace"
+          "revision"
         ],
         "additionalProperties": false
       },
@@ -16975,11 +17100,6 @@
               }
             ]
           },
-          "workspace": {
-            "type": "string",
-            "maxLength": 4096,
-            "x-rui-max-bytes": 4096
-          },
           "connection": {
             "type": "string",
             "x-rui-max-bytes": 16
@@ -17087,7 +17207,6 @@
           "pin_order",
           "reference",
           "archive_seq",
-          "workspace",
           "connection",
           "model",
           "tools",
@@ -17527,128 +17646,6 @@
           "actions"
         ],
         "additionalProperties": false
-      },
-      "SkillSuggestionsReply": {
-        "type": "object",
-        "properties": {
-          "version": {
-            "$ref": "#/components/schemas/WireVersion"
-          },
-          "type": {
-            "const": "skill_suggestions"
-          },
-          "revision": {
-            "$ref": "#/components/schemas/Decimal"
-          },
-          "total": {
-            "$ref": "#/components/schemas/Decimal"
-          },
-          "entries": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "name": {
-                  "type": "string",
-                  "maxLength": 64,
-                  "x-rui-max-bytes": 64
-                },
-                "description": {
-                  "type": "string",
-                  "maxLength": 4096,
-                  "x-rui-max-bytes": 4096
-                }
-              },
-              "required": [
-                "name",
-                "description"
-              ],
-              "additionalProperties": false
-            },
-            "maxItems": 24,
-            "uniqueItems": false
-          }
-        },
-        "required": [
-          "version",
-          "type",
-          "revision",
-          "total",
-          "entries"
-        ],
-        "additionalProperties": false
-      },
-      "SkillSuggestionsRequest": {
-        "anyOf": [
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "kind": {
-                "const": "skill_suggestions"
-              },
-              "store": {
-                "type": "string",
-                "maxLength": 492,
-                "x-rui-max-bytes": 492
-              },
-              "session": {
-                "type": "string",
-                "maxLength": 128,
-                "x-rui-max-bytes": 128
-              },
-              "prefix": {
-                "type": "string",
-                "maxLength": 64,
-                "x-rui-max-bytes": 64
-              }
-            },
-            "required": [
-              "version",
-              "kind",
-              "store",
-              "session",
-              "prefix"
-            ],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "version": {
-                "$ref": "#/components/schemas/WireVersion"
-              },
-              "kind": {
-                "const": "skill_suggestions"
-              },
-              "store": {
-                "type": "string",
-                "maxLength": 492,
-                "x-rui-max-bytes": 492
-              },
-              "workspace": {
-                "type": "string",
-                "maxLength": 4096,
-                "x-rui-max-bytes": 4096
-              },
-              "prefix": {
-                "type": "string",
-                "maxLength": 64,
-                "x-rui-max-bytes": 64
-              }
-            },
-            "required": [
-              "version",
-              "kind",
-              "store",
-              "workspace",
-              "prefix"
-            ],
-            "additionalProperties": false
-          }
-        ]
       },
       "StartError": {
         "type": "object",
@@ -18227,7 +18224,7 @@
             "type": "object",
             "properties": {
               "kind": {
-                "const": "bash"
+                "const": "tool"
               },
               "since": {
                 "$ref": "#/components/schemas/Decimal"
@@ -18268,7 +18265,7 @@
             "type": "object",
             "properties": {
               "kind": {
-                "const": "bash"
+                "const": "tool"
               },
               "since": {
                 "$ref": "#/components/schemas/Decimal"
@@ -18770,11 +18767,6 @@
               }
             ]
           },
-          "workspace": {
-            "type": "string",
-            "maxLength": 4096,
-            "x-rui-max-bytes": 4096
-          },
           "connection": {
             "type": "string",
             "x-rui-max-bytes": 16
@@ -18946,7 +18938,6 @@
         "required": [
           "reference",
           "parent",
-          "workspace",
           "connection",
           "model",
           "compaction_trigger",
@@ -19935,11 +19926,6 @@
             "maxLength": 128,
             "x-rui-max-bytes": 128
           },
-          "workspace": {
-            "type": "string",
-            "maxLength": 4096,
-            "x-rui-max-bytes": 4096
-          },
           "connection": {
             "type": "string",
             "x-rui-max-bytes": 16
@@ -20050,7 +20036,6 @@
         "required": [
           "revision",
           "command_key",
-          "workspace",
           "connection",
           "model",
           "compaction_trigger",
@@ -20327,16 +20312,6 @@
         "schema": {
           "type": "string",
           "pattern": "^[0-9a-f]{32}$"
-        }
-      },
-      "EnvironmentBytes": {
-        "name": "X-Rui-Environment-Bytes",
-        "in": "header",
-        "required": true,
-        "description": "How many bytes of client environment start the body, before the JSON request.",
-        "schema": {
-          "type": "string",
-          "pattern": "^(0|[1-9][0-9]*)$"
         }
       }
     }

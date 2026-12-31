@@ -14,7 +14,6 @@ const session_settings = @import("session_settings.zig");
 const session_work = @import("session_work.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const turn_ending = @import("turn_ending.zig");
-const workspace_path = @import("workspace_path.zig");
 const model_capability = @import("model_capability.zig");
 const content_value = @import("content_value.zig");
 const tool_proposal = @import("tool_proposal.zig");
@@ -303,7 +302,6 @@ pub const PageWork = struct {
     read_version: change_ring.Token = .{ .instance = @splat(0), .generation = 0 },
     work: session_work.Work = .{ .state = .{ .idle = .{ .since = 0 } } },
     revision: u64 = 0,
-    workspace: Bounded(workspace_path.max_bytes) = .{},
 
     pub fn snapshot(self: PageWork) session_list.Snapshot {
         return .{ .read_version = self.read_version, .work = self.work };

@@ -26,7 +26,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"invalid_output_schema": "The output schema is not valid JSON.",
 	"invalid_session_reference": "That Session reference is malformed.",
 	"invalid_target": "A target ID is invalid.",
-	"invalid_workspace": "The workspace is not a usable absolute directory.",
+	"invalid_workspace": "This saved command was rejected when a Session required a usable Workspace.",
 	"loaded_tools_not_in_tools": "A loaded tool is not one of the Session's tools.",
 	"loaded_tools_unreachable": "Some tools would never be reachable: the loaded tools leave some out without loading find_tools.",
 	"mcp_server_unavailable": "A requested tool is unknown and a configured MCP server has no tools; it may provide the name.",
@@ -36,8 +36,8 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"model_not_allowed": "The model is not allowed by the connection settings.",
 	"operation_resolved": "That Operation has already resolved.",
 	"parent_on_update": "spec.parent: an existing Session cannot change its parent. Nothing was changed.",
-	"parent_provider_forbidden": "A child Session always uses its parent's provider.",
-	"parent_workspace_forbidden": "A child Session always works in its parent's Workspace.",
+	"parent_provider_forbidden": "This saved command was rejected when a child had to use its parent's connection.",
+	"parent_workspace_forbidden": "This saved command was rejected when a child had to use its parent's Workspace.",
 	"permission_mode_wider_than_parent": "The parent asks before running commands, so its child Session must ask too. Nothing was created.",
 	"preferences_on_update": "An existing Session cannot apply creation preferences.",
 	"preset_on_update": "An existing Session cannot apply a preset.",
@@ -46,11 +46,11 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"revision_exhausted": "This Session has exhausted its configuration revisions.",
 	"session_archiving": "This Session is still settling its archive request and cannot take new Messages.",
 	"session_importing": "This Session is still importing an earlier conversation and takes no other input until the import is sealed.",
-	"settings_on_reload": "A Skills reload cannot change settings.",
-	"skill_file_too_large": "The selected skill files exceed the per-file or combined read limit.",
-	"skill_file_unavailable": "The selected skill file could not be read.",
-	"skill_text_invalid": "The selected skill file is not valid UTF-8 text.",
-	"skills_unavailable": "The skills catalog could not be read completely.",
+	"settings_on_reload": "This saved command was rejected because the skill reload included settings.",
+	"skill_file_too_large": "This saved command was rejected because the skill files exceeded the size limit.",
+	"skill_file_unavailable": "This saved command was rejected because a skill file could not be read.",
+	"skill_text_invalid": "This saved command was rejected because a skill file was not valid UTF-8.",
+	"skills_unavailable": "This saved command was rejected because the skill catalog could not be read.",
 	"source_stopped": "This Action was selected by Session Stop and cannot be promoted.",
 	"target_mismatch": "The target IDs do not identify the requested work in this Session.",
 	"tools_not_in_parent": "A requested tool is not one of the parent's tools. Nothing was created.",
@@ -62,7 +62,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"unknown_tool": "A requested tool is not offered by this Host.",
 	"unsupported_permission_mode": "Rui has no such permission mode.",
 	"unsupported_reasoning_effort": "The effort word is invalid, unsupported by the listed model, or clears an assigned effort.",
-	"workspace_is_immutable": "An existing Session cannot change its workspace."
+	"workspace_is_immutable": "This saved command was rejected when a Session's Workspace was fixed."
 };
 
 export const ERROR_TYPES = [

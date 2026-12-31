@@ -257,7 +257,7 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/list-sessions",
         .kind = .list_sessions,
-        .summary = "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`.",
+        .summary = "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`. A full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first. It requires `archive` = `archived`, no `since`, and zero `before`.",
         .variants = &.{
             variant(protocol.list_sessions_request.head ++ .{
                 Optional(protocol.list_sessions_request.archive),
@@ -265,9 +265,9 @@ pub const routes = [_]Route{
                 Optional(protocol.list_sessions_request.since),
                 Optional(protocol.list_sessions_request.through),
                 Optional(protocol.list_sessions_request.after_reference),
-            } ++ protocol.list_sessions_request.tail, .{ .{ 3, "0" }, .{ 4, since_example }, .{ 6, "\"aaaaaa\"" } }),
+            } ++ protocol.list_sessions_request.tail, .{ .{ 2, "0" }, .{ 3, since_example }, .{ 5, "\"aaaaaa\"" } }),
             windowVariant(protocol.list_sessions_request.head ++ protocol.list_sessions_request.archived_archive ++
-                protocol.list_sessions_request.cursor ++ protocol.list_sessions_request.window ++ protocol.list_sessions_request.tail, .{ .{ 2, "0" }, .{ 3, "below:12" }, .{ 4, "12" } }),
+                protocol.list_sessions_request.cursor ++ protocol.list_sessions_request.window ++ protocol.list_sessions_request.tail, .{ .{ 1, "0" }, .{ 2, "below:12" }, .{ 3, "12" } }),
         },
         .reply = deltaReply(.{
             protocol.session_list_reply.head ++ .{ListOf(protocol.SessionRow)} ++ protocol.session_list_reply.full_tail,
@@ -336,13 +336,6 @@ pub const routes = [_]Route{
         .summary = "The content of one activity row.",
         .variants = &.{variant(protocol.activity_content_request.head ++ .{Optional(protocol.activity_content_request.field)} ++ protocol.activity_content_request.tail, .{})},
         .reply = .bytes,
-    },
-    .{
-        .path = "/v1/skill-suggestions",
-        .kind = .skill_suggestions,
-        .summary = "Bounded skill metadata from a Session catalog or prospective Workspace discovery.",
-        .variants = &.{ variant(protocol.skill_suggestions_session_request, .{.{ 1, "\"k7m2qx\"" }}), variant(protocol.skill_suggestions_workspace_request, .{}) },
-        .reply = jsonReply(.{protocol.skill_suggestions_reply.head ++ .{BoundedListOf(protocol.skill_suggestions_reply.entry, 24, false)} ++ .{protocol.skill_suggestions_reply.tail}}),
     },
     .{
         .path = "/v1/model-list",
@@ -1119,7 +1112,6 @@ pub const Document = struct {
         const spec_properties = spec.object.getPtr("properties").?;
         _ = spec_properties.object.orderedRemove("connection");
         try spec_properties.object.put(d.arena, "connection", try d.boundedString(@import("connection.zig").max_name_bytes));
-        try spec_properties.object.put(d.arena, "workspace", try d.wireSchema([]const u8));
         try d.schemas.put(d.arena, "AgentSpec", spec);
         var visitor: SettingsSchema = .{ .document = d };
         try host_settings.schema(&visitor);
@@ -1337,7 +1329,6 @@ pub const Document = struct {
             try route_parameters.append(try d.object(.{ .@"$ref" = Value{ .string = "#/components/parameters/WireVersion" } }));
             const instance = if (route.kind == .host_stop) "HostInstanceRequired" else "HostInstance";
             try route_parameters.append(try d.object(.{ .@"$ref" = Value{ .string = try std.fmt.allocPrint(d.arena, "#/components/parameters/{s}", .{instance}) } }));
-            if (route.kind == .message) try route_parameters.append(try d.object(.{ .@"$ref" = Value{ .string = "#/components/parameters/EnvironmentBytes" } }));
             const operation = try d.object(.{
                 .operationId = Value{ .string = try camel(d.arena, @tagName(route.kind)) },
                 .summary = Value{ .string = route.summary },
@@ -1421,13 +1412,6 @@ pub const Document = struct {
                 .required = Value{ .bool = true },
                 .description = Value{ .string = "The Host instance (from host-info) the request is meant for; a different instance refuses it, and a request without it is refused." },
                 .schema = try d.object(.{ .type = Value{ .string = "string" }, .pattern = Value{ .string = std.fmt.comptimePrint("^[0-9a-f]{{{d}}}$", .{2 * @typeInfo(protocol.InstanceId).array.len}) } }),
-            }),
-            .EnvironmentBytes = try d.object(.{
-                .name = Value{ .string = "X-Rui-Environment-Bytes" },
-                .in = Value{ .string = "header" },
-                .required = Value{ .bool = true },
-                .description = Value{ .string = "How many bytes of client environment start the body, before the JSON request." },
-                .schema = try d.object(.{ .type = Value{ .string = "string" }, .pattern = Value{ .string = "^(0|[1-9][0-9]*)$" } }),
             }),
         });
     }
@@ -1723,6 +1707,7 @@ test "Full frozen offers have their own limits while Current and revision settin
     try std.testing.expect(conforms(document.schemas, offered, offered_names));
     try std.testing.expect(!conforms(document.schemas, offered, too_many));
     for ([_]ObjectMap{ current, revision }) |settings| {
+        try std.testing.expect(!settings.contains("workspace"));
         for ([_][]const u8{ "tools", "loaded_tools" }) |field| {
             const schema = settings.get(field).?;
             try std.testing.expectEqual(@as(i64, protocol.max_tools), schema.object.get("maxItems").?.integer);
@@ -1749,7 +1734,7 @@ fn publishedRequestSchemas() !void {
         const name = try std.fmt.allocPrint(arena.allocator(), "{s}Request", .{try pascal(arena.allocator(), @tagName(route.kind))});
         const schema = document.schemas.get(name).?.object;
         switch (route.kind) {
-            .inspect_session, .skill_suggestions, .message => try std.testing.expect(schema.contains("anyOf")),
+            .inspect_session, .message => try std.testing.expect(schema.contains("anyOf")),
             .model_list => {
                 const Mode = @FieldType(@FieldType(wire_request.Request, "model_list"), "mode");
                 var missing: std.enums.EnumSet(Mode) = .full;
@@ -1774,7 +1759,18 @@ fn publishedRequestSchemas() !void {
         }
     }
     const configure = document.schemas.get("ConfigureRequest").?.object;
-    for ([_][]const u8{ "reload_skills", "require_model", "preset" }) |optional| {
+    try std.testing.expect(!configure.get("properties").?.object.contains("reload_skills"));
+    for ([_][]const u8{ "Configuration", "AgentSpec" }) |name| {
+        const properties = document.schemas.get(name).?.object.get("properties").?.object;
+        try std.testing.expect(properties.contains("connection"));
+        try std.testing.expect(!properties.contains("workspace"));
+    }
+    const list = document.schemas.get("ListSessionsRequest").?.object.get("anyOf").?.array;
+    for (list.items) |variant_schema| {
+        const properties = variant_schema.object.get("properties").?.object;
+        try std.testing.expect(!properties.contains("workspace"));
+    }
+    for ([_][]const u8{ "require_model", "preset" }) |optional| {
         try std.testing.expect(configure.get("properties").?.object.contains(optional));
         for (configure.get("required").?.array.items) |required| try std.testing.expect(!std.mem.eql(u8, optional, required.string));
     }
@@ -2419,7 +2415,6 @@ fn publishedReplyExamples() !void {
         try std.testing.expect(std.mem.indexOf(u8, out.written(), member) != null);
     }
     var values: protocol.ActivityFacts = .{ .end = 9, .count = 3, .aggregates = .{ .as_of = 9 }, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
-    try values.work.workspace.set("/w");
     values.items[0] = facts.items[0];
     values.items[1] = facts.items[2];
     values.items[2] = facts.items[3];
@@ -2429,7 +2424,7 @@ fn publishedReplyExamples() !void {
     for (values.items[0..3], decoded.facts.items[0..3]) |want, got| try std.testing.expectEqualDeep(want.value, got.value);
 
     out.clearRetainingCapacity();
-    const row: protocol.SessionRow = .{ .tools = try .of(&.{"bash"}), .label = .{} };
+    const row: protocol.SessionRow = .{ .tools = try .of(&.{}), .label = .{} };
     try protocol.writeShape(&out.writer, protocol.session_list_reply.head, .{});
     try row.writeJson(&out.writer);
     try protocol.writeShape(&out.writer, protocol.session_list_reply.last_tail, .{ protocol.LeftOutJson{ .references = &.{"aaaaaa".*} }, protocol.ListDelta.full, "x" });
@@ -2453,6 +2448,51 @@ fn publishedReplyExamples() !void {
     try store.checkSessionReportsForTesting(Case{ .schemas = schemas, .allocator = a });
 }
 
+test "only replayed creation replies can carry a historical workspace" {
+    const reply = @import("command_reply.zig");
+    const host_reply = @import("host_reply.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var document: Document = .init(allocator);
+    _ = try document.build();
+    var session: @FieldType(reply.AcceptedMessage, "session") = .{};
+    try session.set("k7m2qx");
+    var config: reply.CreationConfiguration = .{
+        .connection = @import("connection.zig").Name.parse("codex").?,
+        .model = .{},
+        .reasoning_effort = null,
+        .tools = .{},
+        .loaded_tools = .{},
+        .permission_mode = .ask,
+        .compaction_trigger = null,
+    };
+    try config.model.set("m");
+    const input: protocol.content_value.Value = .{ .text = .{ .length = 1, .digest = protocol.contentDigest("a") } };
+    for ([_]bool{ false, true }) |historical| {
+        if (historical) {
+            config.workspace = .{};
+            try config.workspace.?.set("/old");
+        }
+        for ([_]protocol.CommandKind{ .configure, .message }) |kind| {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            const response = protocol.JsonOut{ .writer = &out.writer };
+            switch (kind) {
+                .configure => try host_reply.renderConfigureReply(response, "", .{ .accepted = .{ .replayed = historical, .session = session, .revision = 1, .created = true, .configuration = &config } }),
+                .message => try host_reply.renderMessageReply(response, "", .{ .accepted = .{ .replayed = historical, .session = session, .admission_id = 1, .configuration = &config, .content = input } }),
+                else => unreachable,
+            }
+            const schema = document.schemas.get(if (kind == .configure) "ConfigureReply" else "MessageReply").?;
+            var json = try std.json.parseFromSliceLeaky(Value, allocator, out.written(), .{});
+            const answer = &json.object.getPtr("answer").?.object;
+            try std.testing.expectEqual(historical, answer.get("configuration").?.object.contains("workspace"));
+            try std.testing.expect(conforms(document.schemas, schema, json));
+            try answer.put(allocator, "replayed", .{ .bool = !historical });
+            try std.testing.expectEqual(!historical, conforms(document.schemas, schema, json));
+        }
+    }
+}
+
 test "Host information has one schema with an omittable bounded diagnostic" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2462,6 +2502,9 @@ test "Host information has one schema with an omittable bounded diagnostic" {
     try std.testing.expect(!schema.object.contains("anyOf"));
     try std.testing.expectEqualStrings("object", schema.object.get("type").?.string);
     const properties = schema.object.get("properties").?.object;
+    const capabilities = properties.get("capabilities").?.object.get("properties").?.object;
+    try std.testing.expect(capabilities.contains("connections"));
+    try std.testing.expect(!capabilities.contains("bash"));
     const diagnostic = properties.get("innodb_doublewrite").?.object;
     try std.testing.expectEqualStrings("string", diagnostic.get("type").?.string);
     try std.testing.expectEqual(@as(i64, 32), diagnostic.get("maxLength").?.integer);
@@ -2536,8 +2579,8 @@ test "work state schema and reader require exactly the fields of each variant" {
         \\  {"kind":"finished","since":"6"},
         \\  {"kind":"working","since":"7","compaction":true},
         \\  {"kind":"retrying","since":"8","due_at_ms":"9000","cause":"busy","attempt":"1"},
-        \\  {"kind":"bash","since":"9","description":null,"running":"1","approvals":"0"},
-        \\  {"kind":"bash","since":"9","call":"0","description":"Build","running":"2","approvals":"1"},
+        \\  {"kind":"tool","since":"9","description":null,"running":"1","approvals":"0"},
+        \\  {"kind":"tool","since":"9","call":"0","description":"Build","running":"2","approvals":"1"},
         \\  {"kind":"failed","since":"10","code":"busy","resets_at":null},
         \\  {"kind":"failed","since":"11","code":"provider_quota","resets_at":"12"},
         \\  {"kind":"stopped","since":"13","cause":"stop"}
@@ -2552,7 +2595,7 @@ test "work state schema and reader require exactly the fields of each variant" {
         try std.testing.expectEqualStrings(text, try std.json.Stringify.valueAlloc(allocator, read, .{}));
         for (state.object.keys(), state.object.values()) |name, value| try fields.put(allocator, name, value);
     }
-    for ([_][]const u8{ "retrying", "bash", "failed", "stopped" }) |kind| {
+    for ([_][]const u8{ "retrying", "tool", "failed", "stopped" }) |kind| {
         const bare = try document.object(.{ .kind = Value{ .string = kind }, .since = Value{ .string = "1" } });
         try rejectWorkState(&document, schema, bare);
     }
@@ -2560,7 +2603,7 @@ test "work state schema and reader require exactly the fields of each variant" {
         const kind = state.object.get("kind").?.string;
         for (fields.keys(), fields.values()) |name, value| {
             const optional = (std.mem.eql(u8, kind, "working") and std.mem.eql(u8, name, "compaction")) or
-                (std.mem.eql(u8, kind, "bash") and std.mem.eql(u8, name, "call"));
+                (std.mem.eql(u8, kind, "tool") and std.mem.eql(u8, name, "call"));
             var changed: Value = .{ .object = try state.object.clone(allocator) };
             if (!optional) {
                 if (!changed.object.orderedRemove(name)) try changed.object.put(allocator, name, value);
@@ -2692,6 +2735,11 @@ fn publishedResponseRoutes() !void {
     var document: Document = .init(arena.allocator());
     const built = try document.build();
     const paths = built.object.get("paths").?.object;
+    try std.testing.expect(!paths.contains("/v1/skill-suggestions"));
+    const parameters = built.object.get("components").?.object.get("parameters").?.object;
+    try std.testing.expect(!parameters.contains("EnvironmentBytes"));
+    const message = paths.get("/v1/message").?.object.get("post").?.object.get("parameters").?.array;
+    try std.testing.expectEqual(@as(usize, 2), message.items.len);
     const mutations = [_]protocol.CommandKind{ .configure, .message, .session_stop, .session_retry, .session_archive, .session_pin, .model_interruption, .permission_decision, .action_background, .action_stop };
     for (mutations) |kind| {
         const responses = paths.get(kind.route()).?.object.get("post").?.object.get("responses").?.object;

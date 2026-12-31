@@ -8,8 +8,6 @@ const HostDiagnostics = @import("HostDiagnostics.zig");
 const HostStartupWait = @import("HostStartupWait.zig");
 const TerminalText = @import("TerminalText.zig");
 const TestObservation = @import("TestObservation.zig");
-const environment = @import("environment.zig");
-const SessionEnvironments = @import("SessionEnvironments.zig");
 const descriptor_capacity = @import("descriptor_capacity.zig");
 const product_defaults = @import("product_defaults.zig");
 const descriptor_limit = @import("os/descriptor_limit.zig");
@@ -230,8 +228,6 @@ const Intake = struct {
         reply: ?*Reply = null,
         retained_scratch: ?named_scratch.Owner = null,
         cleanup_retry_at: i128 = 0,
-        environment: ?SessionEnvironments.Offer = null,
-        environment_received: usize = 0,
         client: ?server_replies.Client = null,
 
         fn returnLoan(self: *Exchange) void {
@@ -305,7 +301,6 @@ const Intake = struct {
             self.releaseIngress();
             self.input.deinit(facts.allocator);
             self.input = .empty;
-            self.releaseEnvironment();
             if (self.retained_scratch) |*retained| {
                 const now: i128 = nowNs(facts.io);
                 if (now < self.cleanup_retry_at) return false;
@@ -358,10 +353,9 @@ const Intake = struct {
         }
 
         fn read(self: *Exchange) !void {
-            if (self.state == .body and self.environmentRemaining() != 0) return self.readEnvironment();
             var buffer: [protocol.content_window_bytes]u8 = undefined;
             const wanted = if (self.ingress) |ingress|
-                @min(buffer.len, self.environmentRemaining() + ingress.options.content_length - ingress.received)
+                @min(buffer.len, ingress.options.content_length - ingress.received)
             else
                 buffer.len;
             if (@as(i128, nowNs(self.owner.facts.io)) >= self.deadline) return error.TransferInactive;
@@ -422,11 +416,10 @@ const Intake = struct {
                 inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),
             }
             if (self.header.content_length > requestLimit(self.route.?)) return error.RequestTooLarge;
-            const request_length = try self.reserveEnvironment();
             const ingress = try createUnfilled(self.owner.facts.allocator, wire_request.Ingress);
             ingress.init(self.owner.facts.allocator, .{
                 .io = self.owner.facts.io,
-                .content_length = request_length,
+                .content_length = self.header.content_length,
                 .scratch_path = self.owner.facts.lease.paths.scratch.slice(),
                 .request_number = self.number.?,
                 .content_faults = self.owner.probes.contentFaults(),
@@ -444,63 +437,11 @@ const Intake = struct {
         fn readBody(self: *Exchange, bytes: []const u8) !void {
             if (self.route != .host_info)
                 self.deadline = @as(i128, nowNs(self.owner.facts.io)) + intake_transitions.Exchange.body_inactivity_ns;
-            var consumed: usize = 0;
-            if (self.route == .message) {
-                consumed = try self.receiveEnvironment(bytes);
-                if (consumed == bytes.len) return;
-            }
+            if (bytes.len == 0 and self.header.content_length != 0) return;
             if (self.route == .configure or self.route == .message or self.route == .mcp_manage or protocol.carriesValue(self.route.?.kind())) {
-                try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
+                try self.input.appendSlice(self.owner.facts.allocator, bytes);
                 self.handOver(.receive);
-            } else self.apply(try self.receive(bytes[consumed..]));
-        }
-
-        fn reserveEnvironment(self: *Exchange) !u64 {
-            const length = self.header.environment_bytes orelse {
-                if (self.route == .message) return error.EnvironmentRequired;
-                return self.header.content_length;
-            };
-            if (self.route != .message) return error.InvalidEnvironment;
-            if (length > protocol.max_environment_bytes) return error.EnvironmentTooLarge;
-            if (length >= self.header.content_length) return error.InvalidEnvironment;
-            self.environment = try .init(self.owner.facts.allocator, @intCast(length));
-            if (length == 0) try self.checkEnvironment();
-            return self.header.content_length - length;
-        }
-
-        fn readEnvironment(self: *Exchange) !void {
-            if (@as(i128, nowNs(self.owner.facts.io)) >= self.deadline) return error.TransferInactive;
-            const room = self.environment.?.room()[self.environment_received..];
-            const result = std.c.read(self.fd, room.ptr, room.len);
-            const count = try readCount(result, std.posix.errno(result)) orelse return;
-            self.deadline = @as(i128, nowNs(self.owner.facts.io)) + intake_transitions.Exchange.body_inactivity_ns;
-            self.environment_received += count;
-            if (self.environmentRemaining() == 0) try self.checkEnvironment();
-        }
-
-        fn environmentRemaining(self: *const Exchange) usize {
-            const offer = if (self.environment) |*held| held else return 0;
-            if (offer.candidate == null) return 0;
-            return offer.room().len - self.environment_received;
-        }
-
-        fn receiveEnvironment(self: *Exchange, bytes: []const u8) !usize {
-            const wanted = @min(bytes.len, self.environmentRemaining());
-            if (wanted == 0) return 0;
-            @memcpy(self.environment.?.room()[self.environment_received..][0..wanted], bytes[0..wanted]);
-            self.environment_received += wanted;
-            if (self.environmentRemaining() == 0) try self.checkEnvironment();
-            return wanted;
-        }
-
-        fn checkEnvironment(self: *Exchange) !void {
-            const offer = &self.environment.?;
-            offer.settle((try environment.received(self.owner.facts.allocator, offer.room())).len);
-        }
-
-        fn releaseEnvironment(self: *Exchange) void {
-            if (self.environment) |*offer| offer.deinit(self.owner.facts.allocator);
-            self.environment = null;
+            } else self.apply(try self.receive(bytes));
         }
 
         fn receive(self: *Exchange, bytes: []const u8) !Event {
@@ -523,7 +464,6 @@ const Intake = struct {
             }
             defer if (self.client == null or !self.client.?.pending()) {
                 self.releaseClient();
-                self.releaseEnvironment();
                 self.releaseRequest();
             };
             var store_time: store_module.QueueMeasurement = .{};
@@ -538,7 +478,6 @@ const Intake = struct {
                 .number = self.number.?,
                 .accepted_at_ns = self.accepted_at_ns,
                 .request = self.request.?,
-                .environment = if (self.environment) |*offer| offer else null,
                 .parts = if (self.ingress) |ingress| ingress.parts_loan else null,
                 .retained_scratch = &self.retained_scratch,
             };
@@ -1225,10 +1164,6 @@ fn serveOpened(
 
     const local_tools = try server_host.LocalTools.init(io, allocator, home);
     defer local_tools.deinit(allocator);
-    const environments = try allocator.create(SessionEnvironments);
-    defer allocator.destroy(environments);
-    try environments.init(io, allocator);
-    defer environments.deinit();
     const retention_capacity = @min(
         default_retention_entry_capacity,
         limits.retention_entry_capacity orelse default_retention_entry_capacity,
@@ -1296,7 +1231,6 @@ fn serveOpened(
         .usage = &usage,
         .usage_asks = &usage_asks,
         .scratch_used = scratch_used,
-        .environments = environments,
         .open_lines = &open_lines,
     };
     const replies_facts: server_replies.Facts = .{
@@ -1307,7 +1241,6 @@ fn serveOpened(
         .settings_digest = settings_digest,
         .served = served.served(),
         .presets = settings.presets.specs,
-        .bash_home = local_tools.home(),
     };
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     replies.serveStore();
@@ -1332,7 +1265,6 @@ fn serveOpened(
         .model_lists = &model_lists,
         .usage = &usage,
         .usage_asks = &usage_asks,
-        .environments = environments,
         .allowance_diagnostic = &allowance_diagnostic,
         .github_environment = github_environment,
         .open_lines = &open_lines,
@@ -1714,12 +1646,18 @@ const ReadinessPath = struct {
     bytes: []const u8,
 
     pub fn format(self: ReadinessPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (std.mem.findAny(u8, self.bytes, "\r\n") == null) return writer.writeAll(self.bytes);
+        if (std.mem.findAny(u8, self.bytes, " \t\r\n\x0b\x0c") == null) return writer.writeAll(self.bytes);
         try writer.writeAll("file:");
         const path: std.Uri.Component = .{ .raw = self.bytes };
         try path.formatPath(writer);
     }
 };
+
+test "a readiness field preserves a Store path containing spaces as a single token" {
+    var bytes: [128]u8 = undefined;
+    const line = try std.fmt.bufPrint(&bytes, "store={f} socket={f}", .{ ReadinessPath{ .bytes = "/stores/a b%" }, ReadinessPath{ .bytes = "/tmp/test.sock" } });
+    try std.testing.expectEqualStrings("store=file:/stores/a%20b%25 socket=/tmp/test.sock", line);
+}
 
 noinline fn writeReadiness(
     paths: *const platform.Paths,
@@ -1791,7 +1729,6 @@ const Route = enum {
     activity_content,
     public_parts,
     public_part_content,
-    skill_suggestions,
     model_list,
     mcp_manage,
     tools_reload,
@@ -1891,7 +1828,6 @@ const Header = struct {
     profile_request: profile_header.Request = .{},
     route: Route,
     content_length: u64,
-    environment_bytes: ?u64 = null,
     drop: DropMode = .none,
     instance: ?protocol.InstanceId = null,
     line_use: line_wire.Use = .interactive,
@@ -1968,8 +1904,6 @@ const HeaderReader = struct {
             .public_parts
         else if (std.mem.eql(u8, path, "/v1/public-part-content"))
             .public_part_content
-        else if (std.mem.eql(u8, path, "/v1/skill-suggestions"))
-            .skill_suggestions
         else if (std.mem.eql(u8, path, "/v1/model-list"))
             .model_list
         else if (std.mem.eql(u8, path, protocol.mcp_manage.path))
@@ -1984,12 +1918,31 @@ const HeaderReader = struct {
             error.UnknownRoute;
     }
 
+    const Wire = struct {
+        current: bool = false,
+        obsolete_environment: bool = false,
+
+        fn receive(self: *Wire, name: []const u8, value: []const u8) !void {
+            if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
+                if (!std.mem.eql(u8, value, protocol.wire_version)) return error.WrongWireVersion;
+                self.current = true;
+            } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
+                self.obsolete_environment = true;
+            }
+        }
+
+        fn check(self: Wire) !void {
+            if (!self.current) return error.WrongWireVersion;
+            if (self.obsolete_environment) return error.InvalidEnvironment;
+        }
+    };
+
     fn parseLineFields(bytes: []const u8) !Header {
         var fields = std.mem.splitSequence(u8, bytes, "\r\n");
         _ = fields.next() orelse return error.InvalidRequestLine;
         var upgrade_ok = false;
         var connection_ok = false;
-        var wire_ok = false;
+        var wire: Wire = .{};
         var instance: ?protocol.InstanceId = null;
         var line_use: ?line_wire.Use = null;
         while (fields.next()) |field| {
@@ -2005,8 +1958,6 @@ const HeaderReader = struct {
                 while (tokens.next()) |token| {
                     if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, token, " \t"), "Upgrade")) connection_ok = true;
                 }
-            } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
-                wire_ok = std.mem.eql(u8, value, protocol.wire_version);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Host-Instance")) {
                 if (instance != null) return error.DuplicateHostInstance;
                 instance = try protocol.parseInstanceId(value);
@@ -2015,10 +1966,10 @@ const HeaderReader = struct {
                 line_use = line_wire.parseUse(value) orelse return error.InvalidUpgrade;
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Length") or std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
                 return error.InvalidUpgrade;
-            }
+            } else try wire.receive(name, value);
         }
         if (!upgrade_ok or !connection_ok) return error.InvalidUpgrade;
-        if (!wire_ok) return error.WrongWireVersion;
+        try wire.check();
         return .{ .route = .line, .content_length = 0, .instance = instance, .line_use = line_use orelse .interactive };
     }
 
@@ -2027,11 +1978,10 @@ const HeaderReader = struct {
         var lines = std.mem.splitSequence(u8, bytes, "\r\n");
         _ = lines.next() orelse return error.InvalidRequestLine;
         var content_length: ?u64 = null;
-        var wire_ok = false;
+        var wire: Wire = .{};
         var content_type_ok = false;
         var drop: DropMode = .none;
         var instance: ?protocol.InstanceId = null;
-        var environment_bytes: ?u64 = null;
         var profile_request: profile_header.Request = .{};
         while (lines.next()) |line| {
             if (line.len == 0) break;
@@ -2043,11 +1993,6 @@ const HeaderReader = struct {
                 content_length = try std.fmt.parseInt(u64, value, 10);
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
                 content_type_ok = protocol.isJsonContentType(value);
-            } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
-                wire_ok = std.mem.eql(u8, value, protocol.wire_version);
-            } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
-                if (environment_bytes != null) return error.InvalidEnvironment;
-                environment_bytes = std.fmt.parseInt(u64, value, 10) catch return error.InvalidEnvironment;
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Host-Instance")) {
                 if (instance != null) return error.DuplicateHostInstance;
                 instance = try protocol.parseInstanceId(value);
@@ -2066,14 +2011,13 @@ const HeaderReader = struct {
                     return error.InvalidTestDropMode;
             } else if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
                 return error.TransferEncodingUnsupported;
-            }
+            } else try wire.receive(name, value);
         }
-        if (!wire_ok) return error.WrongWireVersion;
+        try wire.check();
         if (!content_type_ok) return error.InvalidContentType;
         return .{
             .route = route,
             .content_length = content_length orelse return error.MissingContentLength,
-            .environment_bytes = environment_bytes,
             .profile_request = profile_request,
             .drop = drop,
             .instance = instance,
@@ -2099,6 +2043,7 @@ test "a line upgrade takes its one route and refuses malformed upgrade headers" 
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: close\r\n" ++ wire ++ "\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\nContent-Length: 0\r\n" ++ wire ++ "\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n", .err = error.WrongWireVersion },
+        .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Environment-Bytes: 0\r\n\r\n", .err = error.InvalidEnvironment },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Line-Use: Background\r\n\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Line-Use: background\r\nX-Rui-Line-Use: interactive\r\n\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Host-Instance: ABC\r\n\r\n", .err = error.InvalidInstanceId },
@@ -2200,7 +2145,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     var sink: [1024]u8 = undefined;
     var wake_bytes: [16]u8 = undefined;
 
-    var configure = try store_module.testingCompleteConfiguration("line-host-first", "", root, "model-a");
+    var configure = try store_module.testingCompleteConfiguration("line-host-first", "", "model-a");
     _ = try storage.configure(&configure, .{});
 
     const watch_all = "{\"type\":\"watch\",\"sessions\":\"all\"}";
@@ -2340,7 +2285,6 @@ test "initial Message reply binds its allocated Session and original input befor
         .connection = @import("connection.zig").Name.parse("codex").?,
         .model = try .from("model-a"),
         .reasoning_effort = null,
-        .workspace = try .from("/workspace"),
         .tools = .{},
         .loaded_tools = .{},
         .permission_mode = .ask,
@@ -2388,235 +2332,6 @@ fn adoptRequestForTest(exchange: *Intake.Exchange, io: std.Io, allocator: std.me
     ingress.request = request;
     exchange.ingress = ingress;
     exchange.request = &ingress.request;
-}
-
-test "Host preparation failures leave keys free and cannot mask a malformed Session or parent refusal" {
-    try preparationFailures(&.{ .engine = .sqlite });
-}
-
-test "store.mysql Host preparation failures leave keys free and cannot mask a malformed Session or parent refusal" {
-    preparationFailures(&.{ .engine = .mysql }) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
-}
-
-fn preparationFailures(case: *const store_module.testing.Case) !void {
-    const Row = struct {
-        name: []const u8 = "absent",
-        parent: bool = false,
-        err: anyerror,
-        fenced: bool = false,
-        status: u16,
-        code: []const u8,
-    };
-    for ([_]Row{
-        .{ .err = error.OutOfMemory, .status = 503, .code = "OutOfMemory" },
-        .{ .err = error.OutOfMemory, .fenced = true, .status = 503, .code = "OutOfMemory" },
-        .{ .err = error.CanonicalStoreFailure, .status = 500, .code = "canonical_store_failure" },
-        .{ .err = error.CanonicalStoreFailure, .fenced = true, .status = 500, .code = "canonical_store_failure" },
-        .{ .err = error.SessionDamaged, .status = 500, .code = "SessionDamaged" },
-        .{ .err = error.SessionDamaged, .fenced = true, .status = 500, .code = "canonical_store_failure" },
-        .{ .err = error.AccessDenied, .status = 400, .code = "AccessDenied" },
-        .{ .err = error.AccessDenied, .name = "bad", .status = 200, .code = "invalid_session_reference" },
-        .{ .err = error.AccessDenied, .name = "bad!id", .status = 200, .code = "invalid_session_reference" },
-        .{ .err = error.AccessDenied, .parent = true, .status = 400, .code = "AccessDenied" },
-        .{ .err = error.AccessDenied, .parent = true, .name = "bad", .status = 200, .code = "unknown_session" },
-        .{ .err = error.AccessDenied, .parent = true, .name = "bad!id", .status = 200, .code = "unknown_session" },
-    }) |row| for ([_]Route{ .message, .configure }) |route| {
-        errdefer std.debug.print("{s}, session {s}, parent {}, {t}, fenced {}\n", .{ @tagName(route), row.name, row.parent, row.err, row.fenced });
-        const io = std.testing.io;
-        const allocator = std.testing.allocator;
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: store_module.Store = undefined;
-        try store_module.testing.testingStore(case, &storage, &tmp, io);
-        defer storage.close() catch unreachable;
-        var lease: platform.StoreLease = undefined;
-        lease.paths = .{};
-        try lease.paths.store_identity.set("s");
-        var host: Fixture = .{ .io = io, .allocator = allocator, .lease = &lease, .store = &storage };
-        var host_parts: TestParts = undefined;
-        host_parts.attach(&host, &lease);
-        var execution_state: execution_owner.Execution = undefined;
-        var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
-        var intake = testIntake(&host, &replies);
-        const key = "failed-prepare";
-        const text = "prompt";
-        const saved = row.status == 200;
-        const attempts: usize = if (saved) 2 else 1;
-        for (0..attempts) |attempt| {
-            var driver: server_replies.testing_parts.ClientDriver = undefined;
-            try driver.init(&replies);
-            defer driver.deinit();
-            var exchange: Intake.Exchange = .{
-                .owner = &intake,
-                .fd = -1,
-                .route = route,
-                .number = 1,
-                .state = .reply,
-                .accepted_at_ns = 0,
-                .deadline = 0,
-                .header = .{ .route = route, .content_length = 0 },
-                .client = driver.newClient(),
-            };
-            defer std.debug.assert(exchange.cleanup());
-            const session = if (row.parent) "" else row.name;
-            var request: wire_request.Request = if (route == .message) .{ .message = .{
-                .store = try .from("s"),
-                .key = try .from(key),
-                .session = try .from(session),
-                .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) },
-            } } else .{ .configure = .{ .store = try .from("s"), .key = try .from(key), .session = try .from(session), .reload_skills = !row.parent } };
-            if (row.parent) {
-                const child: wire_request.Configuration = .{ .parent = .{ .state = .value, .value = try .from(row.name) } };
-                if (route == .message) request.message.configuration = child else request.configure.configuration = child;
-            }
-            exchange.request = &request;
-            if (route == .message) exchange.environment = try .init(allocator, 0);
-            while (true) {
-                exchange.prepare() catch |err| exchange.fail(err);
-                const client = if (exchange.client) |*pending| pending else break;
-                switch (client.request.waiting.?.kind) {
-                    .preflight, .read => {
-                        const lane = storage.bind();
-                        const read = lane.takeLoan() orelse return error.TestUnexpectedResult;
-                        if (row.fenced) store_module.fenceForTesting(&storage, error.CanonicalStoreFailure);
-                        lane.finishLoan(read, row.err);
-                    },
-                    else => try driver.settle(),
-                }
-            }
-            try std.testing.expect(exchange.request == null and exchange.environment == null);
-            const wire = try sentReplyWire(io, allocator, exchange.reply.?);
-            defer allocator.free(wire);
-            errdefer std.debug.print("{s}\n", .{wire});
-            try std.testing.expect(wire.len >= 12);
-            try std.testing.expectEqual(row.status, try std.fmt.parseInt(u16, wire[9..12], 10));
-            const decoder = @import("protocol_reply.zig");
-            const target: decoder.MutationTarget = if (route == .configure) .configure else .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text), .creates_session = row.parent } };
-            const decoded = decoder.decodeMutationReply(.{ .status = row.status, .body = server_reply.bodyOf(wire) }, session, target);
-            if (saved) {
-                const answer = try decoded.answer;
-                try std.testing.expectEqualStrings(row.code, answer.result.rejected.slice());
-                try std.testing.expectEqual(attempt != 0, answer.replayed);
-            } else {
-                try std.testing.expect(decoded.diagnostic != null);
-                try std.testing.expectEqualStrings(row.code, decoded.diagnostic.?.code.slice());
-            }
-        }
-        try std.testing.expectEqual(row.fenced, storage.isFenced());
-        try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{key}));
-        if (saved) {
-            try std.testing.expect(host.lifecycle.launchAllowed());
-            var root_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-            var healthy: wire_request.Request = .{ .configure = try store_module.testingCompleteConfiguration("healthy", "", root, "model-a") };
-            try healthy.configure.store.set("s");
-            _, const accepted = try server_replies.testing_parts.mutation(&replies, &healthy, null, .configure);
-            try std.testing.expect(accepted.result == .accepted and !accepted.replayed);
-        }
-    };
-}
-
-test "inline skills binding under heap exhaustion leaves no key admission or Host fence" {
-    const skills = @import("skills.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    const file = try tmp.dir.createFile(std.testing.io, "SKILL.md", .{});
-    try file.writeStreamingAll(std.testing.io, &@as([512]u8, @splat('x')));
-    file.close(std.testing.io);
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "{s}/SKILL.md", .{root});
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var entries: [65]skills.Entry = undefined;
-    entries[0] = .{ .name = "demo", .description = "Metadata", .path = path };
-    var names: [64][6]u8 = undefined;
-    const description = @as([1024]u8, @splat('d'));
-    for (entries[1..], &names, 0..) |*entry, *name, index| {
-        _ = try std.fmt.bufPrint(name, "pad-{d:0>2}", .{index});
-        entry.* = .{ .name = name, .description = &description, .path = "/never-read" };
-    }
-    const initial = try skills.initialCatalog(arena.allocator(), .{ .entries = &entries });
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const database = try std.fmt.bufPrint(&database_buffer, "{s}/pressure.sqlite", .{root});
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, database, root);
-    defer storage.close() catch unreachable;
-    const configure = try store_module.testingCompleteConfiguration("pressure-config", "", root, "model-a");
-    const configured = try storage.configureWithInitialSkills(&configure, null, &.{ .ready = .{ .encoded = initial.encoded, .instruction = initial.instruction } }, .{});
-    try std.testing.expect(configured == .accepted);
-    var lease: platform.StoreLease = undefined;
-    lease.paths = .{};
-    try lease.paths.store_identity.set(root);
-    try lease.paths.scratch.set(root);
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
-    var host_parts: TestParts = undefined;
-    host_parts.attach(&host, &lease);
-    var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    const text = "prompt /demo";
-    var message: wire_request.Request = .{ .message = .{ .store = try .from(root), .session = configured.accepted.session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
-    try message.message.key.set("pressure-key");
-    const target: @import("mutation_answer.zig").Target = .{ .message = .{ .bytes = text.len, .digest = protocol.contentDigest(text) } };
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var fail_index: usize = 0;
-    var replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    while (true) : (fail_index += 1) {
-        failing = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        replies.allocator = failing.allocator();
-        const result = server_replies.testing_parts.mutation(&replies, &message, null, target);
-        try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-        if (!failing.has_induced_failure) {
-            _, const answer = try result;
-            try std.testing.expect(answer.result == .accepted and !answer.replayed);
-            break;
-        }
-        try std.testing.expectError(error.OutOfMemory, result);
-        try std.testing.expect(!try storage.commandExists(message.message.key.slice()));
-    }
-    try std.testing.expect(fail_index > 2);
-    try std.testing.expect(try storage.commandExists(message.message.key.slice()));
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{configured.accepted.session.slice()}));
-    host.allocator = failing.allocator();
-    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expectError(error.OutOfMemory, Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, ""));
-    host.allocator = std.testing.allocator;
-    try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expectError(error.OutOfMemory, Replies.readSkillSuggestions(&replies, failing.allocator(), .{ .session = configured.accepted.session.slice() }, ""));
-    try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    var preview = try Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, "");
-    defer preview.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@import("skill_suggestions.zig").capacity, preview.entries.len);
-    try std.testing.expectEqual(entries.len, preview.total);
-    _, const accepted = try server_replies.testing_parts.mutation(&replies, &message, null, target);
-    try std.testing.expect(accepted.result == .accepted and accepted.replayed);
-    try std.testing.expectEqual(@as(u64, text.len), accepted.input.?.accepted.text.length);
-    try std.testing.expect(host.lifecycle.launchAllowed() and !storage.isFenced());
-    try expectDetachedMessage(&host, &message);
-    var reload: wire_request.Request = .{ .configure = .{ .store = try .from(root), .session = configured.accepted.session, .reload_skills = true } };
-    try reload.configure.key.set("pressure-reload");
-    fail_index = 0;
-    while (true) : (fail_index += 1) {
-        failing = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        replies.allocator = failing.allocator();
-        const result = server_replies.testing_parts.mutation(&replies, &reload, null, .configure);
-        try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-        if (!failing.has_induced_failure) {
-            _, const answer = try result;
-            try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
-            break;
-        }
-        try std.testing.expectError(error.OutOfMemory, result);
-        try std.testing.expect(!try storage.commandExists(reload.configure.key.slice()));
-    }
-    try std.testing.expect(fail_index > 2);
-    try store_module.testingFailReadsOf(&storage, "session");
-    replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-    try std.testing.expectError(error.CanonicalStoreFailure, Replies.readSkillSuggestions(&replies, std.testing.allocator, .{ .session = configured.accepted.session.slice() }, ""));
-    try std.testing.expect(storage.isFenced() and !host.lifecycle.launchAllowed());
 }
 
 test "discovery identity exhaustion cannot start a new error delivery budget" {
@@ -2725,7 +2440,7 @@ test "activity page both unchanged tiers render byte exactly with independent re
     try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     storage.instance = @splat(0xab);
-    var configure = try store_module.testingCompleteConfiguration("page-tier-create", "", root, "model-a");
+    var configure = try store_module.testingCompleteConfiguration("page-tier-create", "", "model-a");
     const session = (try storage.configure(&configure, .{})).accepted.session;
     var request: protocol.ActivityPage = .{};
     try request.session.set(session.slice());
@@ -2763,7 +2478,7 @@ test "command observation full and both unchanged tiers render byte exactly with
     try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     storage.instance = @splat(0xab);
-    var configure = try store_module.testingCompleteConfiguration("tier-create", "", root, "model-a");
+    var configure = try store_module.testingCompleteConfiguration("tier-create", "", "model-a");
     const configured = try storage.configure(&configure, .{});
     try std.testing.expect(configured == .accepted);
     const session = configured.accepted.session;
@@ -2850,7 +2565,7 @@ test "an unchanged listing echoes its token with no rows, as a client reads it" 
     const file = try tmp.dir.createFile(io, "page", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, response.slice(), 0);
-    const page = try protocol_reply.SessionListPage.read(io, file, response.len, null, .{ .since = since });
+    const page = try protocol_reply.SessionListPage.read(io, file, response.len, .{ .since = since });
     try std.testing.expectEqual(protocol.ListDelta.not_modified, page.delta);
     try std.testing.expectEqual(@as(usize, 0), page.count);
 }
@@ -3431,7 +3146,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         fn send(fd: c_int, route: []const u8, body: []const u8, identity: bool) !void {
             var header: [512]u8 = undefined;
             const message = std.mem.eql(u8, route, "/v1/message");
-            const bytes = try std.fmt.bufPrint(&header, "POST {s} HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}{s}Content-Length: {d}\r\n\r\n", .{ route, if (identity) "X-Rui-Host-Instance: 00000000000000000000000000000000\r\n" else "", if (message) "X-Rui-Environment-Bytes: 0\r\n" else if (std.mem.startsWith(u8, route, "/v1/control/") and !identity) "X-Rui-Profile: 41\r\n" else "", body.len });
+            const bytes = try std.fmt.bufPrint(&header, "POST {s} HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}{s}Content-Length: {d}\r\n\r\n", .{ route, if (identity) "X-Rui-Host-Instance: 00000000000000000000000000000000\r\n" else "", if (std.mem.startsWith(u8, route, "/v1/control/") and !identity) "X-Rui-Profile: 41\r\n" else "", body.len });
             try writeAll(std.testing.io, fd, bytes);
             if (phase == .cleanup and message) {
                 try writeAll(std.testing.io, fd, body[0 .. body.len - 3]);
@@ -3502,20 +3217,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         var storage: store_module.Store = undefined;
         try store_module.opening.open(&storage, std.testing.io, database, root);
         defer storage.close() catch unreachable;
-        var configure: wire_request.ConfigureCommand = .{};
-        try configure.key.set("config");
-        configure.configuration.workspace.state = .value;
-        try configure.configuration.workspace.value.set(root);
-        configure.configuration.provider.state = .value;
-        try configure.configuration.provider.value.set("codex");
-        configure.configuration.model.state = .value;
-        try configure.configuration.model.value.set("model-a");
-        configure.configuration.tools = try .of(&.{ "bash", "web_search" });
-        configure.configuration.permission_mode.state = .value;
-        try configure.configuration.permission_mode.value.set("bypass");
-        configure.configuration.compaction_trigger.state = .value;
-        try configure.configuration.compaction_trigger.value.set("115200");
-        configure.configuration.reasoning_effort.state = .explicit_null;
+        const configure = try store_module.testingCompleteConfiguration("config", "", "model-a");
         const configured = try storage.configure(&configure, .{});
         try std.testing.expect(configured == .accepted);
         const session = configured.accepted.session.slice();
@@ -3735,7 +3437,7 @@ test "ingress resumes its peer wait after local capture completion" {
     const payload = @as([4097]u8, @splat('x'));
     const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"peer\",\"text\":{\"state\":\"value\",\"value\":\"" ++ payload ++ "\"}}";
     var header_buffer: [256]u8 = undefined;
-    const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/message HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\nX-Rui-Environment-Bytes: 0\r\nContent-Length: {d}\r\n\r\n", .{body.len});
+    const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/message HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\nContent-Length: {d}\r\n\r\n", .{body.len});
     try writeAll(std.testing.io, sockets[1], header);
     try writeAll(std.testing.io, sockets[1], body);
     const exchange = try std.testing.allocator.create(Intake.Exchange);
@@ -3765,157 +3467,49 @@ test "ingress resumes its peer wait after local capture completion" {
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest(&payload), &exchange.request.?.message.text.digest);
 }
 
-test "a Message's environment header and entries are checked before admission" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+test "Host has no skill suggestions route" {
+    try std.testing.expectError(error.UnknownRoute, HeaderReader.parseRoute("POST /v1/skill-suggestions HTTP/1.1"));
+}
+
+test "Host header mismatch retains its wire diagnostic before dispatch" {
+    try expectHeaderRefusal("X-Rui-Wire-Version: " ++ protocol.other_wire_version ++ "\r\n", "WrongWireVersion");
+    try expectHeaderRefusal("X-Rui-Environment-Bytes: 0\r\nX-Rui-Wire-Version: " ++ protocol.other_wire_version ++ "\r\n", "WrongWireVersion");
+}
+
+test "Host header refuses every obsolete environment length before dispatch" {
+    const wire = "X-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n";
+    try expectHeaderRefusal(wire ++ "X-Rui-Environment-Bytes: 0\r\n", "invalid_environment");
+    try expectHeaderRefusal("x-rui-environment-bytes: 4\r\n" ++ wire, "invalid_environment");
+    try expectHeaderRefusal(wire ++ "X-Rui-Environment-Bytes: bad\r\n", "invalid_environment");
+}
+
+fn expectHeaderRefusal(fields: []const u8, code: []const u8) !void {
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
-    try lease.paths.scratch.set(root);
     var host = try Fixture.intake(std.testing.io, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
-    var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
+    var retention = output_retention.Queue.initialize(host.io, "", .{ .used = &host.scratch_used, .limit = 0 }, &.{});
     host.retention = &retention;
     var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
-    var test_owner = testIntake(&host, &replies);
-    const request = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",\"text\":{\"state\":\"value\",\"value\":\"x\"}}";
-    const Case = struct { route: []const u8 = "message", header: []const u8, entries: []const u8 = "", record: bool = true, result: anyerror!?[]const u8 };
-    for ([_]Case{
-        .{ .header = "", .result = error.EnvironmentRequired },
-        .{ .header = "X-Rui-Environment-Bytes: 65537\r\n", .result = error.EnvironmentTooLarge },
-        .{ .header = "X-Rui-Environment-Bytes: 999999\r\n", .result = error.EnvironmentTooLarge },
-        .{ .header = "X-Rui-Environment-Bytes: -1\r\n", .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 0\r\nX-Rui-Environment-Bytes: 0\r\n", .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 3\r\n", .entries = "A=1", .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 8\r\n", .entries = "A=1\x00A=2\x00", .result = error.InvalidEnvironment },
-        .{ .route = "configure", .header = "X-Rui-Environment-Bytes: 0\r\n", .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 4\r\n", .entries = "A=1\x00", .record = false, .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 0\r\n", .record = false, .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 0\r\n", .result = "" },
-        .{ .header = "X-Rui-Environment-Bytes: 14\r\n", .entries = "A=1\x00RUI_X=2\x00C=", .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 14\r\n", .entries = "A=1\x00RUI_X=2\x00C\x00", .result = error.InvalidEnvironment },
-        .{ .header = "X-Rui-Environment-Bytes: 16\r\n", .entries = "A=1\x00RUI_X=2\x00C=3\x00", .result = "A=1\x00C=3\x00" },
-    }) |case| {
-        var sockets: [2]c_int = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
-        defer _ = std.c.close(sockets[1]);
-        try setNonblocking(sockets[0]);
-        var header_buffer: [256]u8 = undefined;
-        const record: []const u8 = if (case.record) request else "";
-        const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/{s} HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}Content-Length: {d}\r\n\r\n", .{ case.route, case.header, case.entries.len + record.len });
-        try writeAll(std.testing.io, sockets[1], header);
-        try writeAll(std.testing.io, sockets[1], case.entries);
-        try writeAll(std.testing.io, sockets[1], record);
-        const exchange = try std.testing.allocator.create(Intake.Exchange);
-        exchange.* = .{ .owner = &test_owner, .fd = sockets[0], .accepted_at_ns = 0, .deadline = std.math.maxInt(i128) };
-        defer std.debug.assert(exchange.destroy());
-        const read = exchange.read();
-        if (case.result) |expected| {
-            try read;
-            try std.testing.expectEqualStrings(expected.?, exchange.environment.?.value().?);
-            try std.testing.expectEqualStrings(request, exchange.input.items);
-        } else |expected| try std.testing.expectError(expected, read);
-    }
-}
-
-test "only a fresh Message changes its Session's environment; a replay or a rejection leaves the register as it was" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var lease: platform.StoreLease = undefined;
-    lease.paths = .{};
-    try lease.paths.scratch.set(root);
-    try lease.paths.store_identity.set("s");
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
-    defer storage.close() catch unreachable;
-    var configure: wire_request.ConfigureCommand = .{};
-    try configure.key.set("config");
-    configure.configuration.workspace.state = .value;
-    try configure.configuration.workspace.value.set(root);
-    configure.configuration.provider.state = .value;
-    try configure.configuration.provider.value.set("codex");
-    configure.configuration.model.state = .value;
-    try configure.configuration.model.value.set("model-a");
-    configure.configuration.tools = try .of(&.{ "bash", "web_search" });
-    configure.configuration.permission_mode.state = .value;
-    try configure.configuration.permission_mode.value.set("bypass");
-    configure.configuration.compaction_trigger.state = .value;
-    try configure.configuration.compaction_trigger.value.set("115200");
-    configure.configuration.reasoning_effort.state = .explicit_null;
-    const configured = try storage.configure(&configure, .{});
-    try std.testing.expect(configured == .accepted);
-    const session = configured.accepted.session.slice();
-    var environments: SessionEnvironments = undefined;
-    try environments.init(std.testing.io, std.testing.allocator);
-    defer environments.deinit();
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage, .environments = &environments };
-    var host_parts: TestParts = undefined;
-    host_parts.attach(&host, &lease);
-    var execution_state: execution_owner.Execution = undefined;
-    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-    var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
-    host.retention = &retention;
-    const Send = struct {
-        fn message(owner: *Fixture, key: []const u8, to: []const u8, entries: []const u8) !void {
-            var helper_execution: execution_owner.Execution = undefined;
-            var replies = server_replies.testing_parts.startReplies(owner, &helper_execution);
-            var test_owner = testIntake(owner, &replies);
-            var request_buffer: [512]u8 = undefined;
-            const request = try std.fmt.bufPrint(&request_buffer, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"{s}\",\"session\":\"{s}\",\"text\":{{\"state\":\"value\",\"value\":\"x\"}}}}", .{ key, to });
-            var sockets: [2]c_int = undefined;
-            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
-            defer _ = std.c.close(sockets[1]);
-            try setNonblocking(sockets[0]);
-            var header_buffer: [256]u8 = undefined;
-            try writeAll(std.testing.io, sockets[1], try std.fmt.bufPrint(&header_buffer, "POST /v1/message HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\nX-Rui-Environment-Bytes: {d}\r\nContent-Length: {d}\r\n\r\n", .{ entries.len, entries.len + request.len }));
-            try writeAll(std.testing.io, sockets[1], entries);
-            try writeAll(std.testing.io, sockets[1], request);
-            const exchange = try std.testing.allocator.create(Intake.Exchange);
-            exchange.* = .{ .owner = &test_owner, .fd = sockets[0], .accepted_at_ns = 0, .deadline = std.math.maxInt(i128) };
-            defer std.debug.assert(exchange.destroy());
-            try exchange.read();
-            try std.testing.expectEqual(.ready, exchange.state);
-            exchange.apply(.hand_off);
-            exchange.apply(try exchange.work());
-            try std.testing.expectEqual(.ready, exchange.state);
-            exchange.apply(.prepare);
-            var driver: server_replies.testing_parts.ClientDriver = undefined;
-            try driver.init(&replies);
-            defer driver.deinit();
-            exchange.client = driver.newClient();
-            while (true) {
-                try exchange.prepare();
-                if (exchange.client == null) break;
-                try std.testing.expect(exchange.environment != null);
-                try driver.settle();
-            }
-            try std.testing.expectEqual(null, exchange.environment);
-        }
-    };
-    const expectCopy = struct {
-        fn of(table: *SessionEnvironments, from: []const u8, expected: ?[]const u8) !void {
-            const copied = try table.copy(from, std.testing.allocator);
-            defer if (copied) |bytes| std.testing.allocator.free(bytes);
-            if (expected) |bytes| try std.testing.expectEqualStrings(bytes, copied.?) else try std.testing.expectEqual(null, copied);
-        }
-    }.of;
-    try Send.message(&host, "first", session, "A=1\x00");
-    try expectCopy(&environments, session, "A=1\x00");
-    const held = .{ environments.len, environments.value_count, environments.value_bytes };
-    try Send.message(&host, "first", session, "B=2\x00");
-    try expectCopy(&environments, session, "A=1\x00");
-    try Send.message(&host, "rejected", "zzzzzz", "C=3\x00");
-    try expectCopy(&environments, "zzzzzz", null);
-    try expectCopy(&environments, session, "A=1\x00");
-    try std.testing.expectEqual(held, .{ environments.len, environments.value_count, environments.value_bytes });
-    try Send.message(&host, "second", session, "D=4\x00");
-    try expectCopy(&environments, session, "D=4\x00");
+    var intake = testIntake(&host, &replies);
+    const sockets = try linePair();
+    defer _ = std.c.close(sockets[1]);
+    const exchange = try host.allocator.create(Intake.Exchange);
+    exchange.* = .{ .owner = &intake, .fd = sockets[0], .accepted_at_ns = nowNs(host.io), .deadline = std.math.maxInt(i128) };
+    defer std.debug.assert(exchange.destroy());
+    const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",\"text\":{\"state\":\"value\",\"value\":\"x\"}}";
+    var buffer: [512]u8 = undefined;
+    try writeAll(host.io, sockets[1], try std.fmt.bufPrint(&buffer, "POST /v1/message HTTP/1.1\r\nContent-Type: application/json\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ fields, body.len, body }));
+    exchange.read() catch |err| exchange.fail(err);
+    try std.testing.expect(exchange.reply != null);
+    try finishReply(exchange);
+    const wire = drainPeer(sockets[1], &buffer);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 400 "));
+    var expected: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"{s}\"}}", .{code}), server_reply.bodyOf(wire));
+    try std.testing.expectEqual(@as(u64, 0), intake.requests.load(.acquire));
 }
 
 test "exchange retirement retains failed ingress cleanup through retry" {
@@ -4036,7 +3630,6 @@ fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_
         .number = 0,
         .accepted_at_ns = 0,
         .request = request,
-        .environment = null,
         .parts = null,
         .retained_scratch = &retained,
     });
@@ -4069,7 +3662,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     var execution_state: execution_owner.Execution = undefined;
     const request = try std.testing.allocator.create(wire_request.Request);
     defer std.testing.allocator.destroy(request);
-    request.* = .{ .configure = try store_module.testingCompleteConfiguration("receipt-allocation", "", root, "model-a") };
+    request.* = .{ .configure = try store_module.testingCompleteConfiguration("receipt-allocation", "", "model-a") };
     try request.configure.store.set(root);
     var header = Header{ .route = .configure, .content_length = 0 };
     var receipt_failure = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -4166,64 +3759,6 @@ test "session archive renders accepted intent and completion for both archive an
     }
 }
 
-test "inline skills suggestions answer heap exhaustion as busy, not a catalog refusal" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var lease: platform.StoreLease = undefined;
-    lease.paths = .{};
-    try lease.paths.scratch.set(root);
-    try lease.paths.store_identity.set("s");
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
-    defer storage.close() catch unreachable;
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
-    var host_parts: TestParts = undefined;
-    host_parts.attach(&host, &lease);
-    var execution_state: execution_owner.Execution = undefined;
-    var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
-    host.retention = &retention;
-    var replies = server_replies.testing_parts.startReplies(&host, &execution_state);
-    var test_owner = testIntake(&host, &replies);
-    var request_buffer: [512]u8 = undefined;
-    const request = try std.fmt.bufPrint(&request_buffer, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"skill_suggestions\",\"store\":\"s\",\"workspace\":\"{s}\",\"prefix\":\"\"}}", .{root});
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var sockets: [2]c_int = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
-        defer _ = std.c.close(sockets[1]);
-        try setNonblocking(sockets[0]);
-        var header_buffer: [256]u8 = undefined;
-        try writeAll(std.testing.io, sockets[1], try std.fmt.bufPrint(&header_buffer, "POST /v1/skill-suggestions HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\nContent-Length: {d}\r\n\r\n", .{request.len}));
-        try writeAll(std.testing.io, sockets[1], request);
-        const exchange = try std.testing.allocator.create(Intake.Exchange);
-        exchange.* = .{ .owner = &test_owner, .fd = sockets[0], .accepted_at_ns = 0, .deadline = std.math.maxInt(i128) };
-        defer std.debug.assert(exchange.destroy());
-        try exchange.read();
-        try std.testing.expectEqual(.ready, exchange.state);
-        const reply = try exchange.ensureReply();
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        host.allocator = failing.allocator();
-        replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-        test_owner = testIntake(&host, &replies);
-        exchange.apply(.prepare);
-        exchange.prepare() catch |err| exchange.fail(err);
-        host.allocator = std.testing.allocator;
-        replies = server_replies.testing_parts.repliesOf(&host, &execution_state);
-        test_owner = testIntake(&host, &replies);
-        try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
-        const status = reply.header[0..reply.header_length];
-        if (!failing.has_induced_failure) {
-            try std.testing.expect(std.mem.startsWith(u8, status, "HTTP/1.1 200 "));
-            break;
-        }
-        try std.testing.expect(std.mem.startsWith(u8, status, "HTTP/1.1 503 "));
-    }
-    try std.testing.expectEqual(@import("build_options").bundled_tools, fail_index > 0);
-}
-
 test "SH-51 a route that cannot serve a parts value refuses it as ordinary and leaves the Host serving" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4241,13 +3776,12 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try store_module.testingCompleteConfiguration("parts-config", "", try store_module.testingCanonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var configure = try store_module.testingCompleteConfiguration("parts-config", "", "model-a");
     configure.configuration.tools = try .of(&.{"read_image"});
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try store_module.testingSubmitMessage(&storage, &tmp, "parts-task", "parts-task", session.slice(), "look");
     const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const call: store_module.TestingCall = .{ .item_id = "parts-call", .name = "read_image", .encoded_call_id = "parts-call", .decoded_call_id = "parts-call", .encoded_arguments = "{\\\"path\\\":\\\"image.png\\\"}", .decoded_arguments = "{\"path\":\"image.png\"}" };
+    const call: store_module.TestingCall = .{ .item_id = "parts-call", .name = "read_image", .encoded_call_id = "parts-call", .decoded_call_id = "parts-call", .encoded_arguments = "{\\\"path\\\":\\\"/tmp/image.png\\\"}", .decoded_arguments = "{\"path\":\"/tmp/image.png\"}" };
     try store_module.settleCallsForTesting(&storage, &tmp, attempt, "parts-call", &.{call});
     const selected = (try storage.nextAction(.read_image, .fromFree(1, false))).?;
     const effect = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
@@ -4255,9 +3789,9 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     try store_module.testing.settleTestActionParts(&storage, &tmp, effect, &.{.{ .bytes = png, .kind = .{ .image = .{} } }});
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleAnswerItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"parts-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
-    try store_module.testing.submitTestMessagePartsWithSkills(&storage, &tmp, "parts-message", session.slice(), &.{
+    try store_module.testing.submitTestMessageParts(&storage, &tmp, "parts-message", session.slice(), &.{
         .{ .bytes = "before" }, .{ .bytes = png, .kind = .{ .image = .{} } }, .{ .bytes = "after" },
-    }, null);
+    });
     _ = (try storage.admitNextModelAttempt(.{})).?;
     try std.testing.expect(!storage.isFenced());
 
@@ -4284,7 +3818,7 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
         .{ .path = "observe-command", .body = try std.fmt.allocPrint(arena, head ++ "observe_command\",\"store\":\"s\",\"key\":\"parts-message\"}}", .{}), .has = "\"type\":\"parts\"" },
         .{ .path = "inspect-session", .body = try std.fmt.allocPrint(arena, head ++ "inspect_session\",\"store\":\"s\",\"session\":\"{s}\"}}", .{session.slice()}) },
         .{ .path = "activity-search", .body = try std.fmt.allocPrint(arena, head ++ "activity_search\",\"store\":\"s\",\"session\":\"{s}\",\"query\":\"after\",\"kinds\":[\"admission\",\"user\",\"tool_result\"],\"before_position\":null,\"before_ordinal\":null,\"limit\":\"16\"}}", .{session.slice()}), .has = "\"part\":\"2\"" },
-        .{ .path = "list-sessions", .body = try std.fmt.allocPrint(arena, head ++ "list_sessions\",\"store\":\"s\",\"workspace\":null,\"before\":\"0\"}}", .{}) },
+        .{ .path = "list-sessions", .body = try std.fmt.allocPrint(arena, head ++ "list_sessions\",\"store\":\"s\",\"before\":\"0\"}}", .{}) },
         .{ .path = "read-action-arguments", .body = try std.fmt.allocPrint(arena, head ++ "read_action_arguments\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }), .has = call.decoded_arguments },
         .{ .path = "read-action-call-id", .body = try std.fmt.allocPrint(arena, head ++ "read_action_call_id\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }), .has = call.decoded_call_id },
         .{ .path = "read-result", .body = try std.fmt.allocPrint(arena, head ++ "read_result\",\"store\":\"s\",\"key\":\"parts-message\"}}", .{}), .status = "409", .has = "result_not_ready" },
@@ -4378,11 +3912,9 @@ test "INS-11 public part content windows" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store_module.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var own_configure = try store_module.testingCompleteConfiguration("parts-own", "", workspace, "model-a");
+    var own_configure = try store_module.testingCompleteConfiguration("parts-own", "", "model-a");
     const own = (try storage.configure(&own_configure, .{})).accepted.session;
-    var foreign_configure = try store_module.testingCompleteConfiguration("parts-foreign", "", workspace, "model-a");
+    var foreign_configure = try store_module.testingCompleteConfiguration("parts-foreign", "", "model-a");
     const foreign = (try storage.configure(&foreign_configure, .{})).accepted.session;
     var text: [5000]u8 = undefined;
     for (&text, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
@@ -4553,7 +4085,7 @@ test "Host startup offers a clashing MCP tool under its prefix and keeps a large
                 if (i != 0) try json.writer.writeByte(',');
                 try json.writer.print("{{\"name\":\"tool_{d}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{i});
             }
-        } else try json.writer.writeAll("{\"name\":\"bash\",\"inputSchema\":{\"type\":\"object\"}}");
+        } else try json.writer.writeAll("{\"name\":\"shell\",\"inputSchema\":{\"type\":\"object\"}}");
         try json.writer.writeAll("]}}");
         const reply = try std.fmt.allocPrint(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ json.written().len, json.written() });
         defer std.testing.allocator.free(reply);
@@ -4579,8 +4111,8 @@ test "Host startup offers a clashing MCP tool under its prefix and keeps a large
             try std.testing.expectEqual(@as(u64, 0), owner.status(0).left_out);
             try std.testing.expectEqual(@as(u64, listed_count), owner.status(0).tools);
         } else {
-            try std.testing.expectEqual(tools.Owner.rui, offered.records[offered.find("bash").?].owner);
-            try std.testing.expectEqualStrings("bash", offered.records[offered.find("docs__bash").?].remote_name);
+            try std.testing.expectEqual(tools.Owner.rui, offered.records[offered.find("shell").?].owner);
+            try std.testing.expectEqualStrings("shell", offered.records[offered.find("docs__shell").?].remote_name);
             try std.testing.expectEqual(@as(u64, 0), owner.status(0).left_out);
         }
     }
@@ -4668,8 +4200,7 @@ test "Host startup projects MCP offers after a changed listing and restart" {
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
         if (round == 0) {
-            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-            var configure = try testing.completeConfiguration("restart-mcp-config", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
+            var configure = try testing.completeConfiguration("restart-mcp-config", "", "model-a");
             configure.configuration.tools = try .of(&.{"fetch_page"});
             session = (try storage.configure(&configure, .{})).accepted.session;
         }
@@ -4772,8 +4303,7 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try std.testing.expect((try store_module.testing.hasHostTool(&storage, "remote_lookup")));
 
     var session: protocol.Bounded(protocol.max_session_bytes) = .{};
-    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
-    var configure = try testing.completeConfiguration("retry-mcp-config", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
+    var configure = try testing.completeConfiguration("retry-mcp-config", "", "model-a");
     configure.configuration.tools = try .of(&.{"remote_lookup"});
     session = (try storage.configure(&configure, .{})).accepted.session;
     try testing.submitTestMessage(&storage, &tmp, "retry-mcp-next", "retry-mcp-next", session.slice(), "read page");
@@ -4946,7 +4476,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
         }
         var alternate = accepted;
         switch (kind) {
-            .configure => alternate.accepted.skills = .unchanged,
+            .configure => alternate.accepted.revision = 14,
             .session_stop => {
                 alternate.accepted.selection.selected_turn_id = null;
                 alternate.accepted.completion = .completed;
@@ -4977,20 +4507,18 @@ test "mutation decoder preserves base bytes and the entire command domain" {
                 .connection = @import("connection.zig").Name.parse("openai").?,
                 .model = .{},
                 .reasoning_effort = .low,
-                .workspace = .{},
                 .tools = .{},
                 .loaded_tools = .{},
                 .permission_mode = .ask,
                 .compaction_trigger = 115200,
             };
             try configuration.model.set("gpt-6.1-sol");
-            try configuration.workspace.set("/workspace");
-            try configuration.tools.set("bash");
-            try configuration.loaded_tools.set("bash");
+            try configuration.tools.set("shell");
+            try configuration.loaded_tools.set("shell");
             initial.accepted.configuration = &configuration;
             response = .{};
             try response.render(render, .{ @as([]const u8, ""), initial });
-            const config_json = ",\"configuration\":{\"connection\":\"openai\",\"model\":\"gpt-6.1-sol\",\"reasoning_effort\":\"low\",\"workspace\":\"/workspace\",\"tools\":[\"bash\"],\"loaded_tools\":[\"bash\"],\"permission_mode\":\"ask\",\"compaction_trigger\":\"115200\"}";
+            const config_json = ",\"configuration\":{\"connection\":\"openai\",\"model\":\"gpt-6.1-sol\",\"reasoning_effort\":\"low\",\"tools\":[\"shell\"],\"loaded_tools\":[\"shell\"],\"permission_mode\":\"ask\",\"compaction_trigger\":\"115200\"}";
             const expected_creation = if (kind == .configure)
                 "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{\"status\":\"accepted\",\"replayed\":false,\"session\":\"k7m2qx\",\"revision\":\"13\",\"created\":true" ++ config_json ++ "},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}"
             else
@@ -4999,15 +4527,15 @@ test "mutation decoder preserves base bytes and the entire command domain" {
             const creation = try MutationWitness.reply.decodeMutationReply(.{ .status = 200, .body = response.slice() }, "", binding).answer;
             const resolved = if (kind == .configure) creation.result.accepted.configure.configuration.? else creation.result.accepted.message.configuration.?;
             try std.testing.expectEqualStrings("gpt-6.1-sol", resolved.model.slice());
-            try std.testing.expectEqualStrings("/workspace", resolved.workspace.slice());
+            try std.testing.expect(resolved.workspace == null);
             try std.testing.expectEqual(protocol.ReasoningEffort.low, resolved.reasoning_effort.?);
             try MutationWitness.hashResponse(&hash, response.slice());
             try MutationWitness.observe(&hash, response.slice(), 200, "", binding);
         }
         const expected = switch (kind) {
             .action_stop, .session_retry => continue,
-            .configure => "8da0e11a8f7ba497ce790c1d875353fa426913b507bdfaf3168f1b928519b3fb",
-            .message => "28e8bdbb373d38e429aac2b7d3b92ff519585f7f3fcb0ed0df1706197fa38c2b",
+            .configure => "a3f1d70b81aed34e3952220945a594dda0a5ab63837a710bc05cd2799d394283",
+            .message => "acf825b00f6d63219d414a3d96a253211e564b5641575decb4d2f68a62a29f4f",
             .session_stop => "a98107ee7efe29d5c2480097568daa514649c76e9c7c1cc740ed5fbc697cbc90",
             .session_archive => "91da63974ced68e1596b479409b543ae90ec8161c1612840b3e26a0eca02acb3",
             .model_interruption => "54ed6236f058bb77a9b8039bb9a2bc144a5066bf742084c9ceb7ff7e73f890e1",
@@ -5085,13 +4613,13 @@ const ReplyDomainWitness = struct {
         .{ .name = "waiting-no-action", .fields = ",\"state\":\"waiting_for_permission\",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null}" },
         .{ .name = "queued-approval", .fields = ",\"state\":\"queued\",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\"}" },
         .{ .name = "processing-approval", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\"}" },
-        .{ .name = "processing-bash", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"1\"},\"first_action\":\"57\"}" },
-        .{ .name = "queued-bash", .fields = ",\"state\":\"queued\",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null}" },
+        .{ .name = "processing-bash", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"1\"},\"first_action\":\"57\"}" },
+        .{ .name = "queued-bash", .fields = ",\"state\":\"queued\",\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null}" },
         .{ .name = "processing-working", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\"},\"first_action\":null}" },
         .{ .name = "queued-pending", .fields = ",\"state\":\"queued\",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1762329010\"},\"first_action\":null}" },
         .{ .name = "processing-unknown-state-field", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\",\"future\":{\"numbers\":[true,null,17]}},\"first_action\":null}" },
         .{ .name = "processing-unknown-work-field", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\"},\"first_action\":null,\"future\":{\"values\":[1,null,false]}}" },
-        .{ .name = "processing-bad-bash", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"0\",\"approvals\":\"1\"},\"first_action\":null}" },
+        .{ .name = "processing-bad-bash", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"0\",\"approvals\":\"1\"},\"first_action\":null}" },
         .{ .name = "processing-recovery", .fields = ",\"state\":\"processing\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\"},\"first_action\":null},\"recovery\":{\"unknown_outcomes\":[{\"action\":\"57\",\"operation\":\"39\",\"call\":\"0\",\"description\":\"Run \\\"tests\\\"\",\"at\":\"1762329020\"}],\"more\":false}" },
         .{ .name = "completed-recovery", .fields = ",\"state\":\"completed\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"11\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"recovery\":{\"unknown_outcomes\":[{\"action\":\"57\",\"operation\":\"39\",\"call\":\"0\",\"description\":\"Run \\\"tests\\\"\",\"at\":\"1762329020\"}],\"more\":false}" },
         .{ .name = "failed", .fields = ",\"state\":\"failed\",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"},\"result\":{\"status\":\"failed\",\"code\":\"provider_http_422\"}" },
@@ -5179,8 +4707,9 @@ const ReplyDomainWitness = struct {
                 field != null and field.?.path.len == 2 and std.mem.eql(u8, field.?.path[0], "observation") and
                 std.mem.eql(u8, field.?.path[1], "input");
             if (rejected_message_input) try std.testing.expectEqual(@as(u8, 'r'), base);
-            const want: u8 = if (tighten_pinned and field != null and edit == 0 and
-                std.mem.eql(u8, field.?.path[field.?.path.len - 1], "pinned")) 'i' else if (rejected_message_input or (missing_work and (base == 'a' or base == 'b'))) 'o' else base;
+            const name = if (field) |value| value.path[value.path.len - 1] else "";
+            const refused = edit == 0 and (std.mem.eql(u8, name, "skills") or (tighten_pinned and std.mem.eql(u8, name, "pinned")));
+            const want: u8 = if (refused) 'i' else if (rejected_message_input or (missing_work and (base == 'a' or base == 'b'))) 'o' else base;
             if (want != got) {
                 std.debug.print("domain {s}: field {any}, edit {s}: base={c}, expected={c}, actual={c}\n", .{
                     label, if (field) |value| value.path else @as([]const []const u8, &.{"<unedited>"}),
@@ -5400,7 +4929,7 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
     var storage: store_module.Store = undefined;
     try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
-    const configure = try store_module.testingCompleteConfiguration("wire-parts-config", "", root, "model-a");
+    const configure = try store_module.testingCompleteConfiguration("wire-parts-config", "", "model-a");
     const configured = try storage.configure(&configure, .{});
     try std.testing.expect(configured == .accepted);
     var lease: platform.StoreLease = undefined;
@@ -5421,14 +4950,12 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
             try ingress.feed(body);
             const request = try ingress.finish();
             defer request.removeTemporaryContent(std.testing.io) catch unreachable;
-            var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-            defer offer.deinit(std.testing.allocator);
             var helper_execution: execution_owner.Execution = undefined;
             var replies = server_replies.testing_parts.startReplies(owner, &helper_execution);
             var reply: Reply = undefined;
             reply.init(std.testing.io, std.testing.allocator, null);
             defer reply.deinit();
-            try server_replies.testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = &offer, .parts = ingress.parts_loan, .retained_scratch = &retained });
+            try server_replies.testing_parts.prepare(&replies, &reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .parts = ingress.parts_loan, .retained_scratch = &retained });
             const sent = try sentBody(std.testing.allocator, &reply);
             defer std.testing.allocator.free(sent);
             try std.testing.expect(std.mem.indexOf(u8, sent, expected) != null);
@@ -5517,11 +5044,10 @@ fn expectDetachedMessage(host: *Fixture, request: *wire_request.Request) !void {
         .header = .{ .route = .message, .content_length = 0 },
         .number = 1,
         .request = request,
-        .environment = try .init(host.allocator, 0),
     };
     defer std.debug.assert(exchange.cleanup());
     try exchange.prepare();
-    try std.testing.expect(exchange.client == null and exchange.environment == null);
+    try std.testing.expect(exchange.client == null and exchange.request == null);
     const wire = try sentReplyWire(host.io, host.allocator, exchange.reply.?);
     defer host.allocator.free(wire);
     try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
@@ -5532,7 +5058,6 @@ fn expectDetachedMessage(host: *Fixture, request: *wire_request.Request) !void {
 const LaneMessageTest = struct {
     const Session = protocol.Bounded(protocol.max_session_bytes);
     const Race = enum { none, reserve, shutdown };
-    const Window = enum { preflight, submission };
 
     driver: *server_replies.testing_parts.ClientDriver,
     request: *wire_request.Request,
@@ -5549,34 +5074,26 @@ const LaneMessageTest = struct {
         }
     }
 
-    fn send(self: *LaneMessageTest, unit: *store_module.LaneUnit, session: Session, key: []const u8, text: []const u8, race: Race, window: Window, status: []const u8, code: []const u8) !void {
+    fn send(self: *LaneMessageTest, unit: *store_module.LaneUnit, session: Session, key: []const u8, text: []const u8, race: Race, status: []const u8, code: []const u8) !void {
         const id = session.slice()[0..change_ring.id_bytes].*;
         try std.testing.expect(self.driver.replies.store.bindTo(&id) == unit.lane);
         self.request.* = .{ .message = .{ .session = session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
         try self.request.message.key.set(key);
         try self.request.message.store.set(self.driver.replies.lease.paths.store_identity.slice());
-        var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
-        defer offer.deinit(std.testing.allocator);
         var reply: Reply = undefined;
         reply.init(std.testing.io, std.testing.allocator, null);
         defer reply.deinit();
         var retained: ?named_scratch.Owner = null;
-        const prepared: server_replies.Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = self.request, .environment = &offer, .parts = null, .retained_scratch = &retained };
+        const prepared: server_replies.Prepared = .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = self.request, .parts = null, .retained_scratch = &retained };
         var client = self.driver.newClient();
         defer client.deinit();
-        if (window == .preflight) try intervene(unit, id, race);
-        var preflight = false;
+        try intervene(unit, id, race);
         while (true) {
             try client.prepare(self.driver.replies, &reply, prepared);
             if (!client.pending()) break;
             try std.testing.expect(unit.receive(false));
-            if (unit.phase == .preflight) {
-                preflight = true;
-                if (window == .submission) try intervene(unit, id, race);
-            }
             unit.settleForTesting();
         }
-        try std.testing.expectEqual(window == .submission or race == .reserve, preflight);
         const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
         defer std.testing.allocator.free(wire);
         try std.testing.expect(std.mem.startsWith(u8, wire, status));
@@ -5589,7 +5106,6 @@ const LaneMessageTest = struct {
         const io = std.testing.io;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        (try tmp.dir.createFile(io, ".git", .{})).close(io);
         var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
         var storage: store_module.Store = undefined;
@@ -5600,7 +5116,7 @@ const LaneMessageTest = struct {
         for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
             var buffer: [64]u8 = undefined;
             const key = try std.fmt.bufPrint(&buffer, "message-home-{d}", .{draw});
-            const configuration = try store_module.testingCompleteConfiguration(key, "", root, "model-a");
+            const configuration = try store_module.testingCompleteConfiguration(key, "", "model-a");
             const configured = try storage.configure(&configuration, .{});
             const session = configured.accepted.session;
             const home = storage.homeOf(session.slice()[0..change_ring.id_bytes]);
@@ -5629,19 +5145,12 @@ const LaneMessageTest = struct {
             const units = driver.units;
             parts.lifecycle.finishHomeStartup();
             try parts.lifecycle.awaitHomes(&storage);
-            try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
-            (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
-            try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
-            try tmp.dir.deleteFile(io, "AGENTS.md");
-            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-reserve", "early-reserve" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
-                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
-                try client.send(&units[1], b, sibling, "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
-                units[0].lane.releaseSession(a.slice()[0..change_ring.id_bytes].*);
-            }
-            try client.send(&units[0], a, "late-stop", "hello", .shutdown, .submission, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
-            try client.send(&units[1], b, "third", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
-            try client.send(&units[0], a, "early-stop", "hello", .shutdown, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
-            try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            try client.send(&units[0], a, "literal", "use /demo", .none, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            try client.send(&units[0], a, "reserved", "hello", .reserve, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            try client.send(&units[1], b, "sibling", "hello", .none, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            units[0].lane.releaseSession(a.slice()[0..change_ring.id_bytes].*);
+            try client.send(&units[0], a, "stopped", "hello", .shutdown, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+            try client.send(&units[1], b, "after-stop", "hello", .none, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
         }
         try std.testing.expectError(error.MultiLaneDispatchUnavailable, parts.lifecycle.awaitHomes(&storage));
         request.message.session = a;
@@ -5651,13 +5160,13 @@ const LaneMessageTest = struct {
         is_open = false;
         try store_module.testing.hostSchedule.open(&storage, &tmp);
         is_open = true;
-        try std.testing.expect(try storage.commandExistsFor("fourth", b.slice()));
-        for ([_][]const u8{ "skill", "governing" }) |key| try std.testing.expect(try storage.commandExistsFor(key, a.slice()));
-        for ([_][]const u8{ "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
+        for ([_][]const u8{ "sibling", "after-stop" }) |key| try std.testing.expect(try storage.commandExistsFor(key, b.slice()));
+        for ([_][]const u8{ "literal", "reserved" }) |key| try std.testing.expect(try storage.commandExistsFor(key, a.slice()));
+        for ([_][]const u8{ "stopped", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
     }
 };
 
-test "store.mysql Host Message refusals at both enqueues keep sibling service available" {
+test "store.mysql Host Message refusal leaves sibling service available" {
     if (store_module.compiled_lanes < 2) return error.SkipZigTest;
     try LaneMessageTest.run();
 }
@@ -5686,7 +5195,7 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
     const root = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     try lease.paths.store_identity.set(root);
     try lease.paths.scratch.set(root);
-    const initial = try store_module.testingCompleteConfiguration("initial", "", root, "model-a");
+    const initial = try store_module.testingCompleteConfiguration("initial", "", "model-a");
     const session = (try storage.configure(&initial, .{})).accepted.session;
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
     var parts: TestParts = undefined;
@@ -5710,7 +5219,7 @@ test "store.mysql intake finishes a committed Configure and a queued refusal onc
         const exchange = try host.allocator.create(Intake.Exchange);
         exchange.* = .{ .owner = &intake, .fd = -1, .route = .configure, .number = number, .state = .ready, .accepted_at_ns = nowNs(host.io), .deadline = 0, .header = .{ .route = .configure, .content_length = 0 } };
         try intake.exchanges.append(host.allocator, exchange);
-        var command = try store_module.testingCompleteConfiguration(key, session.slice(), root, "model-b");
+        var command = try store_module.testingCompleteConfiguration(key, session.slice(), "model-b");
         try command.store.set(root);
         try adoptRequestForTest(exchange, host.io, host.allocator, .{ .configure = command });
     }

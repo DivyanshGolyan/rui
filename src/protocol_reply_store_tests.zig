@@ -10,9 +10,7 @@ test "a Session with message_agent keeps it through its list row and report, as 
     var storage: store.Store = undefined;
     try store.testing.testingSqliteStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [@import("workspace_path.zig").max_bytes]u8 = undefined;
-    const workspace = try store.testingCanonicalCwd(io, &workspace_buffer);
-    var command = try store.testingCompleteConfiguration("listed-messaging", "", workspace, "model-a");
+    var command = try store.testingCompleteConfiguration("listed-messaging", "", "model-a");
     command.configuration.tools = try .of(&.{"message_agent"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
@@ -27,7 +25,7 @@ test "a Session with message_agent keeps it through its list row and report, as 
     defer std.testing.allocator.free(listed);
     try std.testing.expect(std.mem.indexOf(u8, listed, "\"tools\":[\"message_agent\"]") != null);
     try file.writePositionalAll(io, listed, 0);
-    const list = try protocol_reply.SessionListReply.decode(io, file, null, .{}, .{ .report = .{ .bytes = listed.len } });
+    const list = try protocol_reply.SessionListReply.decode(io, file, .{}, .{ .report = .{ .bytes = listed.len } });
     try std.testing.expectEqual(@as(usize, 1), list.page.count);
     try std.testing.expect(std.mem.eql(u8, list.page.rows[0].tools.names.slice(), "message_agent"));
 
@@ -78,16 +76,14 @@ test "Session settings Current report and typed Settings round trip every settin
     var storage: store.Store = undefined;
     try store.testing.testingSqliteStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store.testingCanonicalCwd(io, &workspace_buffer);
-    var command = try store.testingCompleteConfiguration("settings-roundtrip", "", workspace, "gpt-5.5");
+    var command = try store.testingCompleteConfiguration("settings-roundtrip", "", "gpt-5.5");
     command.configuration.instructions = try store.testingBytesContent(&tmp, "settings-instructions", "Every setting instructions.");
     command.configuration.output_schema = try store.testingBytesContent(&tmp, "settings-schema", "{}");
     command.configuration.compaction_instructions = try store.testingBytesContent(&tmp, "settings-compaction", "Keep the ledger.");
     command.configuration.metadata = try store.testingBytesContent(&tmp, "settings-metadata", "{\"tenant\":\"acme\"}");
     defer command.removeTemporaryContent(io) catch unreachable;
-    command.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
-    command.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+    command.configuration.tools = try .of(&.{ "find_tools", "shell", "web_search" });
+    command.configuration.loaded_tools = try .of(&.{ "find_tools", "shell" });
     const app_declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
     command.configuration.app_tools = .{ .state = .value, .borrowed = app_declaration.ptr, .length = app_declaration.len, .digest = protocol.contentDigest(app_declaration) };
     try command.configuration.permission_mode.value.set("ask");
@@ -141,11 +137,10 @@ test "Session settings Current report and typed Settings round trip every settin
     }
     try std.testing.expectEqualStrings("", missing.buffered());
     const current = &decoded.current.settings;
-    try std.testing.expectEqualStrings(workspace, current.workspace.slice());
     try std.testing.expectEqualStrings("codex", current.connection.value.slice());
     try std.testing.expectEqualStrings("gpt-5.5", current.model.slice());
-    try std.testing.expectEqualStrings("bash find_tools web_search", current.tools.names.names.slice());
-    try std.testing.expectEqualStrings("bash find_tools", current.loaded_tools.names.names.slice());
+    try std.testing.expectEqualStrings("find_tools shell web_search", current.tools.names.names.slice());
+    try std.testing.expectEqualStrings("find_tools shell", current.loaded_tools.names.names.slice());
     try std.testing.expectEqualStrings("ask", @tagName(current.permission_mode.value));
     try std.testing.expectEqual(@as(u64, 1000), current.compaction_trigger.?.value);
     try std.testing.expectEqual(@as(u64, 1000), current.compaction_trigger_override.?.value);
@@ -195,20 +190,17 @@ const PromotedAction = struct {
     receipt_position: u64,
 
     fn make(storage: *store.Store, tmp: *std.testing.TmpDir, mode: @import("cli_value.zig").PermissionMode) !PromotedAction {
-        const io = std.testing.io;
-        var workspace_buffer: [@import("workspace_path.zig").max_bytes]u8 = undefined;
-        const workspace = try store.testingCanonicalCwd(io, &workspace_buffer);
-        var configure = try store.testingCompleteConfiguration("configure", "", workspace, "model-a");
+        var configure = try store.testingCompleteConfiguration("configure", "", "model-a");
         try configure.configuration.permission_mode.value.set(@tagName(mode));
         const session = (try storage.configure(&configure, .{})).accepted.session;
         try store.testingSubmitMessage(storage, tmp, "input", "task", session.slice(), "Run the tool.");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        const arguments = "{\"description\":\"Held tool\",\"cmd\":\"true\"}";
+        const arguments = "{\"description\":\"Held tool\",\"cmd\":\"true\",\"operation\":\"run\",\"id\":\"00000000000000000000000000000001\"}";
         const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
         defer std.testing.allocator.free(encoded);
         try store.settleCallsForTesting(storage, tmp, model, "calls", &.{.{
             .item_id = "call-item",
-            .name = "bash",
+            .name = "shell",
             .encoded_call_id = "call-id",
             .decoded_call_id = "call-id",
             .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -329,19 +321,17 @@ test "client Message decoder retains automatic denial wait after a new Message" 
     var storage: store.Store = undefined;
     try store.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var configure = try store.testingCompleteConfiguration("decline-config", "", workspace, "model-a");
+    var configure = try store.testingCompleteConfiguration("decline-config", "", "model-a");
     try configure.configuration.permission_mode.value.set("ask");
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try store.testingSubmitMessage(&storage, &tmp, "decline-first-file", "decline-first", session.slice(), "Run the tool.");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const arguments = "{\"description\":\"Held tool\",\"cmd\":\"true\"}";
+    const arguments = "{\"description\":\"Held tool\",\"cmd\":\"true\",\"operation\":\"run\",\"id\":\"00000000000000000000000000000001\"}";
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
     defer std.testing.allocator.free(encoded);
     try store.settleCallsForTesting(&storage, &tmp, model, "decline-calls", &.{.{
         .item_id = "call-item",
-        .name = "bash",
+        .name = "shell",
         .encoded_call_id = "call-id",
         .decoded_call_id = "call-id",
         .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -560,9 +550,8 @@ test "client decodes approval observation while automatic denial is pending" {
             var storage: store.Store = undefined;
             try store.testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var configure = try store.testingCompleteConfiguration("decode-denial-config", "", try store.testingCanonicalCwd(std.testing.io, &workspace), "model-a");
-            configure.configuration.tools = try .of(&.{"bash"});
+            var configure = try store.testingCompleteConfiguration("decode-denial-config", "", "model-a");
+            configure.configuration.tools = try .of(&.{"shell"});
             configure.configuration.permission_mode.state = .value;
             try configure.configuration.permission_mode.value.set("ask");
             const configured = try storage.configure(&configure, .{});
@@ -572,11 +561,11 @@ test "client decodes approval observation while automatic denial is pending" {
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try store.settleCallsForTesting(&storage, &tmp, model, "decode-denial-calls", &.{.{
                 .item_id = "denial-item",
-                .name = "bash",
+                .name = "shell",
                 .encoded_call_id = "denial-call",
                 .decoded_call_id = "denial-call",
-                .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}",
-                .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}",
+                .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"operation\\\":\\\"run\\\",\\\"id\\\":\\\"00000000000000000000000000000001\\\"}",
+                .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\",\"operation\":\"run\",\"id\":\"00000000000000000000000000000001\"}",
             }});
             try store.testingSubmitMessage(&storage, &tmp, "decode-denial-next-file", "decode-denial-next", session.slice(), "new instructions");
             const observed = try store.testing.observeCommandForTesting(&storage, "decode-denial-first");

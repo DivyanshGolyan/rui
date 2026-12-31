@@ -588,7 +588,7 @@ test "CLI-30 the defaults report is a function of its facts" {
         var readiness = provider_selection.Readinesses.initFill(.missing);
         readiness.set(provider_route.nameOf(.codex), .configured);
         const connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .unserved, .openai = .endpoint });
-        var facts: Facts = .{ .changed = true, .values = .{}, .store = "/s", .saved_store = true, .store_available = true, .readiness = &readiness, .host = .{ .ready = .{ .bash = true, .connections = connections } }, .reader = .conversation, .names = names, .defaults = defaults };
+        var facts: Facts = .{ .changed = true, .values = .{}, .store = "/s", .saved_store = true, .store_available = true, .readiness = &readiness, .host = .{ .ready = .{ .connections = connections } }, .reader = .conversation, .names = names, .defaults = defaults };
         try facts.values.provider.set("codex");
         try facts.values.model.set("saved-model");
         var buffer: [8192]u8 = undefined;

@@ -22,7 +22,6 @@ const Available = @import("content_value.zig").Available;
 pub const Current = struct {
     reference: []const u8,
     parent: ?[]const u8,
-    workspace: []const u8,
     provider: @import("connection.zig").Name,
     model: []const u8,
     compaction_trigger: ?u64,
@@ -169,7 +168,6 @@ pub const FullRow = union(enum) {
 pub const Revision = struct {
     revision: u64,
     command_key: []const u8,
-    workspace: []const u8,
     provider: @import("connection.zig").Name,
     model: []const u8,
     compaction_trigger: ?u64,

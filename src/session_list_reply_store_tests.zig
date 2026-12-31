@@ -121,17 +121,13 @@ fn expectDamaged(case: *store_testing.Case, comptime sql: [:0]const u8, view: Vi
     } else if (view == .archived_bare) {
         try expectArchived(&storage, &tmp, &ids, ids[1].slice());
     } else {
-        var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-        for ([_]?[]const u8{ null, path }) |scope| {
-            const full = try readScopedPage(&storage, &tmp, scope, .{});
-            try expectListed(&full, &ids);
-            const named = comptime std.mem.indexOf(u8, sql, "SET session_ref") == null and std.mem.indexOf(u8, sql, "SET created_seq") == null;
-            try std.testing.expectEqual(@as(usize, @intFromBool(named)), full.omitted().len);
-            if (named) try std.testing.expectEqualStrings(ids[1].slice(), full.omitted()[0].slice());
-        }
-        var changed = try readScopedPage(&storage, &tmp, null, .{ .since = since });
-        if (changed.delta == .changed) changed = try readScopedPage(&storage, &tmp, null, changed.next.?);
+        const full = try readPage(&storage, &tmp, .{});
+        try expectListed(&full, &ids);
+        const named = comptime std.mem.indexOf(u8, sql, "SET session_ref") == null and std.mem.indexOf(u8, sql, "SET created_seq") == null;
+        try std.testing.expectEqual(@as(usize, @intFromBool(named)), full.omitted().len);
+        if (named) try std.testing.expectEqualStrings(ids[1].slice(), full.omitted()[0].slice());
+        var changed = try readPage(&storage, &tmp, .{ .since = since });
+        if (changed.delta == .changed) changed = try readPage(&storage, &tmp, changed.next.?);
         try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
         try expectListed(&changed, &ids);
     }
@@ -228,42 +224,6 @@ fn windowPasses(storage: *Store, tmp: *std.testing.TmpDir) !u64 {
     return storage.testingAccessPasses().* - before;
 }
 
-test "a scoped list refresh delivers the other chats when one chat's workspace moved" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-    const ids = try threeChats(&storage, &tmp);
-    const before = try readScopedPage(&storage, &tmp, path, .{});
-    var key: [32]u8 = undefined;
-    var message: [32]u8 = undefined;
-    for (ids[1..], 0..) |*id, index| try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&key, "moved-input-{d}", .{index}), try std.fmt.bufPrint(&message, "moved-message-{d}", .{index}), id.slice(), "q");
-    try damage(&storage, "UPDATE session_origin SET workspace='/elsewhere' WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{ids[1].slice()});
-    const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
-    try expectListed(&after, &ids);
-}
-
-test "a scoped list refresh answers in full when the folder's only chat moved out of it" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-    const id = try configureTestSession(&storage, "only-chat");
-    const before = try readScopedPage(&storage, &tmp, path, .{});
-    try std.testing.expectEqual(1, before.count);
-    try submitTestMessage(&storage, &tmp, "only-input", "only-message", id.slice(), "q");
-    try damage(&storage, "UPDATE session_origin SET workspace='/elsewhere' WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{id.slice()});
-    const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
-    try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
-    try std.testing.expectEqual(0, after.count);
-}
-
 test "a session list pages past chats with unusable references, full pages staying short or empty" {
     const width = protocol.session_list_page_size;
     var tmp = std.testing.tmpDir(.{});
@@ -287,7 +247,7 @@ test "a session list pages past chats with unusable references, full pages stayi
     var shown: usize = 0;
     var pages: usize = 0;
     while (true) {
-        const page = try readScopedPage(&storage, &tmp, null, cursor);
+        const page = try readPage(&storage, &tmp, cursor);
         pages += 1;
         for (page.rows[0..page.count]) |*row| {
             try std.testing.expectEqualStrings(healthy[total - 1 - shown].slice(), row.reference.slice());
@@ -297,45 +257,6 @@ test "a session list pages past chats with unusable references, full pages stayi
     }
     try std.testing.expectEqual(3, pages);
     try std.testing.expectEqual(total, shown);
-}
-
-test "a list refresh in one workspace answers in full when the workspace key is another workspace's" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-    var other = std.testing.tmpDir(.{});
-    defer other.cleanup();
-    var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const elsewhere = other_buffer[0..try other.dir.realPathFile(std.testing.io, ".", &other_buffer)];
-    const here = try configureTestSession(&storage, "key-here");
-    var command = try store_testing.completeConfiguration("key-there", "", elsewhere, "model-a");
-    const there = (try storage.configure(&command, .{})).accepted.session;
-    const before = try readScopedPage(&storage, &tmp, path, .{});
-    const wrong_key = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{there.slice()});
-    try damage(&storage, "UPDATE session_origin SET workspace_key=?2 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{ here.slice(), wrong_key });
-    const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
-    try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
-    try std.testing.expectEqual(1, after.count);
-}
-
-test "a list refresh in one workspace answers in full when the workspace key is unreadable" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var path_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const path = try store_testing.canonicalCwd(std.testing.io, &path_buffer);
-    const ids = try threeChats(&storage, &tmp);
-    const before = try readScopedPage(&storage, &tmp, path, .{});
-    try damage(&storage, "UPDATE session_origin SET workspace_key=0 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{ids[0].slice()});
-    const after = try readScopedPage(&storage, &tmp, path, .{ .since = before.since });
-    try std.testing.expectEqual(protocol.ListDelta.full, after.delta);
-    try std.testing.expectEqual(chats, after.count);
 }
 
 test "an unreadable member of a creator cycle leaves the list alone" {
@@ -350,7 +271,7 @@ test "an unreadable member of a creator cycle leaves the list alone" {
     try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ right.slice(), left.slice() });
     try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ left.slice(), right.slice() });
     try damage(&storage, "UPDATE session SET created_at=0 WHERE session_ref=?1", .{right.slice()});
-    const page = try readScopedPage(&storage, &tmp, null, .{});
+    const page = try readPage(&storage, &tmp, .{});
     try std.testing.expectEqual(2, page.count);
     try std.testing.expectEqualStrings(healthy.slice(), page.rows[0].reference.slice());
     try std.testing.expectEqualStrings(left.slice(), page.rows[1].reference.slice());
@@ -366,10 +287,10 @@ test "a chat with a negative creation number leaves every page and the Host keep
     const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
     const damaged = try configureTestSession(&storage, "negative-damaged");
     try damage(&storage, "UPDATE session SET created_seq=-1 WHERE session_ref=?1", .{damaged.slice()});
-    try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, null, .{})).count);
+    try std.testing.expectEqual(0, (try readPage(&storage, &tmp, .{})).count);
     const healthy = try configureTestSession(&storage, "negative-healthy");
-    var changed = try readScopedPage(&storage, &tmp, null, .{ .since = since });
-    if (changed.delta == .changed) changed = try readScopedPage(&storage, &tmp, null, changed.next.?);
+    var changed = try readPage(&storage, &tmp, .{ .since = since });
+    if (changed.delta == .changed) changed = try readPage(&storage, &tmp, changed.next.?);
     try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
     try std.testing.expectEqual(1, changed.count);
     try std.testing.expectEqualStrings(healthy.slice(), changed.rows[0].reference.slice());
@@ -458,7 +379,7 @@ fn goodState(kind: session_work.Kind) session_work.WorkState {
     const code = Cause.from("e") catch unreachable;
     return switch (kind) {
         .retrying => .{ .retrying = .{ .since = 1, .due_at_ms = 1, .cause = code, .attempt = 1 } },
-        .bash => .{ .bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 } },
+        .tool => .{ .tool = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 } },
         .failed => .{ .failed = .{ .since = 1, .code = code, .resets_at = null } },
         .stopped => .{ .stopped = .{ .since = 1, .cause = .stop } },
         inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = 1 }),
@@ -474,16 +395,16 @@ fn mutatedState(random: std.Random) session_work.WorkState {
             2 => .{ .since = 1, .due_at_ms = 1, .cause = Cause.from("e") catch unreachable, .attempt = n },
             else => .{ .since = 1, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
         } },
-        .bash => bash: {
-            var bash: session_work.WorkState.Bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 };
+        .tool => tool: {
+            var tool: session_work.WorkState.Tool = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 };
             switch (random.uintLessThan(u8, 5)) {
-                0 => bash.since = n,
-                1 => bash.call = n,
-                2 => bash.description = bounded(random, session_work.max_description_bytes),
-                3 => bash.running = n,
-                else => bash.approvals = n,
+                0 => tool.since = n,
+                1 => tool.call = n,
+                2 => tool.description = bounded(random, session_work.max_description_bytes),
+                3 => tool.running = n,
+                else => tool.approvals = n,
             }
-            break :bash .{ .bash = bash };
+            break :tool .{ .tool = tool };
         },
         .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else Cause.from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
         .stopped => .{ .stopped = .{ .since = n, .cause = random.enumValue(session_work.StopCause) } },
@@ -498,39 +419,38 @@ const longest_names = names: {
     for (&names, 0..) |*name, index| name.* = std.fmt.comptimePrint("a{d:0>2}", .{index}) ++ @as([width - 3]u8, @splat('b'));
     break :names names;
 };
-const tool_lists = [_][]const []const u8{ &.{}, &.{ "bash", "skill" }, &longest_names, &longest_names ++ .{"z"}, &.{ "bash", "bash" }, &.{""} };
+const tool_lists = [_][]const []const u8{ &.{}, &.{ "shell", "web_search" }, &longest_names, &longest_names ++ .{"z"}, &.{ "shell", "shell" }, &.{""} };
 
 fn mutate(random: std.Random, row: *session_list.Row) void {
     const n = pick(random, u64, &numbers);
     const text = pick(random, []const u8, &texts);
     const optional = optionalNumber(random);
-    switch (random.uintLessThan(u8, 28)) {
+    switch (random.uintLessThan(u8, 27)) {
         0 => row.reference = text,
         1 => row.parent = text,
         2 => row.creator = text,
-        3 => row.workspace = text,
-        4 => row.model = text,
-        5 => row.label = text,
-        6 => row.pin_order = optional,
-        7 => row.archive_seq = optional,
-        8 => row.created_at = n,
-        9 => row.state_change_at = n,
-        10 => row.subtree_state_change_at = n,
-        11 => row.descendant_count = n,
-        12 => row.descendant_needs_you_count = n,
-        13 => row.revision = n,
-        14 => row.end = n,
-        15 => row.peers.from_person_at = optional,
-        16 => row.work.turn = optional,
-        17 => row.work.operation = optional,
-        18 => row.work.first_action = optional,
-        19 => row.first_message = if (random.boolean()) null else mutatedFirst(random),
-        20 => row.work.actions.decide = optional,
-        21 => row.work.actions.retry_offer = optional,
-        22 => row.work.actions.interrupt = .{ .turn = n, .operation = pick(random, u64, &numbers) },
-        23 => row.archive_state = .archived,
-        24 => row.provider.len = if (random.boolean()) 0 else row.provider.len,
-        25 => row.tools = pick(random, []const []const u8, &tool_lists),
+        3 => row.model = text,
+        4 => row.label = text,
+        5 => row.pin_order = optional,
+        6 => row.archive_seq = optional,
+        7 => row.created_at = n,
+        8 => row.state_change_at = n,
+        9 => row.subtree_state_change_at = n,
+        10 => row.descendant_count = n,
+        11 => row.descendant_needs_you_count = n,
+        12 => row.revision = n,
+        13 => row.end = n,
+        14 => row.peers.from_person_at = optional,
+        15 => row.work.turn = optional,
+        16 => row.work.operation = optional,
+        17 => row.work.first_action = optional,
+        18 => row.first_message = if (random.boolean()) null else mutatedFirst(random),
+        19 => row.work.actions.decide = optional,
+        20 => row.work.actions.retry_offer = optional,
+        21 => row.work.actions.interrupt = .{ .turn = n, .operation = pick(random, u64, &numbers) },
+        22 => row.archive_state = .archived,
+        23 => row.provider.len = if (random.boolean()) 0 else row.provider.len,
+        24 => row.tools = pick(random, []const []const u8, &tool_lists),
         else => row.work.state = mutatedState(random),
     }
 }
@@ -554,7 +474,6 @@ test "every row the list's rule accepts is a row the client reads" {
             .archive_state = .active,
             .reference = "rhvzwc",
             .parent = null,
-            .workspace = "/w",
             .provider = @import("connection.zig").Name.parse("openai").?,
             .model = "m",
             .tools = &.{},
@@ -585,7 +504,7 @@ test "every row the list's rule accepts is a row the client reads" {
         var token: [change_ring.Token.max_bytes]u8 = undefined;
         try reply.tail(.{ .last = .{ .delta = .full, .since = row.read_version.format(&token) } });
         errdefer std.debug.print("{s}\n", .{capture.bytes[0..capture.length]});
-        try expectReads(&tmp, &capture, protocol_reply.SessionListPage, .{ null, protocol_reply.SessionListCursor{} });
+        try expectReads(&tmp, &capture, protocol_reply.SessionListPage, .{protocol_reply.SessionListCursor{}});
     }
     for (accepted.values) |count| try std.testing.expect(count > 10);
 }
@@ -628,19 +547,15 @@ fn damage(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     try store_testing.handDelete(storage, sql, args);
 }
 
-fn readScopedPage(storage: *Store, tmp: *std.testing.TmpDir, scope: ?[]const u8, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
-    var request: protocol.ListSessions = .{ .before = cursor.before, .since = cursor.since };
-    if (scope) |path| {
-        request.workspace = .{};
-        try request.workspace.?.set(path);
-    }
+fn readPage(storage: *Store, tmp: *std.testing.TmpDir, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
+    const request: protocol.ListSessions = .{ .before = cursor.before, .since = cursor.since };
     var used = std.atomic.Value(u64).init(0);
     const bytes = try testingSessionList(storage, tmp, request, &used, 1);
     defer std.testing.allocator.free(bytes);
-    const file = try tmp.dir.createFile(std.testing.io, "scoped-page", .{ .read = true });
+    const file = try tmp.dir.createFile(std.testing.io, "list-page", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writePositionalAll(std.testing.io, bytes, 0);
-    return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, scope, cursor);
+    return protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, cursor);
 }
 
 test "a chat waiting to retry without a saved cause leaves the list and its parent's counts" {
@@ -676,11 +591,11 @@ fn expectUncounted(comptime sql: [:0]const u8, state: Child, between: usize) !vo
     }
     try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
     try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), sibling.slice() });
-    const whole = try readScopedPage(&storage, &tmp, null, .{});
+    const whole = try readPage(&storage, &tmp, .{});
     try std.testing.expectEqualStrings(parent.slice(), whole.rows[0].reference.slice());
     try std.testing.expectEqual(2, whole.rows[0].descendant_count);
     try damage(&storage, sql, .{child.slice()});
-    const page = try readScopedPage(&storage, &tmp, null, .{});
+    const page = try readPage(&storage, &tmp, .{});
     try std.testing.expectEqualStrings(parent.slice(), page.rows[0].reference.slice());
     try std.testing.expectEqual(1, page.rows[0].descendant_count);
 }
