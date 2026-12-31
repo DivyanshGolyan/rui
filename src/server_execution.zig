@@ -8545,6 +8545,10 @@ fn expectArrivedMessage(storage: *store_module.Store, running: ?store_module.Att
     try std.testing.expect(!try messageQueued(storage));
 }
 
+fn codexWithSearch(url: []const u8) provider.Formats {
+    return .one(.{ .url = url, .codec = .@"openai-responses/2", .web_search = true });
+}
+
 fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -8562,7 +8566,7 @@ fn interruptedRun(path: ModelPath, arrival: Arrival, after: usize) !bool {
     const peer = try http.testing.Peer.start(gpa, .{});
     defer peer.stop();
     var served: providers.Providers = .{};
-    try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(peer.url()), .credential = .none });
+    try served.table.set(provider_route.nameOf(.codex), .{ .formats = codexWithSearch(peer.url()), .credential = .none });
     run.settings.providers = &served;
     run.scratch_budget = fixture.budget();
     run.credentials = .{ .allocator = gpa, .io = io };
@@ -8666,7 +8670,7 @@ test "prepared requests require the saved family before authentication or dispat
             defer peer.stop();
             const name = provider_route.nameOf(.codex);
             var served: providers.Providers = .{};
-            try served.table.set(name, .{ .formats = .testingResponses(peer.url()), .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
+            try served.table.set(name, .{ .formats = codexWithSearch(peer.url()), .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
             run.settings.providers = &served;
             run.settings.limits.request_preparation_byte_allowance = 64;
             run.settings.limits.request_preparation_item_allowance = 4;
@@ -8677,7 +8681,7 @@ test "prepared requests require the saved family before authentication or dispat
             var measurement: lifecycle_measurement.Measurement = .{};
             var native = NativeTurn.init(run, fixture.work.value, &reactor, &measurement, fixture.execution.attempts(&fixture.storage, run.shared.probes, run.settings.background_after_ms));
             native.workspace.listings = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
-            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
+            const formats: provider.Formats = if (supported) codexWithSearch(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
             try host.initReactor(&reactor, formats);
             defer reactor.deinit();
             errdefer shutdownExecution(run, fixture.work.value);
@@ -10453,7 +10457,7 @@ const HostSchedule = struct {
         self.peer = try http.testing.Peer.start(allocator, .{ .context = self, .on_request = respond });
         defer self.peer.stop();
         var served: providers.Providers = .{};
-        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .one(.{ .url = self.peer.url(), .codec = .@"openai-responses/2", .web_search = true }), .credential = .none });
+        try served.table.set(provider_route.nameOf(.codex), .{ .formats = codexWithSearch(self.peer.url()), .credential = .none });
         var lease: platform.StoreLease = .{ .io = io, .paths = .{}, .store_dir = tmp.dir, .lock_file = null };
         try lease.paths.scratch.set(root);
         try lease.paths.store_identity.set(root);
