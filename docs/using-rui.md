@@ -141,11 +141,13 @@ Replace `/work/api` in this request with your project directory.
 The model first calls `shell` with `{"operation":"open","directory":"/work/api"}`.
 It waits for the shell ID and uses that ID for `run`.
 Opening a shell or changing its directory with `configure` can return `AGENTS.md` guidance.
+Missing files are fine. If Rui cannot read a guidance file, setup fails and an existing shell keeps its previous directory.
 Rui does not scan commands for paths or fetch guidance when you send a Message.
 
 Each `run` starts a fresh Bash process in the configured directory.
 A `cd` or `export` affects only that command.
 Ask the agent to use `configure` to change the starting directory for later commands, or `close` to release the shell.
+A Host can keep up to 8,192 shell IDs open. An idle ID keeps a directory, not a running process.
 Commands on one ID run in order.
 Separate shells can run at the same time.
 Rui rejects IDs from closed shells, other Sessions and earlier Host runs.

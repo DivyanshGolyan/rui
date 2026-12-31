@@ -18,20 +18,13 @@ const File = struct {
 };
 
 pub fn guidance(arena: Allocator, io: std.Io, directory: []const u8, limit: usize) ![]const u8 {
-    const root = repository.root(arena, io, directory) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return "",
-    };
+    const root = try repository.root(arena, io, directory);
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     var result: std.ArrayList(u8) = .empty;
     var current = root;
     while (result.items.len < limit) {
-        const file = readGoverning(scratch.allocator(), io, current) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        };
-        if (file) |loaded| {
+        if (try readGoverning(scratch.allocator(), io, current)) |loaded| {
             const text = try render(scratch.allocator(), loaded);
             if (text.len >= limit - result.items.len) break;
             try result.appendSlice(arena, text);
@@ -55,7 +48,10 @@ fn render(allocator: Allocator, file: File) ![]const u8 {
 
 fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?File {
     const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
-    const fd = try std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    const fd = std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
     const stat = try file.stat(io);
@@ -329,6 +325,22 @@ test "agents md guidance charges complete files including their final newline" {
     try writeFixture(tmp.dir, "sub/AGENTS.md", "edited");
     const edited = try expectedFile(arena, sub, "edited");
     try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ first, edited }), try guidance(arena, io, sub, both.len));
+}
+
+test "agents md lookup failures are not missing files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = std.testing.io;
+    const root = try fixturePath(arena, tmp.dir);
+    try tmp.dir.symLink(io, ".git", ".git", .{});
+    try std.testing.expectError(error.SymLinkLoop, guidance(arena, io, root, 4096));
+    try tmp.dir.deleteFile(io, ".git");
+    try writeFixture(tmp.dir, ".git", "");
+    try tmp.dir.symLink(io, file_name, file_name, .{});
+    try std.testing.expectError(error.SymLinkLoop, guidance(arena, io, root, 4096));
 }
 
 test "agents md guidance skips a symlink to a FIFO without a writer" {

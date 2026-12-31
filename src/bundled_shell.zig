@@ -658,7 +658,7 @@ pub fn Bind(comptime Host: type) type {
                     defer done.deinit();
                     if (done.result) |state| {
                         settleText(run, slot, .succeeded, state.reply, null);
-                    } else |_| settleActionFailure(run, slot, .spawn, "Shell setup failed. Check the absolute directory.");
+                    } else |_| settleActionFailure(run, slot, .prepare, "Shell setup failed. Check the absolute directory and access to its AGENTS.md files.");
                 },
             }
             active.context = null;

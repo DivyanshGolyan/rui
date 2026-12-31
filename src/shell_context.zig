@@ -10,7 +10,7 @@ const DispatchWake = @import("DispatchWake.zig");
 const signal_stack = @import("signal_stack.zig");
 
 pub const Id = [16]u8;
-pub const max_contexts = 128;
+pub const max_contexts = 8192;
 pub const max_pending = 32;
 pub const guidance_bytes = 256 * 1024;
 
@@ -84,6 +84,10 @@ pub const Stop = union(enum) { cancelled, running: bash.Execution.TerminationAtt
 const Entry = struct {
     binding: Binding,
     work: union(enum) { setup: []const u8, run, running: *bash.Execution, close },
+
+    fn deinit(self: Entry, allocator: Allocator) void {
+        if (self.work == .setup) allocator.free(self.work.setup);
+    }
 };
 
 const Context = struct {
@@ -93,7 +97,7 @@ const Context = struct {
 
     fn deinit(self: *Context, allocator: Allocator) void {
         if (self.directory) |directory| allocator.free(directory);
-        for (self.queue.items) |entry| if (entry.work == .setup) allocator.free(entry.work.setup);
+        for (self.queue.items) |entry| entry.deinit(allocator);
         self.queue.deinit(allocator);
     }
 
@@ -146,13 +150,14 @@ pub const Owner = struct {
         if (context.queue.getLastOrNull()) |last| if (last.work == .close) return error.ShellClosing;
         if (context.queue.items.len == max_pending) return error.ShellQueueFull;
         if (context.index(binding) != null) return error.AlreadyAccepted;
-        try context.queue.ensureUnusedCapacity(self.allocator, 1);
-        context.queue.appendAssumeCapacity(.{ .binding = binding, .work = switch (operation) {
+        const entry: Entry = .{ .binding = binding, .work = switch (operation) {
             .open => |directory| .{ .setup = try self.copyDirectory(directory) },
             .configure => |change| .{ .setup = try self.copyDirectory(change.directory) },
             .run => .run,
             .close => .close,
-        } });
+        } };
+        errdefer entry.deinit(self.allocator);
+        try context.queue.append(self.allocator, entry);
         return ticket;
     }
 
@@ -207,12 +212,13 @@ pub const Owner = struct {
         context.deinit(self.allocator);
         const removed = self.contexts.remove(id);
         std.debug.assert(removed);
+        if (self.contexts.count() == 0) self.contexts.clearAndFree(self.allocator);
     }
 
     fn remove(self: *Owner, id: Id, context: *Context, index: usize) void {
-        const entry = context.queue.orderedRemove(index);
-        if (entry.work == .setup) self.allocator.free(entry.work.setup);
-        if (context.directory == null) self.forget(id, context);
+        context.queue.orderedRemove(index).deinit(self.allocator);
+        if (context.directory == null) return self.forget(id, context);
+        if (context.queue.items.len == 0) context.queue.clearAndFree(self.allocator);
     }
 
     fn setupPath(self: *Owner, ticket: Ticket) ![]const u8 {
@@ -584,6 +590,40 @@ test "explicit shell cancellation removes queued work and active Stop bypasses t
     }
 }
 
+test "explicit shell distinguishes absent guidance from an unreadable or changing file before publication" {
+    const Fault = struct {
+        fn denied(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return error.AccessDenied;
+        }
+
+        fn truncated(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return 0;
+        }
+    };
+    var fixture: ShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const shell = try fixture.open("alpha");
+    try std.testing.expectEqualStrings("", shell.guidance);
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "next/AGENTS.md", .data = "required" });
+    const next = try fixture.path("next");
+    const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = next } };
+    for ([_]anyerror{ error.AccessDenied, error.FileChanged }) |err| {
+        var table = std.testing.io.vtable.*;
+        table.fileReadPositional = if (err == error.AccessDenied) Fault.denied else Fault.truncated;
+        {
+            fixture.owner.io.vtable = &table;
+            defer fixture.owner.io = std.testing.io;
+            try std.testing.expectError(err, fixture.open("next"));
+            try std.testing.expectError(err, fixture.owner.setupForTesting(try fixture.accept(configure), fixture.memory.allocator()));
+        }
+        try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
+    }
+    const result = try fixture.owner.setupForTesting(try fixture.accept(configure), fixture.memory.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, result.guidance, "required") != null);
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", next);
+}
+
 test "explicit shell gets bounded guidance only at setup and ignores command state and the sender" {
     var fixture: ShellFixture = undefined;
     try fixture.init();
@@ -654,6 +694,38 @@ test "explicit shell rejects foreign and stale tickets and leaves its directory 
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
 }
 
+test "explicit shell serves five thousand independent Sessions and releases idle storage on close" {
+    var fixture: ShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var usage = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const owner = &fixture.owner;
+    owner.allocator = usage.allocator();
+    const directory = try fixture.path("alpha");
+    const tickets = try fixture.memory.allocator().alloc(Ticket, 5000);
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    for (tickets, 1..) |*ticket, i| {
+        var binding: Binding = .{ .session = undefined, .turn_id = 1, .parent_operation_id = 2, .action_id = i };
+        _ = try std.fmt.bufPrint(&binding.session, "{d:0>6}", .{i});
+        ticket.* = try owner.accept(binding, .{ .open = directory });
+        const opened = try owner.setupForTesting(ticket.*, scratch.allocator());
+        try std.testing.expectEqual(ticket.id, opened.id);
+        _ = scratch.reset(.retain_capacity);
+    }
+    try std.testing.expect(usage.allocated_bytes - usage.freed_bytes <= tickets.len * (directory.len + 160));
+    for (tickets) |ticket| {
+        var binding = ticket.binding;
+        binding.action_id += tickets.len;
+        const idle = usage.allocated_bytes - usage.freed_bytes;
+        try std.testing.expectError(error.InvalidDirectory, owner.accept(binding, .{ .configure = .{ .id = ticket.id, .directory = "relative" } }));
+        try std.testing.expectEqual(idle, usage.allocated_bytes - usage.freed_bytes);
+        binding.action_id += tickets.len;
+        try owner.close(try owner.accept(binding, .{ .close = ticket.id }));
+    }
+    try std.testing.expectEqual(usage.allocated_bytes, usage.freed_bytes);
+}
+
 test "explicit shell capacity is returned on cancellation, failed open and close" {
     var fixture: ShellFixture = undefined;
     try fixture.init();
@@ -667,15 +739,17 @@ test "explicit shell capacity is returned on cancellation, failed open and close
     const close = try fixture.accept(.{ .close = a.id });
     try std.testing.expectError(error.UnknownTicket, fixture.owner.stop(queue[0]));
     for (queue[1..]) |ticket| try std.testing.expect((try fixture.owner.stop(ticket)) == .cancelled);
-    var openings: [max_contexts - 1]Ticket = undefined;
-    for (&openings) |*ticket| ticket.* = try fixture.accept(.{ .open = try fixture.path("missing") });
+    const missing: Operation = .{ .open = try fixture.path("missing") };
+    const failing = try fixture.accept(missing);
+    const cancelled = try fixture.accept(missing);
+    for (3..max_contexts) |_| _ = try fixture.accept(missing);
     try std.testing.expectError(error.ShellLimit, fixture.open("beta"));
-    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(openings[0], arena));
+    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(failing, arena));
     _ = try fixture.open("beta");
     try fixture.owner.close(close);
     _ = try fixture.open("next");
-    try std.testing.expect((try fixture.owner.stop(openings[1])) == .cancelled);
-    try std.testing.expectError(error.ShellLost, fixture.owner.setupForTesting(openings[1], arena));
+    try std.testing.expect((try fixture.owner.stop(cancelled)) == .cancelled);
+    try std.testing.expectError(error.ShellLost, fixture.owner.setupForTesting(cancelled, arena));
     _ = try fixture.open("alpha");
 }
 

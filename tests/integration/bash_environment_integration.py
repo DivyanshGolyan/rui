@@ -209,8 +209,12 @@ def main(placement="default"):
         output, = send(a, quiet, "quiet-show", [fixture.shell_run("quiet-call", quiet_id, SHOW)])
         assert check(output, alpha) == path
 
-        failed, = send(b, session, "failed-change", [change("bad-directory", left, state / "absent")])
-        assert "Shell setup failed" in failed and str(state / "absent") not in failed, failed
+        broken = state / "broken"
+        broken.mkdir()
+        (broken / "AGENTS.md").symlink_to("AGENTS.md")
+        for key, directory in (("bad-directory", state / "absent"), ("bad-rules", broken)):
+            failed, = send(b, session, key, [change(key, left, directory)])
+            assert "Shell setup failed" in failed and str(directory) not in failed, failed
         output, = send(b, session, "unchanged", [fixture.shell_run("still-a", left, SHOW)])
         assert check(output, alpha) == path
         moved, = send(b, session, "change", [change("change-a", left, beta)])
