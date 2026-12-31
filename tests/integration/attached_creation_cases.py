@@ -261,12 +261,23 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         assert configuration(direct_child)["parent"] == parent
         expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{direct_child}' AND source_kind IS NOT NULL", 1)
         narrow = value("session", "configure", "--store", directory, "--parent", parent, *child_spec())
-        assert inspect(narrow["context"]["session"])["session"]["permission_mode"] == "ask"
         omitted = value("session", "configure", "--store", directory, "--parent", parent,
                         "--connection", "openai", "--model", "gpt-6-sol")
         defaults = configuration(omitted["context"]["session"])
         assert defaults["parent"] == parent and defaults["connection"] == "openai", defaults
         assert defaults["permission_mode"] == "ask" and set(defaults["tools"]) <= set(saved_parent["tools"]), defaults
+        limited = narrow["context"]["session"]
+        grant = configuration(limited)
+        assert grant["permission_mode"] == "ask" and grant["tools"] == ["shell"], grant
+        for flag, setting, code in (("--tools", "shell,find_tools", "tools_not_in_parent"),
+                                    ("--permission-mode", "bypass", "permission_mode_wider_than_parent")):
+            refused = invoke("session", "configure", "--store", directory, "--session", limited, flag, setting, expect=3)
+            handle = announced(refused)
+            for result in (refused, invoke("request", "recover", handle, expect=3)):
+                assert json.loads(result.stdout)["answer"]["code"] == code, result
+                assert "initial" in result.stderr and "Nothing was changed." in result.stderr, result
+                assert "parent" not in result.stderr.split("[")[0] and "created" not in result.stderr, result
+            assert configuration(limited) == grant
         assert configuration(parent) == saved_parent
         invoke("session", "configure", "--store", directory, "--session", parent, "--permission-mode", "ask")
         archived = value("session", "configure", "--store", directory, *spec)["context"]["session"]
@@ -292,6 +303,8 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert answer["status"] == "rejected" and answer["code"] == code and not answer["replayed"], (name, rejected)
             replay = value("request", "recover", handle, expect=3)["answer"]
             assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
+            if name in ("tools", "permission"):
+                assert "parent" in rejected.stderr and "Nothing was created." in rejected.stderr, rejected
             assert session_refs() == before
             expect_count(f"SELECT count(*) FROM admission WHERE command_key='{handle}'", 0)
             rejected_records.append((handle, code))

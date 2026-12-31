@@ -4938,7 +4938,12 @@ fn writeSavedRejection(out: *std.Io.Writer, reply: protocol_reply.MutationReply)
         .action_background => "background",
         .action_stop => "stop",
     };
-    try caller_error.writeSavedLine(out, savedRejectionCode(answer), .{ .resource = if (reply.target == .permission_decision or reply.target == .action_background or reply.target == .action_stop) "action" else "session", .operation = operation, .missing = answer.missing });
+    try caller_error.writeSavedLine(out, savedRejectionCode(answer), .{
+        .resource = if (reply.target == .permission_decision or reply.target == .action_background or reply.target == .action_stop) "action" else "session",
+        .operation = operation,
+        .missing = answer.missing,
+        .configuration_update = reply.target == .configure and reply.context.session.len != 0,
+    });
 }
 
 fn reportUnconfirmed(context: protocol_reply.MutationIdentity, replay: client.Replay, err: anyerror) void {

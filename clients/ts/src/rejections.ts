@@ -65,6 +65,11 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"workspace_is_immutable": "This saved command was rejected when a Session's Workspace was fixed."
 };
 
+export const UPDATE_REJECTION_SENTENCES: Readonly<Record<string, string>> = {
+	"permission_mode_wider_than_parent": "This child Session's initial grant requires approval. Nothing was changed.",
+	"tools_not_in_parent": "A requested tool is outside this child Session's initial grant. Nothing was changed."
+};
+
 export const ERROR_TYPES = [
 	"invocation_error",
 	"observation_error",

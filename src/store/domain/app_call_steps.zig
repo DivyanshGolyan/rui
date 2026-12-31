@@ -15,26 +15,52 @@ const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
 const chat_joins = "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref ";
 
-const oldest_due = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT action.action_id,action.app_wait_until AS wait_until," ++ rsql.session_head_columns ++ " FROM action_operation action " ++ chat_joins ++
-        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) ORDER BY action.app_wait_until,action.action_id LIMIT 1",
-    .Args = struct { now_ms: u64, action_id: ?u64 = null },
-    .Row = struct { action_id: rsql.Positive, wait_until: u64, session: rsql.SessionHead },
-    .cardinality = .optional,
-});
+pub const Suspended = struct {
+    const limit = 8;
+    const eligible = rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ " FROM action_operation action @index(action_operation_open) " ++
+            "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+            chat_joins ++
+            "WHERE action.session_ref=?1 AND action.resolved_at IS NULL AND action.action_id<=?2 AND action.app_wait_ms IS NOT NULL " ++
+            "AND action.app_wait_until IS NULL AND " ++ action.ready_sql ++ " ORDER BY action.action_id LIMIT " ++ std.fmt.comptimePrint("{d}", .{limit}),
+        .Args = struct { session: []const u8, last: u64 },
+        .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
+        .cardinality = .{ .at_most = limit },
+    });
 
-const oldest_waiting = rsql.Read(.{
+    sessions: [rsql.HeadsRead.capacity]@import("../../change_ring.zig").Id = undefined,
+    count: usize = 0,
+    last: u64 = 0,
+    found: eligible.Result = undefined,
+
+    pub fn begin(self: *Suspended, through: u64, sessions: []const @import("../../change_ring.zig").Id) void {
+        self.last = through;
+        self.count = sessions.len;
+        @memcpy(self.sessions[0..sessions.len], sessions);
+    }
+
+    pub fn advance(self: *Suspended, a: anytype, read: bool) !bool {
+        if (read) {
+            for (self.found.slice()) |row| try app_call.allowed(a, row.action_id.get(), row.session);
+            if (self.found.len < limit) self.count -= 1;
+        }
+        if (self.count == 0) return false;
+        a.read(eligible, .{ .session = &self.sessions[self.count - 1], .last = self.last }, &self.found);
+        return true;
+    }
+};
+
+const due_call = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++
-        "action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
+        "action.resolution_code IS NOT NULL AS resolved,action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
         rsql.session_head_columns ++ " " ++
         "FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++ chat_joins ++
-        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND (?2 IS NULL OR action.action_id=?2) AND action.resolution_code IS NULL " ++
-        "ORDER BY action.app_wait_until,action.action_id LIMIT 1",
-    .Args = struct { now_ms: u64, action_id: ?u64 = null },
-    .Row = struct { action_id: rsql.Positive, wait_ms: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, claimed: bool, direct_stop: bool, session: rsql.SessionHead },
+        "LEFT JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++ chat_joins ++
+        "WHERE action.action_id=?2 AND action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1",
+    .Args = struct { now_ms: u64, action_id: u64 },
+    .Row = struct { action_id: rsql.Positive, wait_ms: u64, parent_operation_id: rsql.Positive, turn_id: ?rsql.Positive, background: bool, resolved: bool, claimed: bool, direct_stop: bool, session: rsql.SessionHead },
     .cardinality = .optional,
 });
 
@@ -68,15 +94,14 @@ pub const ExpireOne = struct {
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
-    pub const Input = oldest_due.Args;
+    pub const Input = due_call.Args;
     pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
-    due: oldest_due.Result = null,
-    waiting: oldest_waiting.Result = null,
+    waiting: due_call.Result = null,
     held: action.held_facts.Result = null,
     completion: turn_domain.stopped_turn.Result = null,
     expiry: action.AppExpiry = .{},
@@ -85,22 +110,20 @@ pub const ExpireOne = struct {
 
     pub fn step(t: *ExpireOne, r: *transition.Round(ExpireOne), ran: ?rounds.At) !transition.Next(ExpireOne) {
         const at = ran orelse {
-            r.read(oldest_due, t.input, &t.due);
-            r.read(oldest_waiting, .{ .now_ms = t.input.now_ms, .action_id = t.input.action_id }, &t.waiting);
+            r.read(due_call, t.input, &t.waiting);
             return .{ .round = .facts };
         };
-        const due = t.due orelse return .{ .done = .{ .done = false } };
-        const waiting = t.waiting orelse {
-            if (r.discovered(&due.session.ref)) |away| return .{ .done = .{ .routed = away } };
-            app_call.endWait(r, due.action_id.get(), due.session);
-            t.ended = true;
-            return .commit;
-        };
+        const waiting = t.waiting orelse return .{ .done = .{ .done = false } };
         const action_id = waiting.action_id.get();
         if (r.discovered(&waiting.session.ref)) |away| return .{ .done = .{ .routed = away } };
+        if (waiting.resolved or waiting.turn_id == null) {
+            app_call.endWait(r, action_id, waiting.session);
+            t.ended = true;
+            return .commit;
+        }
         if (at == .facts) {
             if (waiting.claimed) {
-                t.expiry.beginHeld(r, action_id, waiting.turn_id.get(), waiting.wait_ms, waiting.direct_stop, &t.completion);
+                t.expiry.beginHeld(r, action_id, waiting.turn_id.?.get(), waiting.wait_ms, waiting.direct_stop, &t.completion);
                 r.read(action.held_facts, .{ .action_id = action_id, .session = &t.waiting.?.session.ref }, &t.held);
             } else {
                 t.expiry.beginUnclaimed(r, waiting.wait_ms);
@@ -116,7 +139,7 @@ pub const ExpireOne = struct {
                 .session = waiting.session.ref,
                 .action_id = action_id,
                 .parent_operation_id = waiting.parent_operation_id.get(),
-                .turn_id = waiting.turn_id.get(),
+                .turn_id = waiting.turn_id.?.get(),
             }, waiting.session, .refused(content_id, t.expiry.value.sized()), waiting.background, null);
             try t.final_input.admit(r, &waiting.session, action_id, content_id, t.expiry.value.sized(), .{ .background = waiting.background, .stopped = false });
             app_call.endWait(r, action_id, waiting.session);

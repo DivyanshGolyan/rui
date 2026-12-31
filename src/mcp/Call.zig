@@ -73,6 +73,10 @@ pub fn launched(self: *const Call) bool {
     return self.current.launched();
 }
 
+pub fn takeSubmission(self: *Call) bool {
+    return self.current.takeSubmission();
+}
+
 pub fn requestSent(self: *const Call) bool {
     return self.current.requestSent();
 }

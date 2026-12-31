@@ -468,8 +468,7 @@ test "start_agent binds the first request to the selected connection or refuses 
                     try std.testing.expectEqualStrings(expected, settings.provider.slice());
                     const expected_model = spec_model.?;
                     try std.testing.expectEqualStrings(expected_model, settings.model.slice());
-                    if (!start.explicit_model)
-                        try std.testing.expectEqual(null, try storage.modelConnectionChoice(parent.slice(), expected_model));
+                    try std.testing.expectEqual(null, try storage.modelConnectionChoice(parent.slice(), expected_model));
                     try std.testing.expectEqual(attached, settings.parent != null);
                 }
             }

@@ -271,8 +271,19 @@ test("an attached child accepts an explicit connection and refuses wider authori
 			[{ permissionMode: "bypass" as const }, "permission_mode_wider_than_parent"],
 			[{ parent: "zzzzzz" }, "unknown_session"],
 		] as const) {
+			const grant = code === "tools_not_in_parent" || code === "permission_mode_wider_than_parent";
 			await assert.rejects(rui.sessions.create({ ...childSpec, ...overrides }, { idempotencyKey: `parent:${code}` }),
-				(error: unknown) => error instanceof RuiRequestError && error.code === code);
+				(error: unknown) => error instanceof RuiRequestError && error.code === code && (!grant || /parent.*Nothing was created/.test(error.message)));
+		}
+		await parent.update({ tools: ["shell", "web_search"], permissionMode: "bypass" });
+		for (const [fields, code] of [
+			[{ tools: ["web_search"] }, "tools_not_in_parent"],
+			[{ permissionMode: "bypass" }, "permission_mode_wider_than_parent"],
+		] as const) {
+			for (const phase of ["fresh", "replay"]) {
+				await assert.rejects(child.update(fields, { idempotencyKey: `edit:${code}` }),
+					(error: unknown) => error instanceof RuiRequestError && error.code === code && /initial.*Nothing was changed/.test(error.message), phase);
+			}
 		}
 	} finally {
 		await rui.close();

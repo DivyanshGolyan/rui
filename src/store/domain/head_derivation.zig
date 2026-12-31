@@ -22,9 +22,18 @@ const unchecked = rsql.Read(.{
     .cardinality = .each,
 });
 
+const suspended = rsql.Read(.{
+    .sql = "SELECT coalesce(max(action_id),0) AS last_suspended FROM action_operation @index(action_operation_ready) " ++
+        "WHERE resolved_at IS NULL AND attempt_ordinal=0 AND authorized=1 AND app_wait_ms IS NOT NULL AND app_wait_until IS NULL",
+    .Args = struct {},
+    .Row = struct { last_suspended: u64 },
+    .cardinality = .one,
+});
+
 pub const Page = struct {
     pub const capacity = per_access;
 
+    waits: suspended.Result = .{ .last_suspended = 0 },
     sessions: [capacity]rsql.SessionHead = undefined,
     count: usize = 0,
     last: ?change_ring.Id = null,
@@ -190,6 +199,7 @@ pub const ReadPage = struct {
         if (ran != null) return .{ .done = {} };
         t.input.page.count = 0;
         t.input.page.last = null;
+        if (t.input.after.len == 0) r.read(suspended, .{}, &t.input.page.waits);
         r.readEach(unchecked, .{ .after = t.input.after, .idle = session_state.detail.idle_text }, Page.capacity, t.input.page);
         return .{ .round = .unchecked };
     }

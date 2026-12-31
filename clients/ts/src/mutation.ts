@@ -1,6 +1,7 @@
 import { contentDigest } from "./digest.ts";
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
 import { SESSION_ID } from "./follow.ts";
+import { UPDATE_REJECTION_SENTENCES } from "./rejections.ts";
 import { decimal, invalid, record } from "./reply.ts";
 import type { ActionSelection, Link, SessionArchiveResult, SessionPinResult } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
@@ -63,7 +64,10 @@ export async function mutate(link: Link, request: Request): Promise<Results[Requ
 	if (answer.status !== "accepted") {
 		if ((answer.status !== "rejected" && answer.status !== "conflict") || typeof answer.code !== "string") invalid();
 		const refusal = answer as Extract<RequestAnswer, { code: string }>;
-		throw new RuiRequestError(refusal.status, refusal.code, "message" in refusal ? refusal.message : undefined, "missing" in refusal ? refusal.missing : undefined);
+		const detail = "message" in refusal ? refusal.message : undefined;
+		const edit = request.kind === "configure" && request.session !== "" && Object.hasOwn(UPDATE_REJECTION_SENTENCES, refusal.code)
+			? `${UPDATE_REJECTION_SENTENCES[refusal.code]} [${refusal.code}]` : undefined;
+		throw new RuiRequestError(refusal.status, refusal.code, detail ?? edit, "missing" in refusal ? refusal.missing : undefined);
 	}
 	if (reply.version !== WIRE_VERSION || reply.type !== type || typeof answer.replayed !== "boolean") invalid();
 	if (request.kind === "model_interruption") {

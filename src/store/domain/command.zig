@@ -2016,7 +2016,7 @@ pub const Configure = struct {
     fn refuse(t: *Configure, r: *transition.Round(Configure), code: configuration_admission.Rejection) !transition.Next(Configure) {
         t.rejection = code;
         const parent = t.reads.parent_failure orelse return t.reject(r, null);
-        const bytes = parent.text(&t.parent_text, "created");
+        const bytes = parent.forConfigure(&t.parent_text, t.input.command.session.len == 0);
         t.later = .{ .failure = .{ .bytes = bytes, .value = .ofBytes(bytes, false) } };
         content_domain.lookup(r, &t.later.failure.value);
         return .{ .round = .failure };

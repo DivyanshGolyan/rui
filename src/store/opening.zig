@@ -52,6 +52,7 @@ pub fn deriveHeads(self: *Store) !void {
     var checked: []const u8 = "";
     while (true) {
         try readPage(self, checked, &page);
+        if (checked.len == 0) self.restoreAppWaits(page.waits.last_suspended);
         for (lanes) |*lane| {
             const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
             if (heads.len == 0) continue;

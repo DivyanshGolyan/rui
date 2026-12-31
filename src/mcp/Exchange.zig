@@ -39,13 +39,15 @@ pub const Event = union(enum) {
 const State = enum {
     prepared,
     sending,
+    submitted,
     done,
 
-    const Transition = enum { launched, finished };
+    const Transition = enum { launched, submitted, finished };
 
     fn next(state: State, transition: Transition) State {
         return switch (transition) {
             .launched => if (state == .prepared) .sending else state,
+            .submitted => if (state == .sending) .submitted else state,
             .finished => .done,
         };
     }
@@ -147,6 +149,12 @@ const Routes = struct {
 
 pub fn launched(self: *const Exchange) bool {
     return self.state != .prepared;
+}
+
+pub fn takeSubmission(self: *Exchange) bool {
+    if (self.state != .sending or !self.stream.requestSubmitted()) return false;
+    self.state = self.state.next(.submitted);
+    return true;
 }
 
 pub fn requestSent(self: *const Exchange) bool {
