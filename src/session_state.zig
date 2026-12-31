@@ -1067,3 +1067,13 @@ test "legacy Turn objects decode without pending context and ambiguous Turns are
     try std.testing.expect(detail.decode("{\"v\":3,\"pending\":[1,2,3]}") == null);
     try std.testing.expect(detail.decode(detail.idle_text ++ @as([detail.max_bytes]u8, @splat(32))) == null);
 }
+
+test "stored context counts and the queued skill weight keep their version 3 positions" {
+    const bytes =
+        \\{"v":3,"queue":[3,7,2,19,4,27,null,null],"pending":[5,31,6,43]}
+    ;
+    const state = detail.decode(bytes) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Queue{ .first = 3, .last = 7, .skills = 2, .weight = .{ .bytes = 19, .parts = 4, .skill_bytes = 27 } }, state.queue.?);
+    try std.testing.expectEqual(Pending{ .instructions = 5, .instructions_bytes = 31, .agents_md = 6, .agents_md_bytes = 43 }, state.pending);
+    try std.testing.expectEqualStrings(bytes, detail.encode(state).slice());
+}

@@ -420,3 +420,38 @@ test "a content row a database team deleted keeps its identity when the Store re
         }
     }.run);
 }
+
+test "stored captures survive a compaction floor only for guidance and the first Message's skills" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "floor-config", "bypass");
+            const guidance = "# AGENTS.md instructions for /removed\n\n<INSTRUCTIONS>\nsaved\n</INSTRUCTIONS>";
+            try submit(&storage, &tmp, session.slice(), .{ .key = "floor-first", .text = "first /demo", .capture = .{ .bound = .{
+                .skills = &.{.{ .name = "demo", .bytes = "first skill" }},
+                .agents_md = &.{.{ .directory = "/removed", .text = guidance }},
+            } } });
+            _ = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"cmd\":\"true\",\"description\":\"Read guidance\"}");
+            const action = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+            _ = try storage.settleActionAttemptResult(action, .succeeded, .{ .value = .{ .text = guidance } }, .{});
+            try submit(&storage, &tmp, session.slice(), .{ .key = "floor-last", .text = "later /demo", .capture = .{ .bound = .{
+                .skills = &.{.{ .name = "demo", .bytes = "later skill" }},
+            } } });
+            const full = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var buffer: [4096]u8 = undefined;
+            const before = try shared_fixtures.renderTestingRequest(&storage, full, &buffer);
+            try std.testing.expectEqual(2, std.mem.count(u8, before, guidance));
+            try std.testing.expect(std.mem.endsWith(u8, before, ";later /demo;later skill"));
+            try storage.settleModelAttemptFailure(full, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.setHistoryFloorForTesting(&storage, compact.operation_id, "later skill", 1);
+            const after = try shared_fixtures.renderTestingRequest(&storage, compact, &buffer);
+            try std.testing.expect(std.mem.endsWith(u8, after, ";" ++ guidance ++ ";first /demo;first skill"));
+            try std.testing.expectEqual(1, std.mem.count(u8, after, guidance));
+        }
+    }.run);
+}

@@ -2217,3 +2217,74 @@ test "a Session whose entry ordinal leaves no next one does not fence the admiss
         }
     }.run);
 }
+
+test "version 1 creation mail keeps the original directory, settings and captures byte for byte" {
+    const frozen = @import("../domain/frozen_creation.zig");
+    const zeros: [13]u8 = @splat(0);
+    const pad = zeros[0..7];
+    const input_digest: [32]u8 = @splat('a');
+    const workspace_digest: [32]u8 = @splat('b');
+    const bytes = "\x01abc123\x01" ++ pad ++ "def456\x02" ++ pad ++ "\x03" ++ pad ++
+        "\x01\x03\x00\x00\x00key" ++ input_digest ++ workspace_digest ++
+        "\x04\x00\x00\x00/old\x04" ++ pad ++ "\x05\x00\x00\x00codex\x01\x03\x00\x00\x00gpt" ++
+        "\x01\x05" ++ pad ++ "\x06" ++ pad ++ zeros ++
+        "\x01abc123" ++ zeros[0..4] ++ "\x01\x07" ++ pad ++ "\x00\x02\x00\x00\x00" ++
+        "\x01\x04\x00\x00\x00/old\x08" ++ pad ++ "\x0a" ++ pad ++
+        "\x00\x04\x00\x00\x00demo\x09" ++ pad ++ "\x0b" ++ pad;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const saved = try frozen.decode(alloc, bytes, frozen.FrozenCreation);
+    try std.testing.expectEqualStrings("/old", saved.settings.workspace.slice());
+    try std.testing.expectEqual(4, saved.settings.workspace_key);
+    try std.testing.expectEqualStrings(&workspace_digest, &saved.workspace_digest);
+    try std.testing.expectEqualStrings("gpt", saved.settings.model.slice());
+    try std.testing.expectEqual(@as(usize, 2), saved.captures.len);
+    try std.testing.expect(saved.captures[0].kind == .agents_md);
+    try std.testing.expectEqualStrings("/old", saved.captures[0].name_or_directory);
+    try std.testing.expect(saved.captures[1].kind == .skill);
+    try std.testing.expectEqualStrings("demo", saved.captures[1].name_or_directory);
+    try std.testing.expectEqualSlices(u8, bytes, try frozen.encode(alloc, &saved));
+    try std.testing.expectError(error.CorruptStore, frozen.decode(alloc, bytes[0 .. bytes.len - 1], frozen.FrozenCreation));
+    try std.testing.expectError(error.CorruptStore, frozen.decode(alloc, bytes ++ "\x00", frozen.FrozenCreation));
+}
+
+test "stored output positions and omission flags survive reopen" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "flags-config");
+            try submitTestMessage(&storage, &tmp, "flags-one", "flags-one", session.slice(), "question");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{
+                \\{"type":"reasoning","id":"r0","content":[{"type":"reasoning_text","text":"private"}],"encrypted_content":"sealed"}
+                ,
+                \\{"type":"reasoning","id":"r1","summary":[],"encrypted_content":"opaque"}
+                ,
+                \\{"type":"message","id":"m0","role":"assistant","content":[{"type":"output_text","text":"answer"}]}
+                ,
+            };
+            try settleItemsForTesting(&storage, &tmp, first, &items, "answer");
+            const position = try store_testing.queryU64(&storage, "SELECT min(session_position) FROM model_output_item WHERE operation_id=?1", .{first.operation_id});
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try submitTestMessage(&storage, &tmp, "flags-two", "flags-two", session.slice(), "next");
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var view: TestingPage = undefined;
+            view.open(&storage, next);
+            defer view.close();
+            var cursor: TestingHistoryCursor = .{};
+            try std.testing.expect((try cursor.next(&view)).?.kind == .user);
+            for ([_]bool{ true, false, false }, 0..) |omitted, i| {
+                const entry = (try cursor.next(&view)).?;
+                try std.testing.expectEqual(position + i, entry.position);
+                try std.testing.expectEqual(omitted, (try view.openOutput(entry.position)).omit_reasoning_text);
+                while (try view.nextOutputPart()) |_| {}
+            }
+        }
+    }.run);
+}
