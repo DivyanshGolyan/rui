@@ -141,7 +141,7 @@ Make `harnesses/<name>/` with:
    In arguments, `${agent_dir}` expands to the absolute agent directory as a JSON string. Use `${agent_dir|raw}` inside a quoted path.
    The Rui manifest passes `--shell` to offer the shell tool. Without this flag the adapter offers no tools.
    For agents whose actions use `${shell_id}`, the model calls `shell` with `operation: open` in the first history turn.
-   It checks the returned directory and uses the returned ID for that agent's commands, reads, and edits.
+   The plan resolves symlinks in the agent directory before asking Rui to open it. The model checks the returned directory against that path and uses the returned ID for that agent's commands, reads, and edits.
    The ledger records these calls as `shell_open`. They fall outside the scored windows and leave planned edit positions unchanged.
    `wire` is `openai-responses`, `anthropic-messages` or `openai-chat`. `route` is the path of the model call, by default
    `/responses`, `/v1/messages` or `/chat/completions`; a query string is allowed. `model_url` ends with the route.

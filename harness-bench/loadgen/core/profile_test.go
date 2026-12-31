@@ -233,7 +233,7 @@ func TestPreparePlan(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := tt.plan.SetWorkDir(t.TempDir()); err != nil {
+			if err := tt.plan.SetWorkDir(ruiWorkDir(t)); err != nil {
 				t.Fatal(err)
 			}
 			err := tt.plan.Prepare(tt.profile)

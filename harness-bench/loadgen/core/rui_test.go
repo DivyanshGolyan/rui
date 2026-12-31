@@ -84,7 +84,11 @@ func TestRuiShellWorkloads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			work := filepath.Join(t.TempDir(), `a "quoted" path`)
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			work := filepath.Join(root, `a "quoted" path`)
 			agents := make([][]Step, 2)
 			for i := range agents {
 				directory := filepath.Join(work, fmt.Sprintf("agent-%d", i))
@@ -163,11 +167,51 @@ func TestRuiConversationNeedsNoDirectory(t *testing.T) {
 	}
 }
 
+func ruiWorkDir(t *testing.T) string {
+	t.Helper()
+	work, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, "agent-0"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return work
+}
+
 func TestRuiShellOpenRequiresMatchingResult(t *testing.T) {
 	p := loadRuiProfile(t)
-	for _, output := range []string{`{}`, `{"id":"bad","directory":"/work/agent-0"}`, `{"id":"` + testShellID + `","directory":"/work/agent-1"}`, `error`} {
+	work := ruiWorkDir(t)
+	dir := filepath.Join(work, "agent-0")
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(work, alias); err != nil {
+		t.Fatal(err)
+	}
+	linked := t.TempDir()
+	if err := os.Symlink(dir, filepath.Join(linked, "agent-0")); err != nil {
+		t.Fatal(err)
+	}
+	opened := func(id, path string) string {
+		data, err := json.Marshal(map[string]string{"id": id, "directory": path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	for _, tc := range []struct {
+		work, output string
+		accepted     bool
+	}{
+		{work, opened(testShellID, dir), true},
+		{alias, opened(testShellID, dir), true},
+		{linked, opened(testShellID, dir), true},
+		{work, `{}`, false},
+		{work, opened("bad", dir), false},
+		{alias, opened(testShellID, filepath.Join(work, "agent-1")), false},
+		{work, `error`, false},
+	} {
 		plan := oneTool(mustAction(t, `{"kind":"shell","command":"true","description":"test","sleep_ns":0,"output_bytes":0}`))
-		if err := plan.SetWorkDir("/work"); err != nil {
+		if err := plan.SetWorkDir(tc.work); err != nil {
 			t.Fatal(err)
 		}
 		if err := plan.Prepare(p); err != nil {
@@ -178,7 +222,13 @@ func TestRuiShellOpenRequiresMatchingResult(t *testing.T) {
 		reply := m.Step(req("go", 1001))[0].(Reply)
 		m.Step(ArgsWriting{ResponseID: reply.ResponseID, Now: 1002})
 		m.Step(Sent{ResponseID: reply.ResponseID, Now: 1003})
-		effects := m.Step(req("go", 1004, res(reply.ResponseID+"-call", output)))
+		effects := m.Step(req("go", 1004, res(reply.ResponseID+"-call", tc.output)))
+		if tc.accepted {
+			if len(effects) != 2 || effects[0] != (Proof{ResponseID: reply.ResponseID, State: "verified"}) {
+				t.Errorf("work %q: expected verified setup, got %+v", tc.work, effects)
+			}
+			continue
+		}
 		if len(effects) != 1 {
 			t.Fatalf("unexpected follow-up %+v", effects)
 		}

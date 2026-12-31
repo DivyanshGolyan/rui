@@ -585,7 +585,15 @@ func (p *Plan) Prepare(profile *Profile) error {
 				if _, ok := profile.Tools["shell_open"]; !ok || decodeField(s.Action.Fields, "agent_dir", &dir) != nil || !filepath.IsAbs(dir) {
 					return fmt.Errorf("agent %d: shell_id needs a shell_open mapping and an absolute agent_dir", agent)
 				}
-				open = &Action{Kind: "shell_open", Fields: map[string]json.RawMessage{"agent_dir": s.Action.Fields["agent_dir"]}}
+				resolved, err := filepath.EvalSymlinks(dir)
+				if err != nil {
+					return fmt.Errorf("agent %d: resolve shell directory: %w", agent, err)
+				}
+				encoded, err := json.Marshal(resolved)
+				if err != nil {
+					return err
+				}
+				open = &Action{Kind: "shell_open", Fields: map[string]json.RawMessage{"agent_dir": encoded}}
 				if !rows[0].History {
 					start = index - s.Call
 				}
