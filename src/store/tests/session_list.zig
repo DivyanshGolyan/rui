@@ -338,6 +338,7 @@ test "a Session at the highest creation sequence starts every full walk" {
             const older = try configureTestSession(&storage, "highest-older");
             const highest = try configureTestSession(&storage, "highest");
             try store_testing.exec(&storage, "UPDATE session SET created_seq=9223372036854775807 WHERE session_ref=?1", .{highest.slice()});
+            try store_testing.exec(&storage, "UPDATE session_origin SET created_seq=9223372036854775807 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{highest.slice()});
             var workspace: protocol.ListSessions = .{ .workspace = .{} };
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             try workspace.workspace.?.set(try store_testing.canonicalCwd(std.testing.io, &workspace_buffer));
@@ -1070,6 +1071,84 @@ test "creating a Session takes the same work however many Sessions exist, in rou
             const many = TwinRounds.start(&storage);
             _ = try configureTestSession(&storage, "creation-rounds-many");
             try std.testing.expectEqual(few_rounds, many.taken());
+        }
+    }.run);
+}
+
+test "scoped refresh batches distinct Sessions regardless of repeated changes or membership" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var root: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+            var other_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const other = try canonicalCwd(std.testing.io, &other_buffer);
+            const creator = try configureTestSession(&storage, "scoped-creator");
+            const late = try configureTestSession(&storage, "scoped-late");
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ creator.slice(), late.slice() });
+            var request: protocol.ListSessions = .{ .workspace = .{}, .since = .{ .instance = storage.instance, .generation = storage.commitGeneration() } };
+            var command = try completeConfiguration("scoped-repeat", "", workspace, "model");
+            const repeated = (try storage.configure(&command, .{})).accepted.session.slice()[0..change_ring.id_bytes].*;
+            for ([_]usize{ 0, change_ring.capacity - 1 }) |extra| {
+                repeat(&storage, repeated, extra);
+                try request.workspace.?.set(workspace);
+                try check(&storage, &tmp, request, &.{repeated});
+                try request.workspace.?.set(other);
+                try check(&storage, &tmp, request, &.{});
+            }
+            request.since.?.generation = storage.commitGeneration();
+            var archive: protocol.SessionArchiveCommand = .{ .archived = true };
+            try archive.key.set("scoped-late-archive");
+            try archive.session.set(late.slice());
+            try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+            repeat(&storage, repeated, change_ring.capacity - 1);
+            var expected = [_]change_ring.Id{ creator.slice()[0..change_ring.id_bytes].*, late.slice()[0..change_ring.id_bytes].* };
+            std.mem.sort(change_ring.Id, &expected, {}, testingIdLess);
+            try check(&storage, &tmp, request, &expected);
+        }
+
+        fn repeat(storage: *Store, id: change_ring.Id, count: usize) void {
+            var touched: change_ring.Touched = .{};
+            touched.touch(&id);
+            const changes = storage.lockChanges();
+            defer storage.unlockChanges();
+            for (0..count) |_| changes.record(storage.commitGeneration(), &touched, null);
+        }
+
+        fn check(storage: *Store, tmp: *std.testing.TmpDir, request: protocol.ListSessions, expected: []const change_ring.Id) !void {
+            const page = try TestingListing.read(storage, tmp, request);
+            try std.testing.expectEqual(protocol.ListDelta.changed, page.delta);
+            try page.expectReferences(expected);
+            try std.testing.expect(page.next == null);
+            const entry = try store_core.enterFixture(storage.testingLane(), .none);
+            defer entry.release();
+            const Counter = struct {
+                reader: reads_domain.ReadAccess,
+                reads: usize = 0,
+
+                pub fn readEach(self: *@This(), comptime S: type, args: S.Args, limit: u64, visitor: anytype) void {
+                    self.reads += 1;
+                    self.reader.readEach(S, args, limit, visitor);
+                }
+            };
+            var counter: Counter = .{ .reader = .open(&entry) };
+            defer counter.reader.deinit();
+            var scratch: session_list_read_domain.Scratch = .{};
+            var read: session_list_read_domain.Reading = .{ .request = &request, .scratch = &scratch };
+            defer read.deinit();
+            var ran: ?session_list_read_domain.Reading.Stage = null;
+            var statements: usize = 0;
+            while (try read.step(&counter, storage, ran)) |stage| {
+                if (stage == .candidates) statements += counter.reads;
+                counter.reads = 0;
+                try counter.reader.run();
+                ran = stage;
+            }
+            try std.testing.expectEqual(1, statements);
         }
     }.run);
 }

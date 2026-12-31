@@ -501,7 +501,14 @@ pub const Reading = struct {
         const candidates = &self.candidates;
         try candidates.ids.ensureTotalCapacity(std.heap.c_allocator, delta_limit + 1);
         if (self.request.workspace != null) {
-            self.seeds = copied;
+            std.mem.sortUnstable(Id, copied, {}, ChangedCandidates.less);
+            var unique: usize = 1;
+            for (copied[1..]) |seed| {
+                if (std.mem.eql(u8, &copied[unique - 1], &seed)) continue;
+                copied[unique] = seed;
+                unique += 1;
+            }
+            self.seeds = copied[0..unique];
             return try self.queueAncestors(a);
         }
         var count: usize = 0;
