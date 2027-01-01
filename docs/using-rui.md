@@ -141,6 +141,8 @@ Replace `/work/api` in this request with your project directory.
 The model first calls `shell` with `{"operation":"open","directory":"/work/api"}`.
 It waits for the shell ID and uses that ID for `run`.
 Opening a shell or changing its directory with `configure` can return `AGENTS.md` guidance.
+Rui checks the files from the repository root to the chosen directory, even after the reply fills up.
+The reply includes whole guidance entries in that order, stopping before the first one that would exceed 256 KiB.
 If there is no `AGENTS.md` entry, setup continues.
 If Rui cannot read the file, including when a symlink points to a missing target, setup fails and an existing shell keeps its previous directory.
 Rui does not scan commands for paths or fetch guidance when you send a Message.

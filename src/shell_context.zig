@@ -791,20 +791,33 @@ test "explicit shell teardown stops the active child and invalidates its queued 
     try std.testing.expectError(error.ShellLost, fixture.owner.ready(pending));
 }
 
-test "explicit shell guidance stops at the aggregate byte budget" {
+test "explicit shell limits the guidance reply but still checks the destination before changing directory" {
     var fixture: ShellFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const io = std.testing.io;
     const arena = fixture.memory.allocator();
+    const shell = try fixture.open("alpha");
     const body = try arena.alloc(u8, agents_md.max_file_bytes);
     @memset(body, 'x');
     try fixture.tmp.dir.createDirPath(io, "a/b/c/d");
-    for ([_][]const u8{ "", "a/", "a/b/", "a/b/c/", "a/b/c/d/" }) |prefix| {
+    for ([_][]const u8{ "", "a/", "a/b/", "a/b/c/" }) |prefix| {
         const name = try std.mem.concat(arena, u8, &.{ prefix, "AGENTS.md" });
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = name, .data = body });
     }
-    const shell = try fixture.open("a/b/c/d");
-    try std.testing.expect(shell.guidance.len > body.len);
-    try std.testing.expect(shell.guidance.len <= guidance_bytes);
+    const destination = try fixture.path("a/b/c/d");
+    const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = destination } };
+    const leaf = "a/b/c/d/AGENTS.md";
+    try fixture.tmp.dir.symLink(io, "missing", leaf, .{});
+    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(try fixture.accept(configure), arena));
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
+
+    try fixture.tmp.dir.deleteFile(io, leaf);
+    const moved = try fixture.owner.setupForTesting(try fixture.accept(configure), arena);
+    try std.testing.expect(moved.guidance.len > 3 * body.len);
+    try std.testing.expect(moved.guidance.len <= guidance_bytes);
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", destination);
+
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = "shorter than the space left" });
+    try std.testing.expectEqualStrings(moved.guidance, (try fixture.open("a/b/c/d")).guidance);
 }

@@ -22,13 +22,19 @@ pub fn guidance(arena: Allocator, io: std.Io, directory: []const u8, limit: usiz
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     var result: std.ArrayList(u8) = .empty;
+    var remaining = limit;
     var current = root;
-    while (result.items.len < limit) {
+    while (true) {
         if (try readGoverning(scratch.allocator(), io, current)) |loaded| {
-            const text = try render(scratch.allocator(), loaded);
-            if (text.len >= limit - result.items.len) break;
-            try result.appendSlice(arena, text);
-            try result.append(arena, '\n');
+            if (remaining != 0) {
+                const text = try render(scratch.allocator(), loaded);
+                const bytes = text.len + 1;
+                if (bytes <= remaining) {
+                    try result.appendSlice(arena, text);
+                    try result.append(arena, '\n');
+                }
+                remaining -|= bytes;
+            }
         }
         if (current.len == directory.len) break;
         if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
@@ -328,6 +334,12 @@ test "agents md guidance charges complete files including their final newline" {
     try writeFixture(tmp.dir, "sub/AGENTS.md", "edited");
     const edited = try expectedFile(arena, sub, "edited");
     try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ first, edited }), try guidance(arena, io, sub, both.len));
+
+    try tmp.dir.deleteFile(io, "sub/AGENTS.md");
+    try tmp.dir.symLink(io, "missing", "sub/AGENTS.md", .{});
+    for ([_]usize{ 0, first.len - 1, first.len }) |limit| {
+        try std.testing.expectError(error.FileNotFound, guidance(arena, io, sub, limit));
+    }
 }
 
 test "agents md lookup failures are not missing files" {
