@@ -195,7 +195,7 @@ func (m *Machine) agentsAt() []AgentAt {
 		case a.streaming != nil:
 			s.InFlight, s.At = true, a.streaming.sentNs+a.rows[a.next-1].FinishNs
 		case a.owedTool != nil:
-			s.At = a.owedTool.argsAt + a.owedTool.sleepNs
+			s.At = a.owedTool.argsAt + a.owedTool.action.SleepNs
 		}
 		at = append(at, s)
 	}

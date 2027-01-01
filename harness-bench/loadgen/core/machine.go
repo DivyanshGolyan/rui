@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -159,6 +160,7 @@ type agent struct {
 	lastID     string
 	lastCall   int
 
+	shellID         string
 	toolResponseIDs []string
 	owedTool        *reply
 
@@ -173,11 +175,8 @@ type reply struct {
 	agent    int
 	turn     int
 	call     int
-	isTool   bool
+	action   *Action
 	tool     Tool
-	kind     string
-	proof    string
-	sleepNs  int64
 	sentNs   int64
 	argsSeen bool
 	argsAt   int64
@@ -444,7 +443,7 @@ func (m *Machine) onSettled(e Settled) {
 		wrong = "which is not in progress"
 	case a.settled:
 		wrong = "twice"
-	case !a.answered && (a.streaming == nil || a.streaming.isTool):
+	case !a.answered && (a.streaming == nil || a.streaming.action != nil):
 		wrong = "before the model's final answer"
 	default:
 		a.settled, a.settledNs = true, e.Now
@@ -489,6 +488,8 @@ func (m *Machine) onRequest(e Request) {
 	m.startReply(i, e.Now)
 }
 
+var shellIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 func (m *Machine) onFollowUp(i int, e Request) {
 	a := &m.agents[i]
 	r := a.owedTool
@@ -505,21 +506,32 @@ func (m *Machine) onFollowUp(i int, e Request) {
 	}
 	proof := "unproven"
 	output := res[len(res)-1].Output
+	if r.action.Kind == "shell_open" {
+		var opened struct{ ID, Directory string }
+		var directory string
+		if json.Unmarshal([]byte(output), &opened) != nil || !shellIDPattern.MatchString(opened.ID) ||
+			decodeField(r.action.Fields, "agent_dir", &directory) != nil || opened.Directory != directory {
+			m.failAgent(i, "request", "shell open did not return an ID for the requested directory")
+			return
+		}
+		a.shellID = opened.ID
+		proof = "verified"
+	}
 	if r.tool.ResultContains != "" {
 		if !strings.Contains(output, r.tool.ResultContains) {
-			m.failProof(i, r.kind, r.tool.ResultContains, output)
+			m.failProof(i, r.action.Kind, r.tool.ResultContains, output)
 			return
 		}
 		proof = "verified"
 	}
-	if r.proof != "" {
-		if !holds(output, r.proof) {
-			m.failProof(i, r.kind, r.proof, output)
+	if r.action.Proof != "" {
+		if !holds(output, r.action.Proof) {
+			m.failProof(i, r.action.Kind, r.action.Proof, output)
 			return
 		}
 		proof = "verified"
 	}
-	if e.Now < r.argsAt+r.sleepNs {
+	if e.Now < r.argsAt+r.action.SleepNs {
 		m.failAgent(i, "request", "tool result too early")
 		return
 	}
@@ -591,12 +603,12 @@ func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 			m.failAgent(i, "internal", fmt.Sprintf("internal: no profile tool for kind %q", s.Action.Kind))
 			return
 		}
-		args, err := tool.Render(s.Action)
+		args, err := tool.Render(s.Action, a.shellID)
 		if err != nil {
 			m.failAgent(i, "internal", "internal: "+err.Error())
 			return
 		}
-		r.isTool, r.tool, r.kind, r.sleepNs, r.proof = true, tool, s.Action.Kind, s.Action.SleepNs, s.Action.Proof
+		r.action, r.tool = s.Action, tool
 		eff.ToolName, eff.Arguments = tool.Name, args
 		a.owedTool = r
 		a.toolResponseIDs = append(a.toolResponseIDs, r.id)
@@ -624,7 +636,7 @@ func (m *Machine) onArgsWriting(e ArgsWriting) {
 		m.failNone("internal", "internal: arguments for unknown response "+e.ResponseID)
 		return
 	}
-	if !r.isTool || r.argsSeen {
+	if r.action == nil || r.argsSeen {
 		m.failReply(r, "internal", "internal: arguments written for "+e.ResponseID+" out of turn")
 		return
 	}
@@ -644,14 +656,14 @@ func (m *Machine) onSent(e Sent) {
 	if a.streaming == r {
 		a.streaming = nil
 	}
-	if r.isTool {
+	if r.action != nil {
 		if !r.argsSeen {
 			m.failReply(r, "internal", "internal: tool reply sent before its arguments")
 			return
 		}
 		if a.owedTool == r {
 			if !a.history {
-				a.toolResultDeadline = m.startWait(e.Now + r.sleepNs)
+				a.toolResultDeadline = m.startWait(e.Now + r.action.SleepNs)
 			}
 			m.setState(r.agent, stResultDue, e.Now)
 		}
