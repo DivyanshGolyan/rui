@@ -331,7 +331,6 @@ pub const Read = struct {
         copied: bool = false,
         status_read: bool = false,
         inspection: reading.Inspection = .other,
-        reloads_skills: bool = false,
         quiescing: bool = false,
         inspection_queued: bool = false,
     };
@@ -355,7 +354,6 @@ pub const Read = struct {
             .status_read = result.status_read,
             .reveal = read.purpose == .reveal,
             .inspection = result.inspection,
-            .reloads_skills = result.reloads_skills,
             .quiescing = result.quiescing,
             .inspection_queued = result.inspection_queued,
         };
@@ -391,7 +389,7 @@ pub const Read = struct {
                 decision.applied = result.application.plan(plan.end, facts.phase, self.diagnostic.owing() != null);
             },
         }
-        if ((plan.then == .show and plan.then.show.shows == .staged) or decision.reveal == .install) {
+        if ((plan.then == .show and plan.then.show == .staged) or decision.reveal == .install) {
             self.installing = .{ .ticket = read.origin.ticket, .stage = if (watch.page == null) .snapshot else .placement };
         } else if (facts.watch_valid and decision.applied == .unavailable and decision.applied.unavailable.fill) {
             self.installing = .{ .ticket = read.origin.ticket, .stage = .failed };

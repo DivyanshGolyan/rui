@@ -3743,9 +3743,6 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
                 stderr.diagnostic("rui: result: {s}\n", .{@tagName(caller_error.of(err))});
             };
         },
-        .@"reload-skills" => {
-            _ = try liveConfigure(init, requests_context, live, &.{"--reload-skills"}, "Usage: /reload-skills\n", observed);
-        },
         .@"reload-tools" => try reloadToolsNotice(init, requests_context, destination),
         .effort, .rename => {
             const typed_usage = liveUsage(command.name);
@@ -3978,6 +3975,7 @@ test "/effort and /rename decode to typed configuration arguments" {
     const cases = [_]struct { text: []const u8, option: []const u8, value: []const u8 }{
         .{ .text = "/rename \"lane four\"", .option = "label", .value = "lane four" },
         .{ .text = "/rename lane four", .option = "label", .value = "lane four" },
+        .{ .text = "/rename lane --reload-skills", .option = "label", .value = "lane --reload-skills" },
         .{ .text = "/effort high", .option = "reasoning-effort", .value = "high" },
         .{ .text = "/effort \"high\"", .option = "reasoning-effort", .value = "high" },
     };
@@ -3999,6 +3997,47 @@ test "/effort and /rename decode to typed configuration arguments" {
         var arguments: [live_capacity][]const u8 = undefined;
         try std.testing.expectError(error.InvalidInteractiveArguments, liveArguments(command.name, line[text.len - command.argument.len .. text.len], &arguments));
         try std.testing.expect(std.mem.indexOf(u8, liveUsage(command.name), text[0..7]) != null);
+    }
+}
+
+test "/effort refuses a reload or invalid level with only the typed usage" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const argv = [_][*:0]const u8{"rui"};
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &argv }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
+    const page = try tmp.dir.createFile(io, "page", .{ .read = true });
+    defer page.close(io);
+    var token: client.Cancellation = .{};
+    var origin: client.FailureOrigin = .local;
+    for ([_][]const u8{ "/effort low --reload-skills", "/effort \"\"", "/effort too-high" }) |text| {
+        var line: [64]u8 = undefined;
+        @memcpy(line[0..text.len], text);
+        var completion: configure_outcome.Completion = .{};
+        const command: session_reads.CommandRun = .{
+            .command = sessionCommand,
+            .configure = sessionConfigure,
+            .slash = true,
+            .completion = &completion,
+            .init = init,
+            .requests = .{ .io = io, .cancellation = &token, .origin = &origin },
+            .store = home,
+            .session = "k7m2qx",
+            .line = line[0..text.len],
+        };
+        try command.into(page).outcome;
+        var bytes: [4096]u8 = undefined;
+        const printed = bytes[0..try page.readPositionalAll(io, &bytes, 0)];
+        try std.testing.expectEqualStrings("Rui: Usage: /effort LEVEL\n", printed);
+        try std.testing.expect(completion.outcome == .not_sent);
+        try std.testing.expect(completion.default_effort == .keep);
     }
 }
 
@@ -4044,7 +4083,6 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
     var nothing = std.heap.FixedBufferAllocator.init(&.{});
     var problem: cli_args.Refusal = undefined;
     const parsed = cli_args.live_configure.parse(arguments, nothing.allocator(), &problem) catch {
-        reportParseProblem(problem, null, "/configure", null);
         try std.Io.File.stdout().writeStreamingAll(init.io, typed_usage);
         return false;
     };

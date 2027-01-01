@@ -89,7 +89,6 @@ pub const Ended = struct {
     status_read: bool,
     reveal: bool,
     inspection: Inspection,
-    reloads_skills: bool,
     quiescing: bool,
     inspection_queued: bool,
 
@@ -113,7 +112,7 @@ pub const Settle = struct {
     pub const Then = union(enum) {
         lost,
         reveal: struct { unavailable: bool },
-        show: struct { shows: Shows, reload_skills: bool },
+        show: Shows,
     };
 };
 
@@ -168,10 +167,7 @@ pub fn settle(ended: Ended) Settle {
         else if (ended.reveal and ended.phase == .fill)
             .{ .reveal = .{ .unavailable = end.preparationFailure() } }
         else
-            .{ .show = .{
-                .shows = if (complete) shows(ended.phase, ended.inspection) else .none,
-                .reload_skills = complete and ended.phase == .inspection and ended.inspection == .command and ended.reloads_skills,
-            } },
+            .{ .show = if (complete) shows(ended.phase, ended.inspection) else .none },
     };
 }
 
@@ -245,7 +241,7 @@ test "a settled read fails with its error unless a pending inspection or Upgrade
         .{ .end = rendering, .quiescing = false, .inspection_queued = false, .fenced = true, .want = null },
     };
     for (cases) |case| {
-        const ended: Ended = .{ .end = case.end, .phase = .fill, .fenced = case.fenced, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = case.quiescing, .inspection_queued = case.inspection_queued };
+        const ended: Ended = .{ .end = case.end, .phase = .fill, .fenced = case.fenced, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .quiescing = case.quiescing, .inspection_queued = case.inspection_queued };
         try std.testing.expectEqual(case.want, settle(ended).failure);
     }
 }
@@ -294,14 +290,14 @@ test "a read loses the Host when fenced, or when it failed in the Host's transpo
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
     const ends = [_]departure.ReadEnd{ .complete, .absent, cancelled, failed };
     for (ends) |end| for ([_]bool{ false, true }) |fenced| for ([_]bool{ false, true }) |transport_failed| for ([_]bool{ false, true }) |host_linked| for ([_]bool{ false, true }) |quiescing| for ([_]bool{ false, true }) |inspection_queued| {
-        const ended: Ended = .{ .end = end, .phase = .activity, .fenced = fenced, .transport_failed = transport_failed, .host_linked = host_linked, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = quiescing, .inspection_queued = inspection_queued };
+        const ended: Ended = .{ .end = end, .phase = .activity, .fenced = fenced, .transport_failed = transport_failed, .host_linked = host_linked, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .quiescing = quiescing, .inspection_queued = inspection_queued };
         const lost = host_linked and (fenced or (transport_failed and std.meta.activeTag(end) == .failed));
         const plan = settle(ended);
         try std.testing.expectEqual(lost, plan.lose_host);
         try std.testing.expectEqual(lost, plan.then == .lost);
         try std.testing.expectEqual(if (lost) null else end.failure(settleMode(quiescing, inspection_queued)), plan.failure);
     };
-    const cancelled_on_host: Ended = .{ .end = cancelled, .phase = .activity, .fenced = false, .transport_failed = true, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
+    const cancelled_on_host: Ended = .{ .end = cancelled, .phase = .activity, .fenced = false, .transport_failed = true, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .quiescing = false, .inspection_queued = false };
     try std.testing.expectEqual(@as(?anyerror, error.Cancelled), settle(cancelled_on_host).failure);
     try std.testing.expect(!settle(cancelled_on_host).lose_host);
 }
@@ -309,35 +305,33 @@ test "a read loses the Host when fenced, or when it failed in the Host's transpo
 test "a settled read loses the Host, routes the panel, opens, reveals or shows by what it knew when it ended" {
     const failed: departure.ReadEnd = .{ .failed = .{ .err = error.ConnectionResetByPeer, .progress = .{ .phase = .fill, .rendering = false } } };
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
-    const base: Ended = .{ .end = .complete, .phase = .activity, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
+    const base: Ended = .{ .end = .complete, .phase = .activity, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .quiescing = false, .inspection_queued = false };
     const Case = struct { name: []const u8, ended: Ended, want: Settle };
-    const shown = Settle{ .end = .complete, .retry = false, .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .failure = null, .then = Settle.Then{ .show = .{ .shows = .staged, .reload_skills = false } } };
+    const shown = Settle{ .end = .complete, .retry = false, .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .failure = null, .then = Settle.Then{ .show = .staged } };
     const cases = [_]Case{
         .{ .name = "a completed scan shows its rows", .ended = base, .want = shown },
         .{ .name = "a lost Host ends the settle", .ended = with(base, .{ .end = failed, .fenced = true }), .want = with(shown, .{ .lose_host = true, .then = @as(Settle.Then, .lost) }) },
         .{ .name = "a lost Host still settles an open", .ended = with(base, .{ .end = failed, .phase = .tool, .fenced = true }), .want = with(shown, .{ .lose_host = true, .settle_open = true, .then = @as(Settle.Then, .lost) }) },
         .{ .name = "a lost recall gives up its step", .ended = with(base, .{ .end = cancelled, .phase = .recall, .fenced = true }), .want = with(shown, .{ .lose_host = true, .abandon_recall = true, .then = @as(Settle.Then, .lost) }) },
-        .{ .name = "a failed scan with no Host lost shows nothing", .ended = with(base, .{ .end = failed }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
-        .{ .name = "a failed status read captures the failure", .ended = with(base, .{ .end = failed, .phase = .permission, .status_read = true }), .want = with(shown, .{ .capture_failed = true, .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
-        .{ .name = "a cancelled status read captures nothing", .ended = with(base, .{ .end = cancelled, .status_read = true }), .want = with(shown, .{ .failure = @as(?anyerror, error.Cancelled), .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
-        .{ .name = "a completed recall fills the draft", .ended = with(base, .{ .phase = .recall }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .recalled, .reload_skills = false } } }) },
-        .{ .name = "a completed tool opens its output", .ended = with(base, .{ .phase = .tool }), .want = with(shown, .{ .settle_open = true, .then = Settle.Then{ .show = .{ .shows = .tool, .reload_skills = false } } }) },
-        .{ .name = "a completed hint shows nothing", .ended = with(base, .{ .phase = .hint }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
+        .{ .name = "a failed scan with no Host lost shows nothing", .ended = with(base, .{ .end = failed }), .want = with(shown, .{ .then = Settle.Then{ .show = .none } }) },
+        .{ .name = "a failed status read captures the failure", .ended = with(base, .{ .end = failed, .phase = .permission, .status_read = true }), .want = with(shown, .{ .capture_failed = true, .then = Settle.Then{ .show = .none } }) },
+        .{ .name = "a cancelled status read captures nothing", .ended = with(base, .{ .end = cancelled, .status_read = true }), .want = with(shown, .{ .failure = @as(?anyerror, error.Cancelled), .then = Settle.Then{ .show = .none } }) },
+        .{ .name = "a completed recall fills the draft", .ended = with(base, .{ .phase = .recall }), .want = with(shown, .{ .then = Settle.Then{ .show = .recalled } }) },
+        .{ .name = "a completed tool opens its output", .ended = with(base, .{ .phase = .tool }), .want = with(shown, .{ .settle_open = true, .then = Settle.Then{ .show = .tool } }) },
+        .{ .name = "a completed hint shows nothing", .ended = with(base, .{ .phase = .hint }), .want = with(shown, .{ .then = Settle.Then{ .show = .none } }) },
         .{ .name = "a revealed fill stages it", .ended = with(base, .{ .phase = .fill, .reveal = true }), .want = with(shown, .{ .then = Settle.Then{ .reveal = .{ .unavailable = false } } }) },
         .{ .name = "a reveal that failed preparing is unavailable", .ended = with(base, .{ .end = failed, .phase = .fill, .reveal = true }), .want = with(shown, .{ .then = Settle.Then{ .reveal = .{ .unavailable = true } } }) },
         .{ .name = "a reveal outside a fill is an ordinary read", .ended = with(base, .{ .reveal = true }), .want = shown },
-        .{ .name = "a configure inspection saves", .ended = with(base, .{ .phase = .inspection, .save = .configure, .configure_job = true, .inspection = .command }), .want = with(shown, .{ .panel = @as(Settle.Panel, .configure), .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
+        .{ .name = "a configure inspection saves", .ended = with(base, .{ .phase = .inspection, .save = .configure, .configure_job = true, .inspection = .command }), .want = with(shown, .{ .panel = @as(Settle.Panel, .configure), .then = Settle.Then{ .show = .page } }) },
         .{ .name = "a configure wait outside an inspection does nothing", .ended = with(base, .{ .save = .configure, .configure_job = true }), .want = shown },
-        .{ .name = "a configure wait for another job's inspection does nothing", .ended = with(base, .{ .phase = .inspection, .save = .configure, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
-        .{ .name = "a save in another state does nothing", .ended = with(base, .{ .phase = .inspection, .save = .saved, .configure_job = true, .copied = true, .inspection = .copy }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .copy, .reload_skills = false } } }) },
-        .{ .name = "a copy to the clipboard is saved", .ended = with(base, .{ .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = true }, .then = Settle.Then{ .show = .{ .shows = .copy, .reload_skills = false } } }) },
+        .{ .name = "a configure wait for another job's inspection does nothing", .ended = with(base, .{ .phase = .inspection, .save = .configure, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .page } }) },
+        .{ .name = "a save in another state does nothing", .ended = with(base, .{ .phase = .inspection, .save = .saved, .configure_job = true, .copied = true, .inspection = .copy }), .want = with(shown, .{ .then = Settle.Then{ .show = .copy } }) },
+        .{ .name = "a copy to the clipboard is saved", .ended = with(base, .{ .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = true }, .then = Settle.Then{ .show = .copy } }) },
         .{ .name = "a copy outside an inspection does nothing", .ended = with(base, .{ .save = .copy, .copied = true, .inspection = .copy }), .want = shown },
-        .{ .name = "a copy that failed is not saved", .ended = with(base, .{ .end = failed, .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = false }, .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
-        .{ .name = "a command's page shows", .ended = with(base, .{ .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
-        .{ .name = "a /reload-skills page drops the chat's skills", .ended = with(base, .{ .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = true } } }) },
-        .{ .name = "a /reload-skills that failed drops nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command, .reloads_skills = true }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
-        .{ .name = "a command that failed shows nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .none, .reload_skills = false } } }) },
-        .{ .name = "another inspection is not a command", .ended = with(base, .{ .phase = .inspection, .inspection = .other }), .want = with(shown, .{ .then = Settle.Then{ .show = .{ .shows = .page, .reload_skills = false } } }) },
+        .{ .name = "a copy that failed is not saved", .ended = with(base, .{ .end = failed, .phase = .inspection, .save = .copy, .copied = true, .inspection = .copy }), .want = with(shown, .{ .panel = Settle.Panel{ .copied = false }, .then = Settle.Then{ .show = .none } }) },
+        .{ .name = "a command's page shows", .ended = with(base, .{ .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .page } }) },
+        .{ .name = "a command that failed shows nothing", .ended = with(base, .{ .end = failed, .phase = .inspection, .inspection = .command }), .want = with(shown, .{ .then = Settle.Then{ .show = .none } }) },
+        .{ .name = "another inspection is not a command", .ended = with(base, .{ .phase = .inspection, .inspection = .other }), .want = with(shown, .{ .then = Settle.Then{ .show = .page } }) },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
@@ -351,7 +345,7 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
 }
 
 test "stale watched feed reads settle without showing and retry only while staying with the Host" {
-    const base: Ended = .{ .end = .complete, .phase = .activity, .watch_valid = false, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
+    const base: Ended = .{ .end = .complete, .phase = .activity, .watch_valid = false, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .quiescing = false, .inspection_queued = false };
     for ([_]bool{ false, true }) |reveal| for ([_]bool{ false, true }) |fenced| for ([_]bool{ false, true }) |quiescing| for ([_]bool{ false, true }) |inspection_queued| {
         const ended = with(base, .{ .phase = if (reveal) ReadPhase.fill else ReadPhase.activity, .reveal = reveal, .fenced = fenced, .quiescing = quiescing, .inspection_queued = inspection_queued });
         const plan = settle(ended);
@@ -366,7 +360,7 @@ test "stale watched feed reads settle without showing and retry only while stayi
             try std.testing.expect(!plan.then.reveal.unavailable);
         } else {
             try std.testing.expect(plan.then == .show);
-            try std.testing.expect(plan.then.show.shows == .none);
+            try std.testing.expect(plan.then.show == .none);
         }
     };
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .activity, .rendering = false } };

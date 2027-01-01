@@ -20,6 +20,8 @@ The `draft-chat-skill-suggestions` frame shows workspace skill completion before
 
 The `draft-image-skill-menu` and `draft-image-skill-completed` frames show the pasted image before and after taking a suggestion. The `chat-draft-image-after-command` frame shows the attachment after `/copy code` runs.
 
+In `misused-command`, check that `/reload-skills` with or without an argument shows a retirement notice and sends no request. `appcmds-agent-commands` loads a skill with the retired name. Only `/review` should appear beside the built-in commands.
+
 ## Gotchas
 
 Overview ignores printable input. `/help`, `/exit`, `/login` and `/upgrade` are unknown commands; use **Keys**, Ctrl-C, **Settings › Connections › Add connection** and **Version** instead. Hidden `/discard` and `/recover` reserve their names even when skills have similar names. A pasted unknown leading name can be message text, so it does not prove that a typed unknown command runs.
