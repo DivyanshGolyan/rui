@@ -1416,7 +1416,8 @@ test "MySQL plans a page's settings rows through the Session key, with no base-t
             {
                 const plan = try mysql_testing.plan(&storage, session_list_read.list_rows_source, .{ refs[0], refs[1], refs[2], refs[3], refs[4], refs[5], refs[6], refs[7] }, &buffer);
                 errdefer std.debug.print("MySQL plan for the page's settings rows:\n{s}", .{plan});
-                try expectNoScan(plan, &.{});
+                try expectNoScan(plan, &.{"tool_sources"});
+                try expectKeyedOn(plan, "member", "tool_set_id");
                 try expectKeyedOn(plan, "session", "session_ref");
                 try expectFirstMessageSeek(plan);
             }

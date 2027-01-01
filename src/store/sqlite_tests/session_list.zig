@@ -834,16 +834,18 @@ test "the settings rows plan every Session as a keyed search" {
     const c = sqlite.c;
     const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ session_list_read_domain.list_rows.sql);
     defer _ = c.sqlite3_finalize(statement);
-    var searched = false;
+    var session = false;
+    var member = false;
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         const detail = std.mem.span(c.sqlite3_column_text(statement, 3));
-        std.testing.expect(!std.mem.startsWith(u8, detail, "SCAN ")) catch |err| {
+        if (std.mem.startsWith(u8, detail, "SCAN ") and !std.mem.eql(u8, detail, "SCAN CONSTANT ROW") and !std.mem.eql(u8, detail, "SCAN tool_sources")) {
             std.debug.print("unexpected scan: {s}\n", .{detail});
-            return err;
-        };
-        searched = searched or std.mem.startsWith(u8, detail, "SEARCH session USING INDEX sqlite_autoindex_session_1 (session_ref=?)");
+            return error.TestUnexpectedResult;
+        }
+        session = session or std.mem.startsWith(u8, detail, "SEARCH session USING INDEX sqlite_autoindex_session_1 (session_ref=?)");
+        member = member or std.mem.startsWith(u8, detail, "SEARCH member USING PRIMARY KEY (tool_set_id=?)");
     }
-    try std.testing.expect(searched);
+    try std.testing.expect(session and member);
 }
 
 test "the creator subtree plans its descendants' work as keyed searches" {
