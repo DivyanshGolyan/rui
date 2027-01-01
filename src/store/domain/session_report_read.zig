@@ -820,10 +820,10 @@ fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[
     if (row.tool_owner) |owner| {
         const record: tool_defs.Record = .{ .name = tool, .owner = owner, .server = server orelse return error.CorruptStore };
         if (!record.validMetadata()) return error.CorruptStore;
-        if (owner == .rui) return .{ .name = tool, .server = null, .built_in = tool_defs.storedBuiltIn(&content_string.digest(tool)) };
-        if (tool_defs.ownerRunner(owner)) |runner| switch (runner) {
-            .app, .mcp => return .{ .name = tool, .server = if (runner == .mcp) server else null, .built_in = null },
-            else => return error.CorruptStore,
+        return switch (owner) {
+            .rui => .{ .name = tool, .server = null, .built_in = tool_defs.storedBuiltIn(&content_string.digest(tool)) },
+            .app, .mcp => .{ .name = tool, .server = if (owner == .mcp) server else null, .built_in = null },
+            .provider, .imported => error.CorruptStore,
         };
     }
     const built_in = tool_defs.storedBuiltIn(&content_string.digest(tool));
@@ -913,6 +913,37 @@ fn presentedCode(code: []const u8) error{CorruptStore}!tool_presentation.ToolPre
 }
 
 const optional = rsql.Positive.optional;
+
+test "Current reports identify frozen local and external calls without a live runner" {
+    var row: background_actions.Row = undefined;
+    row.tool_name = try .from("retired_local");
+    row.name_private = false;
+    row.tool_owner = .rui;
+    row.server = .{};
+    row.call_gone_name = null;
+    try std.testing.expectEqualStrings("retired_local", (try reportedTool(&row)).name.?);
+    row.tool_name = try .from("bash");
+    row.tool_owner = .app;
+    const app = try reportedTool(&row);
+    try std.testing.expectEqualStrings("bash", app.name.?);
+    try std.testing.expect(app.server == null and app.built_in == null);
+    row.tool_owner = .mcp;
+    try std.testing.expectError(error.CorruptStore, reportedTool(&row));
+    row.server = try .from("docs");
+    const mcp = try reportedTool(&row);
+    try std.testing.expectEqualStrings("docs", mcp.server.?);
+    try std.testing.expect(mcp.built_in == null);
+    row.server = .{};
+    for ([_]tool_defs.Owner{ .provider, .imported }) |owner| {
+        row.tool_owner = owner;
+        try std.testing.expectError(error.CorruptStore, reportedTool(&row));
+    }
+    row.tool_owner = null;
+    row.server = null;
+    try std.testing.expectEqualStrings("bash", (try reportedTool(&row)).built_in.?.name);
+    row.tool_name = try .from("retired_local");
+    try std.testing.expectError(error.CorruptStore, reportedTool(&row));
+}
 
 test "Current page separates damaged stored rows from visitor failures" {
     const Visitor = struct {
