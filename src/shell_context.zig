@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const agents_md = @import("agents_md.zig");
 const bash = @import("bash.zig");
 const environment = @import("environment.zig");
@@ -55,13 +56,13 @@ const Worker = struct {
         const worker = try owner.allocator.create(Worker);
         errdefer owner.allocator.destroy(worker);
         worker.* = .{ .memory = .init(owner.allocator), .io = owner.io, .wake = owner.wake, .path = path };
-        worker.thread = try signal_stack.spawn(.{}, read, .{ worker, id });
+        const output = if (builtin.is_test and owner.fail_reply) std.testing.failing_allocator else worker.memory.allocator();
+        worker.thread = try signal_stack.spawn(.{}, read, .{ worker, id, output });
         return worker;
     }
 
-    fn read(self: *Worker, id: Id) void {
-        const arena = self.memory.allocator();
-        self.result = Setup.prepare(id, self.path, self.io, arena, arena);
+    fn read(self: *Worker, id: Id, output: Allocator) void {
+        self.result = Setup.prepare(id, self.path, self.io, self.memory.allocator(), output);
         self.done.store(true, .release);
         if (self.wake) |wake| wake.signal();
     }
@@ -121,6 +122,7 @@ pub const Owner = struct {
     contexts: std.AutoHashMapUnmanaged(Id, Context) = .empty,
     workers: [max_setups]?*Worker = @splat(null),
     wake: ?DispatchWake.Sender = null,
+    fail_reply: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     pub fn deinit(self: *Owner) void {
         var contexts = self.contexts.valueIterator();
@@ -261,17 +263,6 @@ pub const Owner = struct {
         }
     }
 
-    pub fn setupForTesting(self: *Owner, ticket: Ticket, arena: Allocator) !Setup {
-        return self.setupInline(ticket, arena, arena);
-    }
-
-    fn setupInline(self: *Owner, ticket: Ticket, arena: Allocator, output: Allocator) !Setup {
-        const context = try self.head(ticket);
-        const work = context.queue.items[0].work;
-        if (work != .setup) return error.WrongOperation;
-        return self.publish(ticket.id, context, Setup.prepare(ticket.id, work.setup, self.io, arena, output));
-    }
-
     pub fn run(self: *Owner, ticket: Ticket, prepared: *bash.Prepared, execution: *bash.Execution, refused: *bash.ArgumentSizes, pad: *const bash.LaunchPad) !void {
         const context = try self.head(ticket);
         const entry = &context.queue.items[0];
@@ -320,12 +311,13 @@ const ShellFixture = struct {
     memory: std.heap.ArenaAllocator = .init(std.testing.allocator),
     used: std.atomic.Value(u64) = .init(0),
     tmp: std.testing.TmpDir,
+    setup_wake: DispatchWake,
     next: u64 = 1,
     pad: bash.LaunchPad,
     root: []const u8 = undefined,
 
     fn init(self: *ShellFixture) !void {
-        self.* = .{ .tmp = std.testing.tmpDir(.{}), .pad = bash.LaunchPad.init() };
+        self.* = .{ .setup_wake = try DispatchWake.init(), .tmp = std.testing.tmpDir(.{}), .pad = bash.LaunchPad.init() };
         errdefer self.deinit();
         self.root = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", self.memory.allocator());
         for ([_][]const u8{ ".git", "alpha/inner", "beta", "next" }) |name| try self.tmp.dir.createDirPath(std.testing.io, name);
@@ -333,6 +325,7 @@ const ShellFixture = struct {
 
     fn deinit(self: *ShellFixture) void {
         self.owner.deinit();
+        self.setup_wake.deinit();
         self.memory.deinit();
         self.pad.deinit();
         self.tmp.cleanup();
@@ -351,8 +344,27 @@ const ShellFixture = struct {
         return self.owner.accept(.{ .session = "k7m2qx".*, .turn_id = 1, .parent_operation_id = 2, .action_id = self.next }, operation);
     }
 
+    fn setup(self: *ShellFixture, ticket: Ticket, arena: Allocator) !Setup {
+        self.setup_wake.reset();
+        const previous = self.owner.wake;
+        self.owner.wake = self.setup_wake.sender();
+        defer self.owner.wake = previous;
+        try std.testing.expect(try self.owner.setup(ticket) == null);
+        var wait = self.setup_wake.waitUntil(DispatchWake.afterMs(10_000));
+        if (!try wait.poll()) return error.Timeout;
+        const completed = (try self.owner.setup(ticket)) orelse return error.MissingCompletion;
+        defer completed.deinit();
+        const state = try completed.result;
+        return .{
+            .id = state.id,
+            .directory = try arena.dupe(u8, state.directory),
+            .guidance = try arena.dupe(u8, state.guidance),
+            .reply = try arena.dupe(u8, state.reply),
+        };
+    }
+
     fn open(self: *ShellFixture, name: []const u8) !Setup {
-        return self.owner.setupForTesting(try self.accept(.{ .open = try self.path(name) }), self.memory.allocator());
+        return self.setup(try self.accept(.{ .open = try self.path(name) }), self.memory.allocator());
     }
 
     fn start(self: *ShellFixture, ticket: Ticket, command: []const u8, execution: *bash.Execution) !void {
@@ -430,7 +442,7 @@ test "explicit shell FIFO keeps another ID runnable across exit and owner restar
             0 => {},
             1 => {
                 const reset = try fixture.accept(.{ .configure = .{ .id = a.id, .directory = try fixture.path("alpha") } });
-                a = try fixture.owner.setupForTesting(reset, arena);
+                a = try fixture.setup(reset, arena);
                 const exit = try fixture.accept(.{ .run = a.id });
                 var exiting: bash.Execution = undefined;
                 try fixture.start(exit, "exit 7", &exiting);
@@ -456,7 +468,7 @@ test "explicit shell FIFO keeps another ID runnable across exit and owner restar
             defer pipe.close(io);
             const change = try fixture.accept(.{ .configure = .{ .id = a.id, .directory = try fixture.path("next") } });
             try std.testing.expect(!try fixture.owner.ready(change));
-            try std.testing.expectError(error.ShellQueued, fixture.owner.setupForTesting(change, arena));
+            try std.testing.expectError(error.ShellQueued, fixture.setup(change, arena));
             try fixture.run(b.id, "printf '%s' \"$PWD\"", b.directory);
             try std.testing.expectError(error.BashNotRetired, fixture.owner.retire(held));
             break :change change;
@@ -465,7 +477,7 @@ test "explicit shell FIFO keeps another ID runnable across exit and owner restar
         try std.testing.expectEqual(Resolution.succeeded, done.code);
         try std.testing.expect(std.mem.endsWith(u8, done.text(), a.directory));
         try std.testing.expect(try fixture.owner.ready(change));
-        const configured = try fixture.owner.setupForTesting(change, arena);
+        const configured = try fixture.setup(change, arena);
         try std.testing.expectEqualStrings(try fixture.path("next"), configured.directory);
         try fixture.run(a.id, "printf '%s' \"$PWD\"", configured.directory);
     }
@@ -493,7 +505,7 @@ test "explicit shell cancellation removes queued work and active Stop bypasses t
         try std.testing.expectError(error.UnknownTicket, fixture.start(skipped, "exit 1", &stale));
         try std.testing.expectError(error.ShellClosing, fixture.accept(.{ .run = shell.id }));
         try std.testing.expect((try fixture.owner.stop(cancelled)) == .cancelled);
-        try std.testing.expectError(error.UnknownTicket, fixture.owner.setupForTesting(cancelled, arena));
+        try std.testing.expectError(error.UnknownTicket, fixture.setup(cancelled, arena));
         if (code == .cancelled) {
             try std.testing.expect((try fixture.owner.stop(held)).running.attempted);
         } else {
@@ -544,7 +556,7 @@ test "explicit shell gets bounded guidance only at setup and ignores command sta
     try fixture.run(shell.id, "printf '%s' \"${PWD##*/} ${LOCAL-none} ${SENDER_ONLY-none} $PATH\"", "alpha none none " ++ bash.default_facts.system_path);
     try dir.writeFile(io, .{ .sub_path = "alpha/AGENTS.md", .data = "new-guidance" });
     const repeat = try fixture.accept(.{ .configure = .{ .id = shell.id, .directory = shell.directory } });
-    const refreshed = try fixture.owner.setupForTesting(repeat, arena);
+    const refreshed = try fixture.setup(repeat, arena);
     try std.testing.expect(std.mem.indexOf(u8, refreshed.guidance, "new-guidance") != null);
     const large = try arena.alloc(u8, agents_md.max_file_bytes + 1);
     @memset(large, 'x');
@@ -570,10 +582,10 @@ test "explicit shell rejects foreign and stale tickets and leaves its directory 
     try std.testing.expectError(error.ShellLost, fixture.owner.stop(wrong));
     wrong = change;
     wrong.binding.parent_operation_id += 1;
-    try std.testing.expectError(error.UnknownTicket, fixture.owner.setupForTesting(wrong, arena));
+    try std.testing.expectError(error.UnknownTicket, fixture.setup(wrong, arena));
     try std.testing.expectError(error.AlreadyAccepted, fixture.owner.accept(change.binding, .{ .run = shell.id }));
-    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(change, arena));
-    try std.testing.expectError(error.UnknownTicket, fixture.owner.setupForTesting(change, arena));
+    try std.testing.expectError(error.FileNotFound, fixture.setup(change, arena));
+    try std.testing.expectError(error.UnknownTicket, fixture.setup(change, arena));
     const run = try fixture.accept(.{ .run = shell.id });
     var other = try bash.testing.prepare(fixture.scratch(), run.binding.action_id + 100, "exit 1");
     defer other.cleanup() catch unreachable;
@@ -657,7 +669,7 @@ test "explicit shell serves five thousand independent Sessions and releases idle
         var binding: Binding = .{ .session = undefined, .turn_id = 1, .parent_operation_id = 2, .action_id = i };
         _ = try std.fmt.bufPrint(&binding.session, "{d:0>6}", .{i});
         ticket.* = try owner.accept(binding, .{ .open = directory });
-        const opened = try owner.setupForTesting(ticket.*, scratch.allocator());
+        const opened = try fixture.setup(ticket.*, scratch.allocator());
         try std.testing.expectEqual(ticket.id, opened.id);
         _ = scratch.reset(.retain_capacity);
     }
@@ -692,12 +704,12 @@ test "explicit shell capacity is returned on cancellation, failed open and close
     const cancelled = try fixture.accept(missing);
     for (3..max_contexts) |_| _ = try fixture.accept(missing);
     try std.testing.expectError(error.ShellLimit, fixture.open("beta"));
-    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(failing, arena));
+    try std.testing.expectError(error.FileNotFound, fixture.setup(failing, arena));
     _ = try fixture.open("beta");
     try fixture.owner.close(close);
     _ = try fixture.open("next");
     try std.testing.expect((try fixture.owner.stop(cancelled)) == .cancelled);
-    try std.testing.expectError(error.ShellLost, fixture.owner.setupForTesting(cancelled, arena));
+    try std.testing.expectError(error.ShellLost, fixture.setup(cancelled, arena));
     _ = try fixture.open("alpha");
 }
 
@@ -730,11 +742,11 @@ test "explicit shell keeps its directory on a dangling guidance link and accepts
     const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = next } };
     const arena = fixture.memory.allocator();
     try fixture.tmp.dir.symLink(io, "deleted", "next/AGENTS.md", .{});
-    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(try fixture.accept(configure), arena));
+    try std.testing.expectError(error.FileNotFound, fixture.setup(try fixture.accept(configure), arena));
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
     try std.testing.expectError(error.FileNotFound, fixture.open("next"));
     try fixture.tmp.dir.deleteFile(io, "next/AGENTS.md");
-    const moved = try fixture.owner.setupForTesting(try fixture.accept(configure), arena);
+    const moved = try fixture.setup(try fixture.accept(configure), arena);
     try std.testing.expectEqualStrings("", moved.guidance);
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", next);
 }
@@ -764,11 +776,11 @@ test "explicit shell distinguishes absent guidance from an unreadable or changin
             fixture.owner.io.vtable = &table;
             defer fixture.owner.io = std.testing.io;
             try std.testing.expectError(err, fixture.open("next"));
-            try std.testing.expectError(err, fixture.owner.setupForTesting(try fixture.accept(configure), fixture.memory.allocator()));
+            try std.testing.expectError(err, fixture.setup(try fixture.accept(configure), fixture.memory.allocator()));
         }
         try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
     }
-    const result = try fixture.owner.setupForTesting(try fixture.accept(configure), fixture.memory.allocator());
+    const result = try fixture.setup(try fixture.accept(configure), fixture.memory.allocator());
     try std.testing.expect(std.mem.indexOf(u8, result.guidance, "required") != null);
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", next);
 }
@@ -791,11 +803,11 @@ test "explicit shell limits the guidance reply but still checks the destination 
     const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = destination } };
     const leaf = "a/b/c/d/AGENTS.md";
     try fixture.tmp.dir.symLink(io, "missing", leaf, .{});
-    try std.testing.expectError(error.FileNotFound, fixture.owner.setupForTesting(try fixture.accept(configure), arena));
+    try std.testing.expectError(error.FileNotFound, fixture.setup(try fixture.accept(configure), arena));
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
 
     try fixture.tmp.dir.deleteFile(io, leaf);
-    const moved = try fixture.owner.setupForTesting(try fixture.accept(configure), arena);
+    const moved = try fixture.setup(try fixture.accept(configure), arena);
     try std.testing.expect(moved.guidance.len > 3 * body.len);
     try std.testing.expect(moved.guidance.len <= guidance_bytes);
     try fixture.run(shell.id, "printf '%s' \"$PWD\"", destination);
@@ -888,7 +900,11 @@ test "explicit shell setup retains a stoppable ticket on start failure and publi
         }
         try std.testing.expect((try owner.stop(failed)) == .cancelled);
         const ticket = try fixture.accept(op);
-        try std.testing.expectError(error.OutOfMemory, owner.setupInline(ticket, arena, std.testing.failing_allocator));
+        {
+            owner.fail_reply = true;
+            defer owner.fail_reply = false;
+            try std.testing.expectError(error.OutOfMemory, fixture.setup(ticket, arena));
+        }
         try std.testing.expectError(if (op == .open) error.ShellLost else error.UnknownTicket, owner.ready(ticket));
         try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
     }
