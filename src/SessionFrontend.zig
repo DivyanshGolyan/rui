@@ -3548,7 +3548,7 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
         .{ .text = "/copy", .list = true, .cancel_takes = true, .plain = .command, .row = .command },
         .{ .text = "/effort", .list = true, .cancel_takes = true, .plain = .command, .row = .{ .draft = "/effort " } },
         .{ .text = "/discard", .plain = .command },
-        .{ .text = "/reload-skills", .plain = .command },
+        .{ .text = "/reload-skills", .list = true, .cancel_takes = true, .plain = .command, .row = .command },
         .{ .text = "/reload-skills extra", .plain = .command },
         .{ .text = "/reload-skills-extra", .plain = .{ .message = "/reload-skills-extra" } },
         .{ .text = "/new extra", .plain = .command },
@@ -14047,8 +14047,8 @@ test "App Session palette total budget stays between input rules and reserves fe
         }
     };
     for ([_]struct { width: u16, height: u16, more: []const u8 }{
-        .{ .width = 140, .height = 40, .more = "2 more" },
-        .{ .width = 46, .height = 30, .more = "5 more" },
+        .{ .width = 140, .height = 40, .more = "3 more" },
+        .{ .width = 46, .height = 30, .more = "6 more" },
     }) |case| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
