@@ -578,13 +578,17 @@ pub const BashParser = struct {
         after_value,
         after_object,
     };
-    const StringTarget = enum { key, command, description, stdin };
-    const Field = enum { command, timeout, description, stdin };
-    const Consumed = union(enum) { taken, untaken, invalid: BashProblem };
+    const Field = enum { cmd, timeout_ms, description, stdin };
+    const Step = union(enum) {
+        taken,
+        untaken,
+        command: StringDecoder.Decoded,
+        stdin: StringDecoder.Decoded,
+        invalid: BashProblem,
+    };
 
     phase: Phase = .object_start,
-    string_target: StringTarget = .key,
-    value_target: Field = .command,
+    field: ?Field = null,
     seen: std.EnumSet(Field) = .{},
     decoder: StringDecoder = .{},
     skip: SkipValue = .{},
@@ -602,19 +606,26 @@ pub const BashParser = struct {
         var consumed: usize = 0;
         while (consumed < maximum_bytes) {
             const next = try source.peek() orelse return self.finishAtEof();
-            switch (try self.consume(next, writer, input)) {
-                .taken => {
-                    _ = try source.take();
-                    consumed += 1;
+            switch (self.consume(next)) {
+                .taken => {},
+                .untaken => continue,
+                .command => |bytes| writer.writeAll(bytes.slice()) catch |err| {
+                    if (isBashDescriptorError(err)) return .{ .invalid = .cmd_invalid };
+                    return err;
                 },
-                .untaken => {},
+                .stdin => |bytes| input.writeAll(bytes.slice()) catch |err| {
+                    if (isBashDescriptorError(err)) return .{ .invalid = .stdin_invalid };
+                    return err;
+                },
                 .invalid => |problem| return .{ .invalid = problem },
             }
+            _ = try source.take();
+            consumed += 1;
         }
         return .pending;
     }
 
-    fn consume(self: *BashParser, byte: u8, writer: anytype, input: anytype) !Consumed {
+    fn consume(self: *BashParser, byte: u8) Step {
         switch (self.phase) {
             .object_start => {
                 if (isSpace(byte)) return .taken;
@@ -625,39 +636,32 @@ pub const BashParser = struct {
                 if (isSpace(byte)) return .taken;
                 if (byte != '"') return .{ .invalid = .malformed_json };
                 self.key.len = 0;
-                self.string_target = .key;
+                self.field = null;
                 self.decoder = .{};
                 self.phase = .string;
             },
             .string => {
-                const step = self.decoder.step(byte, policyFor(self.string_target));
+                const step = self.decoder.step(byte, .{
+                    .lenient = self.field == .description,
+                    .allow_nul = self.field == .description or self.field == .stdin,
+                });
                 switch (step.out) {
                     .none => {},
-                    .bytes => |decoded| self.emitString(writer, input, decoded.slice()) catch |err| return self.emitFailure(err),
-                    .end => switch (self.string_target) {
-                        .key => {
-                            self.value_target = if (self.key.eql("cmd"))
-                                .command
-                            else if (self.key.eql("timeout_ms"))
-                                .timeout
-                            else if (self.key.eql("description"))
-                                .description
-                            else if (self.key.eql("stdin"))
-                                .stdin
-                            else
-                                return .{ .invalid = .unknown_field };
-                            self.phase = .colon;
-                        },
-                        .command => self.phase = .after_value,
-                        .stdin => {
-                            if (!self.stdin_utf8.complete()) return .{ .invalid = .stdin_invalid };
-                            self.result.stdin_present = true;
-                            self.phase = .after_value;
-                        },
-                        .description => {
-                            self.finishDescription();
-                            self.phase = .after_value;
-                        },
+                    .bytes => |decoded| if (self.emitString(decoded)) |effect| return effect,
+                    .end => if (self.field) |field| {
+                        switch (field) {
+                            .cmd => {},
+                            .description => self.finishDescription(),
+                            .stdin => {
+                                if (!self.stdin_utf8.complete()) return .{ .invalid = .stdin_invalid };
+                                self.result.stdin_present = true;
+                            },
+                            .timeout_ms => unreachable,
+                        }
+                        self.phase = .after_value;
+                    } else {
+                        self.field = std.meta.stringToEnum(Field, self.key.slice()) orelse return .{ .invalid = .unknown_field };
+                        self.phase = .colon;
                     },
                     .malformed => return .{ .invalid = .malformed_json },
                     .invalid => return .{ .invalid = self.stringProblem() },
@@ -671,51 +675,24 @@ pub const BashParser = struct {
             },
             .value_start => {
                 if (isSpace(byte)) return .taken;
-                const field = self.value_target;
+                const field = self.field.?;
                 if (self.seen.contains(field)) return .{ .invalid = .duplicate_field };
                 self.seen.insert(field);
-                switch (field) {
-                    .command => {
-                        if (byte != '"') return .{ .invalid = .cmd_invalid };
-                        self.string_target = .command;
-                        self.decoder = .{};
-                        self.phase = .string;
-                    },
-                    .description => {
-                        if (byte == '"') {
-                            self.string_target = .description;
-                            self.decoder = .{};
-                            self.phase = .string;
-                        } else if (byte == 'n') {
-                            self.null_index = 1;
-                            self.phase = .null_literal;
-                        } else {
-                            self.skip = .{};
-                            self.phase = .skip_value;
-                            return .untaken;
-                        }
-                    },
-                    .stdin => {
-                        if (byte == '"') {
-                            self.string_target = .stdin;
-                            self.decoder = .{};
-                            self.phase = .string;
-                        } else if (byte == 'n') {
-                            self.null_index = 1;
-                            self.phase = .null_literal;
-                        } else return .{ .invalid = .stdin_invalid };
-                    },
-                    .timeout => {
-                        if (byte == 'n') {
-                            self.null_index = 1;
-                            self.phase = .null_literal;
-                        } else {
-                            if (byte < '1' or byte > '9') return .{ .invalid = .timeout_invalid };
-                            self.timeout_value = byte - '0';
-                            self.phase = .timeout_digits;
-                        }
-                    },
-                }
+                if (byte == 'n' and (field == .description or field == .stdin or field == .timeout_ms)) {
+                    self.null_index = 1;
+                    self.phase = .null_literal;
+                } else if (field == .timeout_ms) {
+                    if (byte < '1' or byte > '9') return .{ .invalid = .timeout_invalid };
+                    self.timeout_value = byte - '0';
+                    self.phase = .timeout_digits;
+                } else if (byte == '"') {
+                    self.decoder = .{};
+                    self.phase = .string;
+                } else if (field == .description) {
+                    self.skip = .{};
+                    self.phase = .skip_value;
+                    return .untaken;
+                } else return .{ .invalid = self.stringProblem() };
             },
             .skip_value => switch (self.skip.feed(byte)) {
                 .inside => {},
@@ -737,16 +714,14 @@ pub const BashParser = struct {
                 if (self.timeout_value > std.math.maxInt(i64)) return .{ .invalid = .timeout_invalid };
             },
             .null_literal => {
-                if (byte != "null"[self.null_index]) return .{ .invalid = switch (self.value_target) {
+                if (byte != "null"[self.null_index]) return .{ .invalid = switch (self.field.?) {
                     .stdin => .stdin_invalid,
                     .description => .malformed_json,
-                    else => .timeout_invalid,
+                    .timeout_ms => .timeout_invalid,
+                    .cmd => unreachable,
                 } };
                 self.null_index += 1;
-                if (self.null_index == "null".len) {
-                    if (self.value_target == .timeout) self.result.timeout_ms = null;
-                    self.phase = .after_value;
-                }
+                if (self.null_index == "null".len) self.phase = .after_value;
             },
             .after_value => {
                 if (isSpace(byte)) return .taken;
@@ -761,42 +736,35 @@ pub const BashParser = struct {
         return .taken;
     }
 
-    fn policyFor(target: StringTarget) StringDecoder.Policy {
-        return switch (target) {
-            .key, .command => .{ .lenient = false, .allow_nul = false },
-            .stdin => .{ .lenient = false, .allow_nul = true },
-            .description => .{ .lenient = true, .allow_nul = true },
-        };
-    }
-
     fn finishAtEof(self: *const BashParser) BashParseProgress {
         if (self.phase != .after_object) return .{ .invalid = .malformed_json };
-        if (!self.seen.contains(.command)) return .{ .invalid = .missing_cmd };
+        if (!self.seen.contains(.cmd)) return .{ .invalid = .missing_cmd };
         return .{ .complete = self.result };
     }
 
-    fn emitFailure(self: *const BashParser, err: anyerror) !Consumed {
-        if (isBashDescriptorError(err)) return .{ .invalid = self.stringProblem() };
-        return err;
-    }
-
     fn stringProblem(self: *const BashParser) BashProblem {
-        return switch (self.string_target) {
-            .key => .unknown_field,
-            .command => .cmd_invalid,
-            .description => unreachable,
+        return switch (self.field orelse return .unknown_field) {
+            .cmd => .cmd_invalid,
             .stdin => .stdin_invalid,
+            .description, .timeout_ms => unreachable,
         };
     }
 
-    fn emitString(self: *BashParser, writer: anytype, input: anytype, bytes: []const u8) !void {
-        switch (self.string_target) {
-            .key => try emit(&self.key, null, bytes),
-            .command => try emit(null, writer, bytes),
+    fn emitString(self: *BashParser, decoded: StringDecoder.Decoded) ?Step {
+        const bytes = decoded.slice();
+        const field = self.field orelse {
+            if (self.key.len + bytes.len > self.key.bytes.len) return .{ .invalid = .unknown_field };
+            @memcpy(self.key.bytes[self.key.len..][0..bytes.len], bytes);
+            self.key.len += bytes.len;
+            return null;
+        };
+        switch (field) {
+            .cmd => return .{ .command = decoded },
             .stdin => {
-                try self.stdin_utf8.feed(bytes);
-                try input.writeAll(bytes);
+                self.stdin_utf8.feed(bytes) catch return .{ .invalid = .stdin_invalid };
+                return .{ .stdin = decoded };
             },
+            .timeout_ms => unreachable,
             .description => {
                 var rest = bytes;
                 while (rest.len != 0) {
@@ -805,7 +773,7 @@ pub const BashParser = struct {
                         const tail = incompleteTail(held);
                         if (saved_label.readWords(max_bash_description_bytes, held[0 .. held.len - tail]) != null) {
                             self.description_cut = true;
-                            return;
+                            return null;
                         }
                         var kept: [3]u8 = undefined;
                         @memcpy(kept[0..tail], held[held.len - tail ..]);
@@ -820,6 +788,7 @@ pub const BashParser = struct {
                 }
             },
         }
+        return null;
     }
 
     fn finishDescription(self: *BashParser) void {
@@ -834,15 +803,6 @@ fn isSpace(byte: u8) bool {
         ' ', '\t', '\r', '\n' => true,
         else => false,
     };
-}
-
-fn emit(destination: ?*Bounded(16), writer: anytype, bytes: []const u8) !void {
-    if (destination) |value| {
-        if (value.len + bytes.len > value.bytes.len) return error.InvalidDescriptorShape;
-        @memcpy(value.bytes[value.len .. value.len + bytes.len], bytes);
-        value.len += bytes.len;
-    }
-    if (@TypeOf(writer) != @TypeOf(null)) try writer.writeAll(bytes);
 }
 
 const replacement = "\u{fffd}";
@@ -916,6 +876,48 @@ test "MCP argument validation preserves source read failures" {
     try std.testing.expectError(error.InjectedReadFailure, checkJsonObjectArguments(&source));
 }
 
+const BashTestSource = struct {
+    bytes: []const u8,
+    position: usize = 0,
+
+    pub fn peek(self: *@This()) !?u8 {
+        return if (self.position == self.bytes.len) null else self.bytes[self.position];
+    }
+
+    pub fn take(self: *@This()) !u8 {
+        const byte = (try self.peek()) orelse return error.ShortCanonicalRead;
+        self.position += 1;
+        return byte;
+    }
+};
+
+test "Bash writer failures leave the failing byte untaken and only descriptor errors reject the field" {
+    const Writer = struct {
+        failure: anyerror,
+
+        pub fn writeAll(self: @This(), _: []const u8) !void {
+            return self.failure;
+        }
+    };
+    for ([_]struct { []const u8, BashProblem }{
+        .{ "{\"cmd\":\"x\"}", .cmd_invalid },
+        .{ "{\"stdin\":\"x\",\"cmd\":\"cat\"}", .stdin_invalid },
+    }) |case| {
+        for ([_]anyerror{ error.InvalidUtf8, error.InvalidDescriptorShape, error.WriteFailed }) |failure| {
+            var source: BashTestSource = .{ .bytes = case[0] };
+            var parser: BashParser = .{};
+            const writer: Writer = .{ .failure = failure };
+            const result = parser.advance(&source, writer, writer, case[0].len);
+            if (failure == error.WriteFailed) {
+                try std.testing.expectError(failure, result);
+            } else {
+                try std.testing.expectEqual(case[1], (try result).invalid);
+            }
+            try std.testing.expectEqual(@as(?u8, 'x'), try source.peek());
+        }
+    }
+}
+
 test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejection whether fed one byte at a time or all at once" {
     const Accepted = struct {
         command: []const u8,
@@ -927,6 +929,9 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
     const Expect = union(enum) { accepted: Accepted, rejected: BashProblem };
     const Row = struct { descriptor: []const u8, expect: Expect };
     const rows = [_]Row{
+        .{ .descriptor = "{\"cmd\":\"a\",\"c\\u006dd\":\"b\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":nul}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = "{\"cmd\":\"c\",\"description\":nul}", .expect = .{ .rejected = .malformed_json } },
         .{ .descriptor = "\n \t{ \"cmd\" :\r\n \"ls\" ,\t\"timeout_ms\" : 5 ,\"description\" : \"List\" }\r\n\t ", .expect = .{ .accepted = .{ .command = "ls", .stdin = "", .stdin_present = false, .timeout_ms = 5, .description = "List" } } },
         .{ .descriptor = "{\"stdin\":\"in\",\"timeout_ms\":null,\"description\":\"D\",\"cmd\":\"c\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "in", .stdin_present = true, .timeout_ms = null, .description = "D" } } },
         .{ .descriptor = "{\"cmd\":\"ls\",\"stdin\":null,\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "ls", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "" } } },
@@ -998,20 +1003,6 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
         .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
         .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"`x` $(y) 'z' \\\"q\\\"\\n\\u0000\\u20ac\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "`x` $(y) 'z' \"q\"\n\x00€😀", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
     };
-    const Feed = struct {
-        bytes: []const u8,
-        position: usize = 0,
-
-        pub fn peek(self: *@This()) !?u8 {
-            return if (self.position == self.bytes.len) null else self.bytes[self.position];
-        }
-
-        pub fn take(self: *@This()) !u8 {
-            const byte = (try self.peek()) orelse return error.ShortCanonicalRead;
-            self.position += 1;
-            return byte;
-        }
-    };
     const Out = struct {
         bytes: [256]u8 = undefined,
         length: usize = 0,
@@ -1029,12 +1020,16 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
     for (rows, 0..) |row, index| {
         for ([_]usize{ 1, 3, row.descriptor.len }) |budget| {
             errdefer std.debug.print("CM-83 row {d} budget {d}\n", .{ index, budget });
-            var source: Feed = .{ .bytes = row.descriptor };
+            var source: BashTestSource = .{ .bytes = row.descriptor };
             var command: Out = .{};
             var stdin: Out = .{};
             var parser: BashParser = .{};
-            var progress = try parser.advance(&source, &command, &stdin, budget);
-            while (std.meta.activeTag(progress) == .pending) progress = try parser.advance(&source, &command, &stdin, budget);
+            const progress = while (true) {
+                const start = source.position;
+                const step = try parser.advance(&source, &command, &stdin, budget);
+                if (step != .pending) break step;
+                try std.testing.expectEqual(budget, source.position - start);
+            };
             switch (row.expect) {
                 .accepted => |want| {
                     const got = switch (progress) {
