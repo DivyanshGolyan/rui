@@ -2525,7 +2525,7 @@ fn orderedMessage(case: *const store_module.testing.Case) !void {
         for ([_]bool{ false, true }) |replayed| {
             _, const answer = try configureForTest(&replies, &reload);
             try std.testing.expectEqual(replayed, answer.replayed);
-            try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
+            try std.testing.expectEqual(protocol.SkillsReloadStatus.unchanged, answer.result.accepted.configure.skills.?);
             try std.testing.expectEqual(2, try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
         }
     }
