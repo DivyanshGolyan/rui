@@ -39,7 +39,7 @@ test("TS-10 binary resolution refuses without a platform package", () => {
 	}
 });
 
-test("the packed tarballs install the importer and start a Host from the platform package", { skip, timeout: 120_000 }, () => {
+test("the packed tarballs install the importer and start a Host from the platform package", { skip, timeout: 120_000 }, (t) => {
 	const work = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pkg-")));
 	try {
 		const packs = join(work, "packs");
@@ -67,14 +67,46 @@ test("the packed tarballs install the importer and start a Host from the platfor
 		assert.equal(missing.status, 1);
 		assert.match(missing.stderr, /missing\.mjs/);
 		assert.equal(execFileSync(process.execPath, ["--input-type=module", "-e", 'import "ruicode/pi-durable"'], { cwd: app, encoding: "utf8" }), "");
+		const dir = realpathSync(mkdtempSync("/tmp/rui-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
 		writeFileSync(
 			join(app, "run.mjs"),
-			`import { readlinkSync } from "node:fs";
+			`import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readlinkSync } from "node:fs";
 import { Rui } from "ruicode";
-const rui = await Rui.connect({ store: { sqlite: { dir: ${JSON.stringify(join(work, "store"))} } }, providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: "sk-test" } } });
-const executable = process.platform === "linux" ? readlinkSync(\`/proc/\${rui.pid}/exe\`) : null;
-console.log(JSON.stringify({ executable }));
-await rui.close();
+import { SCRIPTED_MODEL, ScriptedProvider } from "ruicode/testing";
+const cli = ${JSON.stringify(join(app, "node_modules", platform as string, "bin", "rui"))};
+const store = ${JSON.stringify(join(work, "store"))};
+const dir = ${JSON.stringify(dir)};
+execFileSync(cli, ["host", "set", "--store", store, "interface.dir", dir]);
+const provider = await ScriptedProvider.start();
+let rui;
+try {
+	provider.queue({ text: "packed answer" });
+	rui = await Rui.connect({ store: { sqlite: { dir: store } }, interface: { dir }, ...provider.settings });
+	const executable = process.platform === "linux" ? readlinkSync(\`/proc/\${rui.pid}/exe\`) : null;
+	const session = await rui.sessions.create({
+		workspace: process.cwd(), connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: [],
+	}, { idempotencyKey: "create" });
+	assert.deepEqual((await rui.sessions.list()).map(row => row.id), [session.id]);
+	await session.send("hello", { idempotencyKey: "send" });
+	let ending;
+	for await (const entry of session.watch({ signal: AbortSignal.timeout(30000) })) {
+		if (entry.kind !== "turn_ended") continue;
+		ending = entry.ending;
+		break;
+	}
+	assert.equal(ending, "done");
+	assert.equal(provider.requests.length, 1);
+	assert.deepEqual(provider.requests[0].tools ?? [], []);
+	const answer = execFileSync(cli, ["request", "read-result", "--store", store, "--key", "send"], { encoding: "utf8" });
+	assert.equal(answer, "packed answer");
+	console.log(JSON.stringify({ executable }));
+} finally {
+	await rui?.close();
+	await provider.close();
+}
 `,
 		);
 		const printed = execFileSync(process.execPath, ["run.mjs"], { cwd: app, env: { PATH: "/usr/bin:/bin", HOME: work, TMPDIR: tmpdir() }, encoding: "utf8" });
