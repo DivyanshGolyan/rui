@@ -166,6 +166,18 @@ def assert_mutation_refused(dialect, store, session, wire):
     assert dialect.observe(store, command["key"]) == {"status": "absent"}
 
 
+def assert_recovery_refused(binary, store, record, original, wire):
+    saved = json.loads(original)
+    kind = saved["kind"]
+    assert saved["version"] == wire != host_process.WIRE_VERSION, saved["version"]
+    assert saved["key"] == record.stem == f"upgrade-{kind}", record
+    result = subprocess.run([binary, "request", "recover", "--store", store, "--record", record, "--kind", kind],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 4 and not result.stdout, result
+    assert "[request_wire_incompatible]" in result.stderr and "rui request inspect" in result.stderr, result
+    assert record.read_bytes() == original, record
+
+
 def assert_tool_history(report, saved, fresh):
     revision, = report["full"]["session_revisions"]
     assert revision["command_key"] == "upgrade-configure", revision
@@ -484,7 +496,7 @@ def main():
             host_released = False
             seed, ready = start_ready_process(
                 dialect.host_arguments(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
-                                       restartable=args.running_host),
+                                       restartable=args.running_host or previous != candidate),
                 required_fields={"execution": "enabled"}, isolate_settings=False,
             )
             session = dialect.configure(root, store, "upgrade-configure", "upgrade/session", "gpt-6-sol")
@@ -506,6 +518,7 @@ def main():
                 state, shown = dialect.host_status(previous_artifact, store, 5)
                 assert state == "ready" and seed.poll() is None, shown
                 previous_status = json.loads(shown)
+                originals = {path: path.read_bytes() for path in (root / "upgrade-configure.json", root / "upgrade-message.json")}
                 assert_peer_status(read_host_status(publisher, store), host_process.WIRE_VERSION, store, previous_status)
                 print(f"Leaving previous release {release_version(previous_artifact)} running: {shown}", flush=True)
                 binary, installer_output = install_candidate_release(
@@ -566,6 +579,8 @@ def main():
                     assert state == "owned_unavailable", shown
                 if previous_status["version"] != current["version"]:
                     assert_mutation_refused(dialect, store, session, previous_status["version"])
+                    for path, original in originals.items():
+                        assert_recovery_refused(binary, store, path, original, previous_status["version"])
                 commands = ()
             else:
                 commands = ((("host", "start"),) if supported
@@ -624,6 +639,8 @@ def main():
                 assert after[dialect.binding_name if field == "binding" else field] == value, (field, value, after)
             assert len(endpoint.requests) == 1, "upgrade replayed completed work"
             if args.running_host:
+                creation = dialect.observe(store, "upgrade-configure")
+                assert creation["status"] == "accepted" and creation["target"] == session, creation
                 dialect.message(root, store, "fresh-upgrade-message", session, "Check the retained endpoint.")
                 observed, answer, _ = dialect.wait_for_result_release(
                     store, "fresh-upgrade-message", session, time.monotonic() + 15)
@@ -632,6 +649,8 @@ def main():
                 report = fixture.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
                 assert_tool_history(report, before["tools"], after["tools"])
                 assert dialect.read_result(store, "upgrade-message") == expected, "new work changed the saved answer"
+                for path, original in originals.items():
+                    assert path.read_bytes() == original, path
                 print("Running-release semantics passed: providers, active capacity, Bash, pause and fresh work at the retained endpoint", flush=True)
         finally:
             stop_first = not args.running_host and attempted_restart
