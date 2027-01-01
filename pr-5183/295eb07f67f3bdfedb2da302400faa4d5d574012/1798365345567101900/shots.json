@@ -1,0 +1,132 @@
+[
+  {
+    "name": "chat",
+    "size": "140x40",
+    "files": {
+      "png": "chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "fc34b181984ab030d0a9d37708f388a9079a970ce97976551030e9f2de277382"
+  },
+  {
+    "name": "chat",
+    "size": "46x30",
+    "files": {
+      "png": "chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "2f6b24d4f73449a9a23ed4a72c139d8afe16fd00fd5e13b2a121e0aa8e2f5014"
+  },
+  {
+    "name": "message-revealed",
+    "size": "140x40",
+    "files": {
+      "png": "message-revealed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+    "cells_sha256": "77736911a8c38fbe9d8b8f544c46382680a5aac6d040401f6b4de48035c60986"
+  },
+  {
+    "name": "message-revealed",
+    "size": "46x30",
+    "files": {
+      "png": "message-revealed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+    "cells_sha256": "7e94576cb3ae7e1a57ebeb510d1593d1710439a13404a90a284b571ddeb12deb"
+  },
+  {
+    "name": "answer-revealed",
+    "size": "140x40",
+    "files": {
+      "png": "answer-revealed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
+    "cells_sha256": "2fd6f95fe15381a9b5d9a35705812a053ac4aeb6545d74bee5a571237125d8d6"
+  },
+  {
+    "name": "answer-revealed",
+    "size": "46x30",
+    "files": {
+      "png": "answer-revealed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
+    "cells_sha256": "9324975e1f4a6a575fa027d37a1f68bd2469b750a80c47601ce3a1cc53291e51"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "140x40",
+    "files": {
+      "png": "chat-scrolled@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "5a7e0590c7ff3c06fa92de90cd495563b34a50be5cd26f495dba9e9f665b8b74"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "46x30",
+    "files": {
+      "png": "chat-scrolled@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "02c10603a330e1c63418022a611c5f5525bed95336bcbb9abcdfcf06f796e292"
+  },
+  {
+    "name": "markdown",
+    "size": "140x40",
+    "files": {
+      "png": "markdown@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "12b-markdown-code-table-link",
+    "cells_sha256": "878020da3dbdf14049beb1febde0fa2b2e552bc8f71af8cf7f662419656ecfef"
+  },
+  {
+    "name": "markdown",
+    "size": "46x30",
+    "files": {
+      "png": "markdown@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "295eb07f67f3bdfedb2da302400faa4d5d574012",
+    "note": "12b-markdown-code-table-link",
+    "cells_sha256": "1eef5eeb85c144faa4423067c834b5d466543f26f0c593840f3c63bc5848f9b9"
+  }
+]

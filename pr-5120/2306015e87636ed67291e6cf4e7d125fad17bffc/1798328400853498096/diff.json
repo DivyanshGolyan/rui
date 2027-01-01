@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "sidebar-updating",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-updating",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-updating@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "b046b73ee2be91354745067064206e910b6ff056e3ab44818c1e602a38a17e82"
+      }
+    },
+    {
+      "name": "sidebar-updating",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-updating",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-updating@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "4d31a25c74918dfdaa09a0f9f6a719685c87820a71d168348f45324131979da8"
+      }
+    },
+    {
+      "name": "sidebar-failure",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-failure",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-failure@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "8664bb29279828df28f4afe6fbb191df043e1fb050b0d8dc8396825b79747f30"
+      }
+    },
+    {
+      "name": "sidebar-failure",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-failure",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-failure@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "47ac4d80bf12676fd2a508bec988e9ab39c047166daffda2106512f20c0e869c"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "140x40",
+        "files": {
+          "png": "chat-after-upgrade@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "a0ff247cfb3b1b243c47053e632113e0bc688fc21a9eb26a89080f0d6d97fe47"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "46x30",
+        "files": {
+          "png": "chat-after-upgrade@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "97354f51e506d1fe3dbbb2d1eb3894abcbf31de997442d98c3831f1b346091e5"
+      }
+    },
+    {
+      "name": "day-chat-after-upgrade",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "day-chat-after-upgrade",
+        "size": "140x40",
+        "files": {
+          "png": "day-chat-after-upgrade@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "e22168899a9e8c8184bd932b6b7658e6c1894d7dcd1390da47e100dcba61ecd0"
+      }
+    },
+    {
+      "name": "day-chat-after-upgrade",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "day-chat-after-upgrade",
+        "size": "46x30",
+        "files": {
+          "png": "day-chat-after-upgrade@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "569001ad3098f18466ce9d870eb2e2aa790f13956da44f54be43d5eb722c00b2"
+      }
+    },
+    {
+      "name": "settings-available",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-available",
+        "size": "140x40",
+        "files": {
+          "png": "settings-available@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "App settings while a newer release is offered: Version names it after the installed version",
+        "cells_sha256": "234a80f81de8e984ff4cc64e969262b957b8de924f9dd954cada1c175c9d8649"
+      }
+    },
+    {
+      "name": "settings-available",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-available",
+        "size": "46x30",
+        "files": {
+          "png": "settings-available@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2306015e87636ed67291e6cf4e7d125fad17bffc",
+        "note": "App settings while a newer release is offered: Version names it after the installed version",
+        "cells_sha256": "36e2b4e82db35bc30b2eb7466cd81e77f33db1dba8c16ded23422993c2f543b0"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

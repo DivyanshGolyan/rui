@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-failed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "140x40",
+        "files": {
+          "png": "chat-failed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2362a6faa30025aedddf586ad73d5879c974e983",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "d65a2a6d6aba63794c360a638c5f1a40616b2d1419b5c8813f923c011dad3106"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "46x30",
+        "files": {
+          "png": "chat-failed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2362a6faa30025aedddf586ad73d5879c974e983",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "900f58670763ed98f4c4a703628582c32c6af83089759af6126bd20ccad319d1"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

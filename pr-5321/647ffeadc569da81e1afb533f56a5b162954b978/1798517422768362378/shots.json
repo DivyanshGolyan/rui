@@ -1,0 +1,80 @@
+[
+  {
+    "name": "chat-queued",
+    "size": "140x40",
+    "files": {
+      "png": "chat-queued@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "647ffeadc569da81e1afb533f56a5b162954b978",
+    "note": "13d-queued-message: owns its slow Turn instead of borrowing chat-working work",
+    "cells_sha256": "87f11103abc333f495587328f413e557c04fad991eac1b86978961f21e26d6a8"
+  },
+  {
+    "name": "chat-queued",
+    "size": "46x30",
+    "files": {
+      "png": "chat-queued@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "647ffeadc569da81e1afb533f56a5b162954b978",
+    "note": "13d-queued-message: owns its slow Turn instead of borrowing chat-working work",
+    "cells_sha256": "45df166cffc3d8243b9062f0961276191663c9fb7ae9e314d3cdc54f1de8ee8b"
+  },
+  {
+    "name": "stopped",
+    "size": "140x40",
+    "files": {
+      "png": "stopped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "647ffeadc569da81e1afb533f56a5b162954b978",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "8dcf9344dfd91c2725b4c5efba57078b533e0717c91e686c83fae4bcd52d60d9"
+  },
+  {
+    "name": "stopped",
+    "size": "46x30",
+    "files": {
+      "png": "stopped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "647ffeadc569da81e1afb533f56a5b162954b978",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "9e0295545d1c7b9c00708a89cb780555f9ae46112e0fed441d7d817144380dc8"
+  },
+  {
+    "name": "approval",
+    "size": "140x40",
+    "files": {
+      "png": "approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "647ffeadc569da81e1afb533f56a5b162954b978",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "e82fd73b24f231684a5cf9c567915e24ee128295676582dbd0142f030f91ae1b"
+  },
+  {
+    "name": "approval",
+    "size": "46x30",
+    "files": {
+      "png": "approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "647ffeadc569da81e1afb533f56a5b162954b978",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "4b034f8f6e488a8792f2e3c153ddfab2eea3293774917afb6215ecb30374f059"
+  }
+]

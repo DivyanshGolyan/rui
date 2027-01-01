@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "tools-group",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tools-group",
+        "size": "140x40",
+        "files": {
+          "png": "tools-group@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e9e4300e8152055223cb037f8d256f7ce6464047",
+        "note": "A click on the running line opens its batch: every call of that batch, oldest first, above the tail row",
+        "cells_sha256": "c21d677f3bf0cc6c3dcb2345c3de92de5b365f6151d433b5f6bca9ccd225d7b9"
+      }
+    },
+    {
+      "name": "tools-group",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tools-group",
+        "size": "46x30",
+        "files": {
+          "png": "tools-group@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e9e4300e8152055223cb037f8d256f7ce6464047",
+        "note": "A click on the running line opens its batch: every call of that batch, oldest first, above the tail row",
+        "cells_sha256": "7f9cfec6f51859d2ce1c17f9afd5ba4972a95aa085ffec896a8f967a79b9b0d9"
+      }
+    },
+    {
+      "name": "tools-steps-running",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tools-steps-running",
+        "size": "140x40",
+        "files": {
+          "png": "tools-steps-running@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e9e4300e8152055223cb037f8d256f7ce6464047",
+        "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+        "cells_sha256": "1d8065e3995ee2b39d06d915c32ac4c5473ec5b97ec078b28f217218c1d58aca"
+      }
+    },
+    {
+      "name": "tools-steps-running",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tools-steps-running",
+        "size": "46x30",
+        "files": {
+          "png": "tools-steps-running@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e9e4300e8152055223cb037f8d256f7ce6464047",
+        "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+        "cells_sha256": "4b408ae4ce98be900ddfd12b9ac89ff433add26bc9d16ed2317374e838829ed6"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

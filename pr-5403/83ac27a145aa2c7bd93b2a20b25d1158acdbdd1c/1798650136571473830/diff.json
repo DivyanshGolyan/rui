@@ -1,0 +1,243 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-after-upgrade",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "140x40",
+        "files": {
+          "png": "chat-after-upgrade@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "2bab73781b6e503079c00f566a6cf5b4b86daa51a8ccc291b929c8071c449601"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "46x30",
+        "files": {
+          "png": "chat-after-upgrade@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "d8a31449f4acca7dcd94e2f4dfde2789d0af62f2cf7723a4c9adf9c24cca0c80"
+      }
+    },
+    {
+      "name": "settings-signin",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-signin",
+        "size": "140x40",
+        "files": {
+          "png": "settings-signin@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Open the Add connection chooser from Settings and inspect all four choices",
+        "cells_sha256": "aca859fd21fb83ed1a3ceb1c6514f3078cacdc40195394ddc077eda38274086b"
+      }
+    },
+    {
+      "name": "settings-signin",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-signin",
+        "size": "46x30",
+        "files": {
+          "png": "settings-signin@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Open the Add connection chooser from Settings and inspect all four choices",
+        "cells_sha256": "171340030a851524cace1691eca5e5125233ff8ed4b588302d6bee8966f5765d"
+      }
+    },
+    {
+      "name": "settings-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-model",
+        "size": "140x40",
+        "files": {
+          "png": "settings-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Open Settings from the overview, move to Model, and open the shared choice",
+        "cells_sha256": "f15b02b53f9c3412a2fe2a2e9f5c2d88efaaea01eb8ee61ed0920d6a5ad64460"
+      }
+    },
+    {
+      "name": "settings-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-model",
+        "size": "46x30",
+        "files": {
+          "png": "settings-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Open Settings from the overview, move to Model, and open the shared choice",
+        "cells_sha256": "99f5a716d9c6bc8f984efd8a61d54f0018a997a414d3d719d9aaaceb94123388"
+      }
+    },
+    {
+      "name": "search-lands-message",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-message",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-message@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Opening a message match highlights the matching reply with the composer focused.",
+        "cells_sha256": "3b34731b1df95fa305b11ca34af3200e33e05ea8161bf57e0e12e9e7158520ec"
+      }
+    },
+    {
+      "name": "chat-draft-kept",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-kept",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-kept@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "chat draft and caret kept after Esc and reopening",
+        "cells_sha256": "371985af867e1449fbd9c9b6d0ea6d9ee05b6fff617bcb724355710017a1b6db"
+      }
+    },
+    {
+      "name": "chat-draft-kept",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-kept",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-kept@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "chat draft and caret kept after Esc and reopening",
+        "cells_sha256": "377d5672d879d6048d7ebce0be2f1467d0fc57a759b006b9346104492aa79a35"
+      }
+    },
+    {
+      "name": "exit",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "exit",
+        "size": "46x30",
+        "files": {
+          "png": "exit@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "81-exit: quiescent main-screen diagnostic after Rui exits",
+        "cells_sha256": "f445fda8b52cd556e9399d58fc96b904e05d3a2741c39f81442e867d9a7f0247"
+      }
+    },
+    {
+      "name": "exit",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "exit",
+        "size": "140x40",
+        "files": {
+          "png": "exit@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "81-exit: quiescent main-screen diagnostic after Rui exits",
+        "cells_sha256": "6eca7b11309ac7f631d02797a5ca004221235f3601c88de38d28f817055af666"
+      }
+    },
+    {
+      "name": "focus-browse-wide",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-browse-wide",
+        "size": "140x40",
+        "files": {
+          "png": "focus-browse-wide@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
+        "cells_sha256": "9627f052c1cf4345668d7033e864a3e3d65caf9a201f5d81cae507b7902a6df0"
+      }
+    },
+    {
+      "name": "focus-browse-narrow",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "focus-browse-narrow",
+        "size": "46x30",
+        "files": {
+          "png": "focus-browse-narrow@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "83ac27a145aa2c7bd93b2a20b25d1158acdbdd1c",
+        "note": "Narrow Down selects only: the chat feed stays closed until explicit activation.",
+        "cells_sha256": "81d2e409893b1b70a775527fe95ae2b72388694fd125f3e2d935fa97f4d96b25"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

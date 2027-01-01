@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "draft-chat-skill-suggestions",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "draft-chat-skill-suggestions",
+        "size": "140x40",
+        "files": {
+          "png": "draft-chat-skill-suggestions@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "A new chat lists workspace skills before the first message",
+        "cells_sha256": "b674963fe16355bb991f8b9f667c71332a65d0c025f763d756653f7ed31d2294"
+      }
+    },
+    {
+      "name": "draft-chat-skill-suggestions",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "draft-chat-skill-suggestions",
+        "size": "46x30",
+        "files": {
+          "png": "draft-chat-skill-suggestions@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "A new chat lists workspace skills before the first message",
+        "cells_sha256": "1f7a6b348e994f0f801987231bb9122463a2c270c12ae16ab4ea4b044aaf7828"
+      }
+    },
+    {
+      "name": "slash",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slash",
+        "size": "140x40",
+        "files": {
+          "png": "slash@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
+        "cells_sha256": "f3f286369cd22254497f0015e9b6473f22c30f52f2aab9d165db4203a9a73721"
+      }
+    },
+    {
+      "name": "slash",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slash",
+        "size": "46x30",
+        "files": {
+          "png": "slash@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
+        "cells_sha256": "d177cea692fc3c3ecb4e4266db6b8a43f3d7c0833fc3e45c7400a9081cc9d58f"
+      }
+    },
+    {
+      "name": "slash-hover",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slash-hover",
+        "size": "140x40",
+        "files": {
+          "png": "slash-hover@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
+        "cells_sha256": "c878394ec2dea832d058a2fa4eb175232807e1a9640473a110ea8b54a0721492"
+      }
+    },
+    {
+      "name": "slash-hover",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slash-hover",
+        "size": "46x30",
+        "files": {
+          "png": "slash-hover@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
+        "cells_sha256": "d177cea692fc3c3ecb4e4266db6b8a43f3d7c0833fc3e45c7400a9081cc9d58f"
+      }
+    },
+    {
+      "name": "slash-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slash-filter",
+        "size": "140x40",
+        "files": {
+          "png": "slash-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "22-slash-filter",
+        "cells_sha256": "4f6dd55f2865a026299262490883ad8e5ec5bf001498f641f4e0b044e59f516a"
+      }
+    },
+    {
+      "name": "slash-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slash-filter",
+        "size": "46x30",
+        "files": {
+          "png": "slash-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0bd4d7a0bf0c46b72c3bfc56ebe0e4fa313e39ae",
+        "note": "22-slash-filter",
+        "cells_sha256": "bcf1887f1dafc09d6088626b3bead48dd009dd1c0ca8dde1a7e3f3676ed4ef91"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

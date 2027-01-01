@@ -1,0 +1,80 @@
+[
+  {
+    "name": "fold-mixed-activity",
+    "size": "140x40",
+    "files": {
+      "png": "fold-mixed-activity@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "35dc79a88ca770c45c31fe6a56df8607d0e0d17f",
+    "note": "The hosted web action and the local Bash call share the grouped row gutter",
+    "cells_sha256": "4bfd1f70576a987d2793f20826ec4f9001fde0809616aa7d6aac4ebeb9435f58"
+  },
+  {
+    "name": "fold-mixed-activity",
+    "size": "46x30",
+    "files": {
+      "png": "fold-mixed-activity@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "35dc79a88ca770c45c31fe6a56df8607d0e0d17f",
+    "note": "The hosted web action and the local Bash call share the grouped row gutter",
+    "cells_sha256": "116fa7a5d7b7ed217b56f4c23b6f85828650d4ee1528b4548903962a577e143b"
+  },
+  {
+    "name": "fold-peer-exchange",
+    "size": "140x40",
+    "files": {
+      "png": "fold-peer-exchange@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "35dc79a88ca770c45c31fe6a56df8607d0e0d17f",
+    "note": "Opening the activity group shows both peer summaries with their bodies closed",
+    "cells_sha256": "c069a0155a0f7dbc577160e731d2e619150926314eebbbc89ed2a92ca6e07125"
+  },
+  {
+    "name": "fold-peer-exchange",
+    "size": "46x30",
+    "files": {
+      "png": "fold-peer-exchange@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "35dc79a88ca770c45c31fe6a56df8607d0e0d17f",
+    "note": "Opening the activity group shows both peer summaries with their bodies closed",
+    "cells_sha256": "ed13432c22744304ca88b8954e46fe1fc615bffbead44c57770aef0fed879deb"
+  },
+  {
+    "name": "chat-tool-image",
+    "size": "140x40",
+    "files": {
+      "png": "chat-tool-image@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "35dc79a88ca770c45c31fe6a56df8607d0e0d17f",
+    "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+    "cells_sha256": "110c1e2a65715e7a91ce4e23fe51a1bebe4bdaf1c4ad621137bb4d56eb92b70d"
+  },
+  {
+    "name": "chat-tool-image",
+    "size": "46x30",
+    "files": {
+      "png": "chat-tool-image@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "35dc79a88ca770c45c31fe6a56df8607d0e0d17f",
+    "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+    "cells_sha256": "60780b0b3014a3a4c7abf76680aa60f51584c7b2fc1087a5f66857ac37f96170"
+  }
+]

@@ -1,0 +1,80 @@
+[
+  {
+    "name": "fold-tool-parts",
+    "size": "140x40",
+    "files": {
+      "png": "fold-tool-parts@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b30f6961fdbe98ee0176d7376d3e0b527375485f",
+    "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+    "cells_sha256": "8d2ded6e9bb1eddd68ef432acba14791014cffde7046ee0e2c6332812b1ffd28"
+  },
+  {
+    "name": "tool-open-long",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open-long@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b30f6961fdbe98ee0176d7376d3e0b527375485f",
+    "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+    "cells_sha256": "a0477a19e3cad2a7164a2801c89450013f9cb580dbbd17e0d474c4bcae94db69"
+  },
+  {
+    "name": "tool-open-long",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open-long@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b30f6961fdbe98ee0176d7376d3e0b527375485f",
+    "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
+    "cells_sha256": "1980957ace124405aabcd24826aff0f5f144f9c68885c4055b6ab4652895250d"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b30f6961fdbe98ee0176d7376d3e0b527375485f",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "5f69e4acbf667eee5a85332c67106c76530414e4ba82fc464d3f01a08279da8d"
+  },
+  {
+    "name": "tool-open-nocolor",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open-nocolor@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b30f6961fdbe98ee0176d7376d3e0b527375485f",
+    "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "9d44a4e440d1a4ffbf301c1a91fa645ffe25e3b6382c02e70c749aed7374467e"
+  },
+  {
+    "name": "tool-open-nocolor",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open-nocolor@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b30f6961fdbe98ee0176d7376d3e0b527375485f",
+    "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "9e04b1d9d9962274ae8177773d5984c79d5356f3d6610506868a0e91360c7c1c"
+  }
+]

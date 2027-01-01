@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "quiet-overview",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-overview",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-overview@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2055df8410bfc5f10e50065a94c6f1c541bdcde9",
+        "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
+        "cells_sha256": "7d958c98c2f7ac27c44b6359f1260054d0d32e98dc5d0104acbe1a635314e0da"
+      }
+    },
+    {
+      "name": "quiet-overview",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "quiet-overview",
+        "size": "46x30",
+        "files": {
+          "png": "quiet-overview@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2055df8410bfc5f10e50065a94c6f1c541bdcde9",
+        "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
+        "cells_sha256": "0a09e3df3eac2a4ba375827bba3e4acc879ea581424b177b17080db961d28a94"
+      }
+    },
+    {
+      "name": "host-stopped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "host-stopped",
+        "size": "140x40",
+        "files": {
+          "png": "host-stopped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2055df8410bfc5f10e50065a94c6f1c541bdcde9",
+        "note": "60-host-down-overview",
+        "cells_sha256": "4f8ae5fafdd03dfcde874b921de25d15f6f773a9b3f02a062b64e065474d4b1f"
+      }
+    },
+    {
+      "name": "host-stopped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "host-stopped",
+        "size": "46x30",
+        "files": {
+          "png": "host-stopped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2055df8410bfc5f10e50065a94c6f1c541bdcde9",
+        "note": "60-host-down-overview",
+        "cells_sha256": "dde2d457e0108b46998e8952cc1283e8518bb543583f40056234ec3d89feecf2"
+      }
+    },
+    {
+      "name": "host-back",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "host-back",
+        "size": "140x40",
+        "files": {
+          "png": "host-back@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2055df8410bfc5f10e50065a94c6f1c541bdcde9",
+        "note": "61-host-back",
+        "cells_sha256": "17c8a005d22c668582dde6d58b53dcc7f2336700e118211bcb1dbcac30f2e6f0"
+      }
+    },
+    {
+      "name": "host-back",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "host-back",
+        "size": "46x30",
+        "files": {
+          "png": "host-back@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2055df8410bfc5f10e50065a94c6f1c541bdcde9",
+        "note": "61-host-back",
+        "cells_sha256": "c37a6c40b83c0cb36ba4b74bc5e8be2b357a1b818ca56e1b3a5f5f9b51d2f2f1"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

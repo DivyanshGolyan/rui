@@ -1,0 +1,106 @@
+[
+  {
+    "name": "chat-effort",
+    "size": "140x40",
+    "files": {
+      "png": "chat-effort@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "35a47599696b8b7a55ee073a3460e85628b22535cc5a3a9db2e9745d895d0347"
+  },
+  {
+    "name": "chat-effort",
+    "size": "46x30",
+    "files": {
+      "png": "chat-effort@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "bc8f85018c5320b9680d5fc7823d69b86d90e9ad1857b8a63935d58157582b3d"
+  },
+  {
+    "name": "chat-info-rename-refused",
+    "size": "140x40",
+    "files": {
+      "png": "chat-info-rename-refused@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "After Enter, the name stays visible with a refusal and no empty editor opens.",
+    "cells_sha256": "b3a7fb0379b1f71b25411ca539e96d238a1b4a424df1a158c90e53b31ca68063"
+  },
+  {
+    "name": "chat-info-rename-refused",
+    "size": "46x30",
+    "files": {
+      "png": "chat-info-rename-refused@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "After Enter, the name stays visible with a refusal and no empty editor opens.",
+    "cells_sha256": "84cd217da7fde26590dfa2a2023b308b612552d50f920f3aca513f2964f8d732"
+  },
+  {
+    "name": "model-refused-picker",
+    "size": "140x40",
+    "files": {
+      "png": "model-refused-picker@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+    "cells_sha256": "8e851946e4285830865fe39e7057d98bfe5ffef9885e3cf591d54672e9878934"
+  },
+  {
+    "name": "model-refused-picker",
+    "size": "46x30",
+    "files": {
+      "png": "model-refused-picker@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+    "cells_sha256": "ac77d0387430bf59d6540c421c1c84bb67c72767c114f38d2623acaf102bd69a"
+  },
+  {
+    "name": "model-refused-same-chat",
+    "size": "140x40",
+    "files": {
+      "png": "model-refused-same-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "A refusal in the open chat shows the refused earlier note when /model opens the same chat's choice again, because opening the picker asks the Host's list. Narrowed at 46x30 to refused, as in model-refused-picker",
+    "cells_sha256": "7acbfaa2b6d8f99590eeca353314f718d8c05068a29c480261dacb6ae82afc6b"
+  },
+  {
+    "name": "model-refused-same-chat",
+    "size": "46x30",
+    "files": {
+      "png": "model-refused-same-chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b295d8d6e73b4ddff34f3ba67defa79c00804c88",
+    "note": "A refusal in the open chat shows the refused earlier note when /model opens the same chat's choice again, because opening the picker asks the Host's list. Narrowed at 46x30 to refused, as in model-refused-picker",
+    "cells_sha256": "22034d61191607a5e16cea0919364fc5bd723cd1904a0d1c69226b9541bb5c86"
+  }
+]

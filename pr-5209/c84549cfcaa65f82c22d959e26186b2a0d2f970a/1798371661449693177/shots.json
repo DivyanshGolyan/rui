@@ -1,0 +1,80 @@
+[
+  {
+    "name": "keys",
+    "size": "140x40",
+    "files": {
+      "png": "keys@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c84549cfcaa65f82c22d959e26186b2a0d2f970a",
+    "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+    "cells_sha256": "4284a9811847045c68e1e07cbac06e8c664a024ac17aa0976db63d3efe1a8edc"
+  },
+  {
+    "name": "keys",
+    "size": "46x30",
+    "files": {
+      "png": "keys@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c84549cfcaa65f82c22d959e26186b2a0d2f970a",
+    "note": "Shared key reference, aligned pairs at 140 and one column at 46",
+    "cells_sha256": "1ff66f6a6bff008e05ed064da640ebd50262a7800bf2936a7c36e2113df0554e"
+  },
+  {
+    "name": "search-open",
+    "size": "140x40",
+    "files": {
+      "png": "search-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c84549cfcaa65f82c22d959e26186b2a0d2f970a",
+    "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+    "cells_sha256": "dc2d8f7b2b7230d5ac92c73238a514f25e5f941ac2295ff149971f100ac74cc4"
+  },
+  {
+    "name": "search-open",
+    "size": "46x30",
+    "files": {
+      "png": "search-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c84549cfcaa65f82c22d959e26186b2a0d2f970a",
+    "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+    "cells_sha256": "1f034ae0c201b7f5be04b124506a27f04a32829272bdd841908a0bd9afda7327"
+  },
+  {
+    "name": "search-typed",
+    "size": "140x40",
+    "files": {
+      "png": "search-typed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c84549cfcaa65f82c22d959e26186b2a0d2f970a",
+    "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+    "cells_sha256": "df6ea6f1122623080fe65073d54eaaed662c97c69543b4dfbc443f9e37ecbecc"
+  },
+  {
+    "name": "search-typed",
+    "size": "46x30",
+    "files": {
+      "png": "search-typed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c84549cfcaa65f82c22d959e26186b2a0d2f970a",
+    "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+    "cells_sha256": "366c519c87e9b82fe8dc99b9ef48986fad09d65f5686f97e2b816c86949313dd"
+  }
+]

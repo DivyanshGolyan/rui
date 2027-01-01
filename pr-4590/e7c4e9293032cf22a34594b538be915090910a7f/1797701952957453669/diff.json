@@ -1,0 +1,225 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "appcmds-conversation",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation",
+        "size": "140x40",
+        "files": {
+          "png": "appcmds-conversation@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Untitled bounded panel shows the first commands and an overflow label",
+        "cells_sha256": "b49c4283684ab9d89966f3783c24daeb068fe18389c79cd4ffd4866aeb4aea92"
+      }
+    },
+    {
+      "name": "appcmds-conversation",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation",
+        "size": "46x30",
+        "files": {
+          "png": "appcmds-conversation@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Untitled bounded panel shows the first commands and an overflow label",
+        "cells_sha256": "0b34b20e5c09056f5a28ab9de6bfa284d5bc01a89195d776bc351884a01ae57f"
+      }
+    },
+    {
+      "name": "settings-model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "settings-model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "c1048c62169c656a73a66aa00ab6b56cb03487c598cd4fd2cbcefa26a24880da"
+      }
+    },
+    {
+      "name": "settings-model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "settings-model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "6898c38818db621455a78fcbf4a91c1d5b4e758c763a0ea4b64af03c2742d9c6"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "140x40",
+        "files": {
+          "png": "start-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "34b318bac821e9808233225540b8a460d40a27e8fa19a06ed62420cf07446072"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "46x30",
+        "files": {
+          "png": "start-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "572ddae4ea231cfa6a4ffcd6765aa52e205a856b17b387a0c9cef9ff67265d59"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "140x40",
+        "files": {
+          "png": "chat-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "ca211aee09f2486f420e8e90a302d8ca075578bbeef0e251b2ee00141de58aeb"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "46x30",
+        "files": {
+          "png": "chat-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "f1f14cdf574c8556198e7c3ae15dbbd473019d5ca6b4b9d5dcf3f3871281650c"
+      }
+    },
+    {
+      "name": "chat-info",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+        "cells_sha256": "79deda6abc4f8fcf10687b8c47c92bf72567b52678bf54dd60e718e7f3ac233e"
+      }
+    },
+    {
+      "name": "chat-info",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+        "cells_sha256": "f47da3704a8c86b77d953d8c31e052d2591361bf542a12f2f42ab674c364a696"
+      }
+    },
+    {
+      "name": "chat-info-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-model",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+        "cells_sha256": "7788a4a39128d5f6d6c6b1bf8a482105f5496d812e8118a4dfa191346fe542ab"
+      }
+    },
+    {
+      "name": "chat-info-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-model",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e7c4e9293032cf22a34594b538be915090910a7f",
+        "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+        "cells_sha256": "0277353d21f1b5b32277aa9915debe89e25aab97b3c21b18edf3c6ed4413a268"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings-mcp",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-mcp",
+        "size": "140x40",
+        "files": {
+          "png": "settings-mcp@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "845983431e6b4a23059957285a2f37fdd0d5feb5",
+        "note": "The chat shortcut opens Host MCP servers without sending a message.",
+        "cells_sha256": "beb5af34a1ed033bff3bc8ae29063aafa19c6331d009d2f655073b8ebfaa20a9"
+      }
+    },
+    {
+      "name": "settings-mcp",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-mcp",
+        "size": "46x30",
+        "files": {
+          "png": "settings-mcp@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "845983431e6b4a23059957285a2f37fdd0d5feb5",
+        "note": "The chat shortcut opens Host MCP servers without sending a message.",
+        "cells_sha256": "1f8216e2a1de4e5465d09ea382ac5ae61787dcba1cad3585f75c6203dfea9725"
+      }
+    },
+    {
+      "name": "settings-mcp-stdio",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-mcp-stdio",
+        "size": "140x40",
+        "files": {
+          "png": "settings-mcp-stdio@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "845983431e6b4a23059957285a2f37fdd0d5feb5",
+        "note": "The local server form separates command and arguments.",
+        "cells_sha256": "63be5907ee3ee500349ba97cbddf7fecc22ba0f31d684283318e401c179f4ffc"
+      }
+    },
+    {
+      "name": "settings-mcp-stdio",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-mcp-stdio",
+        "size": "46x30",
+        "files": {
+          "png": "settings-mcp-stdio@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "845983431e6b4a23059957285a2f37fdd0d5feb5",
+        "note": "The local server form separates command and arguments.",
+        "cells_sha256": "7ca63d8e03c979836d031c8ce25d4f9d367319a9152b75f3a84ab0280a87731b"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

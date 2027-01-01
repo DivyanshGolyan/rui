@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "140x40",
+        "files": {
+          "png": "approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d68b92aa96b220add0dac9b885a58695980d218b",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "4d031a4faabf7ee33037c708e739775570b6f33a299889a9ac75f4dc59b02230"
+      }
+    },
+    {
+      "name": "approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "46x30",
+        "files": {
+          "png": "approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d68b92aa96b220add0dac9b885a58695980d218b",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "ee35135c783c62c1c5aa3afb681303b049d6d99205109e8f34847ec23c8252b2"
+      }
+    },
+    {
+      "name": "mcp-configuration-approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "mcp-configuration-approval",
+        "size": "140x40",
+        "files": {
+          "png": "mcp-configuration-approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d68b92aa96b220add0dac9b885a58695980d218b",
+        "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+        "cells_sha256": "c72adf612524e254bbee47bcc056b1b9f402670a17960cf3fd6911729993b514"
+      }
+    },
+    {
+      "name": "mcp-configuration-approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "mcp-configuration-approval",
+        "size": "46x30",
+        "files": {
+          "png": "mcp-configuration-approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d68b92aa96b220add0dac9b885a58695980d218b",
+        "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+        "cells_sha256": "658c5378788c4490f58d681ea3cdfc3ea3a10bcf5748dd6aa93a6f504d07daa3"
+      }
+    },
+    {
+      "name": "read-image-approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "read-image-approval",
+        "size": "140x40",
+        "files": {
+          "png": "read-image-approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d68b92aa96b220add0dac9b885a58695980d218b",
+        "note": "Built-in image read awaiting approval; exact local path and no MCP server label",
+        "cells_sha256": "7ccf8391b803b69c72010c20ac7acf3f1b0e48384d4de0273279dfb65be72d9a"
+      }
+    },
+    {
+      "name": "read-image-approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "read-image-approval",
+        "size": "46x30",
+        "files": {
+          "png": "read-image-approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d68b92aa96b220add0dac9b885a58695980d218b",
+        "note": "Built-in image read awaiting approval; exact local path and no MCP server label",
+        "cells_sha256": "de40321e8fcb85b05772af1ee0af65bb895a854edbac26fd9c0020821345a41e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

@@ -1,0 +1,54 @@
+[
+  {
+    "name": "first-run-custom",
+    "size": "140x40",
+    "files": {
+      "png": "first-run-custom@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "81116a40850391a2ea6a9983def13d59823e0467",
+    "note": "Custom connection starts in Base URL on first run",
+    "cells_sha256": "808ae22ac2c1b4cb329a64200dbb90eb9974db110915903fac116615033c393e"
+  },
+  {
+    "name": "first-run-custom",
+    "size": "46x30",
+    "files": {
+      "png": "first-run-custom@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "81116a40850391a2ea6a9983def13d59823e0467",
+    "note": "Custom connection starts in Base URL on first run",
+    "cells_sha256": "c87b7b89164d8d94340c235408d3923831bc51d8df571f4907a5e4a41de47d1b"
+  },
+  {
+    "name": "settings-connections-restart",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-restart@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "81116a40850391a2ea6a9983def13d59823e0467",
+    "note": "Settings Connections reference after Restart Host is clicked: the Host group under the connections says what the restart came to, and the bottom edge names Tab",
+    "cells_sha256": "38b4d8b7ec6fb35477baa8320e1adfb658ce98e37d0108eebe224d343675e978"
+  },
+  {
+    "name": "settings-connections-restart",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-restart@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "81116a40850391a2ea6a9983def13d59823e0467",
+    "note": "Settings Connections reference after Restart Host is clicked: the Host group under the connections says what the restart came to, and the bottom edge names Tab",
+    "cells_sha256": "29f0b019a27dd4ec42860aa1133b24915bda0ea30221970bc3678e12bc22f21f"
+  }
+]

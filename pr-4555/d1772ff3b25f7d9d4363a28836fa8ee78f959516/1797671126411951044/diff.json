@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "140x40",
+        "files": {
+          "png": "approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d1772ff3b25f7d9d4363a28836fa8ee78f959516",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "8a08c412090fc800cd416fdceced541e8b67900edfcdd901ee2a71cd6e24c10e"
+      }
+    },
+    {
+      "name": "approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "46x30",
+        "files": {
+          "png": "approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d1772ff3b25f7d9d4363a28836fa8ee78f959516",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "b60f5000a7d05c16ab12974c850cfac61d64184d968a94d9deaaf0575651a0d2"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

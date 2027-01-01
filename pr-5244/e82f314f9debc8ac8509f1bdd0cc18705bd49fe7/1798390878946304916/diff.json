@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-peer-exchange",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e82f314f9debc8ac8509f1bdd0cc18705bd49fe7",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "c832f018da8c10f4755194327aff0710c6c347e73771a5991d81072e50eebddc"
+      }
+    },
+    {
+      "name": "fold-peer-exchange",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e82f314f9debc8ac8509f1bdd0cc18705bd49fe7",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "ec62f59b4fd116b2c110174891ec2bd10b0e5d3218be043f55a0da4f9b1cb0a9"
+      }
+    },
+    {
+      "name": "search-lands-message",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-message",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-message@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e82f314f9debc8ac8509f1bdd0cc18705bd49fe7",
+        "note": "Opening a message match highlights the matching reply with the composer focused.",
+        "cells_sha256": "104aef28dbcf1f2134f5b8c4372c329bb3a8271f213573dae4975559db4609fb"
+      }
+    },
+    {
+      "name": "search-edit-after-landing",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-edit-after-landing",
+        "size": "140x40",
+        "files": {
+          "png": "search-edit-after-landing@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e82f314f9debc8ac8509f1bdd0cc18705bd49fe7",
+        "note": "Typing removes the highlight while the reply stays in view.",
+        "cells_sha256": "fbb5b5dfa2b9246eeace49e50b1d805e66886041d36006c2a41aab151b36620f"
+      }
+    },
+    {
+      "name": "search-lands-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-tool",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e82f314f9debc8ac8509f1bdd0cc18705bd49fe7",
+        "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+        "cells_sha256": "2bad2aa58c0ceb1e85db1c6a51b668fff3e834627170e5957af92e69df52b040"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

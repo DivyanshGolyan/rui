@@ -1,0 +1,54 @@
+[
+  {
+    "name": "settings-connections-editor-formats",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor-formats@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e3611e0470480940eea7f1493d56761bdf7770db",
+    "note": "Request format's choices list the four request shapes a new endpoint can speak.",
+    "cells_sha256": "1cec29988b204f5eefcb1bc777d29b1a6edae0c5289bd10990814e77dd83810a"
+  },
+  {
+    "name": "settings-connections-editor-formats",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor-formats@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e3611e0470480940eea7f1493d56761bdf7770db",
+    "note": "Request format's choices list the four request shapes a new endpoint can speak.",
+    "cells_sha256": "fb7b7726922b171cef8c85466ae97e3c2c4cd261052947c0b2bf9b6e81c6cf53"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-edit@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e3611e0470480940eea7f1493d56761bdf7770db",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "52b943d67b04eb134c47d690eac42d512815aeab7fa725fbeb566a90e843e418"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-edit@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "e3611e0470480940eea7f1493d56761bdf7770db",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "e395df0c5bfb4401224987b93eb0b7bf277c7ea12ac2ceb94a6d12a46d8870f3"
+  }
+]

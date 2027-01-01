@@ -1,0 +1,41 @@
+[
+  {
+    "name": "fold-tool-parts",
+    "size": "140x40",
+    "files": {
+      "png": "fold-tool-parts@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b26e791b699a0d0a627bd38a6ef955d8686ad3bb",
+    "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+    "cells_sha256": "ac3f4752942e25d58bd6ce7f3825d69b873540221ba982d70f08886af6b34692"
+  },
+  {
+    "name": "feed-keys-part",
+    "size": "140x40",
+    "files": {
+      "png": "feed-keys-part@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b26e791b699a0d0a627bd38a6ef955d8686ad3bb",
+    "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose \u2504 line is lit; Enter opens the output in place.",
+    "cells_sha256": "d40eb08098fb329cfe783ecee76966ba9b24661d5825a4719c486e35fe653cef"
+  },
+  {
+    "name": "message-open-in-place",
+    "size": "140x40",
+    "files": {
+      "png": "message-open-in-place@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b26e791b699a0d0a627bd38a6ef955d8686ad3bb",
+    "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+    "cells_sha256": "da55414ba3af01c0a23c8117051d865630c9c0d8d8b2e03e5432b65b2e30cf12"
+  }
+]

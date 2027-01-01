@@ -1,0 +1,145 @@
+[
+  {
+    "name": "send-optimistic-night",
+    "size": "140x40",
+    "files": {
+      "png": "send-optimistic-night@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; capture before the admission deadline with an empty composer",
+    "cells_sha256": "0a07380ae684dc7cbca2ec0f1a0fddff4d76c7c889c51784ec2b2c13767adee5"
+  },
+  {
+    "name": "send-optimistic-night",
+    "size": "46x30",
+    "files": {
+      "png": "send-optimistic-night@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; capture before the admission deadline with an empty composer",
+    "cells_sha256": "a04285ee648513277af51760bce44b2eda2bf01abe85c994e4c2405585aba74a"
+  },
+  {
+    "name": "chat-queued",
+    "size": "140x40",
+    "files": {
+      "png": "chat-queued@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "13d-queued-message: owns its slow Turn instead of borrowing chat-working work",
+    "cells_sha256": "f03b4b4f2984002e20bec59ebfcac06e86bd92754490db889707d054c8bf6459"
+  },
+  {
+    "name": "chat-queued",
+    "size": "46x30",
+    "files": {
+      "png": "chat-queued@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "13d-queued-message: owns its slow Turn instead of borrowing chat-working work",
+    "cells_sha256": "5eab9fbfb7832662f4f5b31045b770c3ed5042e93a66e4950fea5e0fca9c7db4"
+  },
+  {
+    "name": "approval-typing",
+    "size": "140x40",
+    "files": {
+      "png": "approval-typing@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "17c-approval-typing: the retained draft does not hide request overflow",
+    "cells_sha256": "359f6dede7f1264ecb1eaa31e1db59ccfe6010b2f1ed68c5dc25ab70d86c3ff8"
+  },
+  {
+    "name": "approval-typing",
+    "size": "46x30",
+    "files": {
+      "png": "approval-typing@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "17c-approval-typing: the retained draft does not hide request overflow",
+    "cells_sha256": "92eebe3de54427546f41dcf31052df9e9b6d16bd2a8ce4aa06b16af635a50f47"
+  },
+  {
+    "name": "search-lands-tool",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+    "cells_sha256": "2bad2aa58c0ceb1e85db1c6a51b668fff3e834627170e5957af92e69df52b040"
+  },
+  {
+    "name": "host-back",
+    "size": "140x40",
+    "files": {
+      "png": "host-back@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "61-host-back",
+    "cells_sha256": "54241324a4aa336497a8e1fecdd0dd1db648f1edba0bb1af93b124e4ab92b39e"
+  },
+  {
+    "name": "host-back",
+    "size": "46x30",
+    "files": {
+      "png": "host-back@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "61-host-back",
+    "cells_sha256": "02a8fe9f9390faa3feab438fd675b854c595598ff583268946091e12302839e4"
+  },
+  {
+    "name": "chat-retried",
+    "size": "140x40",
+    "files": {
+      "png": "chat-retried@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
+    "cells_sha256": "03c14cae2f72a697c860c270c9a7173a417ed243bbb5ee0a0df82965298996d1"
+  },
+  {
+    "name": "chat-retried",
+    "size": "46x30",
+    "files": {
+      "png": "chat-retried@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "18403a90c82e8112b9d9b9598693d8a0cf4d7739",
+    "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
+    "cells_sha256": "5e39f8b57aeb4c86c9132612ac71e5a8cf4967d3004b0593360d1281e6a15efd"
+  }
+]

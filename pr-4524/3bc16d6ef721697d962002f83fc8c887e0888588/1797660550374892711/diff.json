@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "archived-row-chosen",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "archived-row-chosen",
+        "size": "140x40",
+        "files": {
+          "png": "archived-row-chosen@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3bc16d6ef721697d962002f83fc8c887e0888588",
+        "note": "Down from New Session selects Sessions; Right selects Archived, Left returns to Sessions",
+        "cells_sha256": "fb007ea535589734c98add30e9fa01bfb7a9354254ed79471f9b51f6750e46f1"
+      }
+    },
+    {
+      "name": "archived-row-chosen",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "archived-row-chosen",
+        "size": "46x30",
+        "files": {
+          "png": "archived-row-chosen@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3bc16d6ef721697d962002f83fc8c887e0888588",
+        "note": "Down from New Session selects Sessions; Right selects Archived, Left returns to Sessions",
+        "cells_sha256": "754e7e263d0bd3f14933d4b05e4eb06c2afe15a94d8d6f7c510fb05cdc6c1fd9"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "140x40",
+        "files": {
+          "png": "archived-view@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3bc16d6ef721697d962002f83fc8c887e0888588",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "b4c356293fb7635d88a7dc4e33c8cdf00284171f54044440e22735817f09c76a"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "46x30",
+        "files": {
+          "png": "archived-view@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3bc16d6ef721697d962002f83fc8c887e0888588",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "51ec7471c91820ce6c155f2bb40cdc6fef164bcffebdc078f54ef467c37c57ba"
+      }
+    },
+    {
+      "name": "drag-to-archive",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "drag-to-archive",
+        "size": "140x40",
+        "files": {
+          "png": "drag-to-archive@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3bc16d6ef721697d962002f83fc8c887e0888588",
+        "note": "Dragging a chat to Archived highlights the tab and marks its leading cell",
+        "cells_sha256": "8ca77908a2aac6de561742ffb861a2fd51657cf97f1478b05a1093590db8c3fd"
+      }
+    },
+    {
+      "name": "drag-dropped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "drag-dropped",
+        "size": "140x40",
+        "files": {
+          "png": "drag-dropped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3bc16d6ef721697d962002f83fc8c887e0888588",
+        "note": "Releasing the carried chat on Archived archives it through the archive request",
+        "cells_sha256": "b900a0534b543f7a6b7db9d33e16935a81201c1e1d50d46f218142342df95d45"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

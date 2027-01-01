@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-draft-multiline",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-multiline",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-multiline@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54731be82979209079298f7f7292b306432b9ddc",
+        "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+        "cells_sha256": "5e49a812a49dfdefc6cb3c5067801077092cd09f07c31021aa3fae1d2a9dcdc3"
+      }
+    },
+    {
+      "name": "chat-draft-multiline",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-multiline",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-multiline@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "54731be82979209079298f7f7292b306432b9ddc",
+        "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+        "cells_sha256": "8950ba0adb6761dbb3097f79bfbd4156afe01c7387b6fbca968fb8661df52baa"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

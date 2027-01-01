@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-info-rename",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-rename",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-rename@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "f0d438fee4fab75c6c5dfa5d80f5116ec3b5f5c6",
+        "note": "Before Enter, Rename is selected for a name that starts with a combining mark.",
+        "cells_sha256": "8e11606159aa6ba1a89abce64129d86f8b670d5cdec9505517f3fff3fb9205bb"
+      }
+    },
+    {
+      "name": "chat-info-rename",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-rename",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-rename@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "f0d438fee4fab75c6c5dfa5d80f5116ec3b5f5c6",
+        "note": "Before Enter, Rename is selected for a name that starts with a combining mark.",
+        "cells_sha256": "c5e323312eab2050fdfc8ef59ad3bddff3f6b1c78935ccc46188309feeb95788"
+      }
+    },
+    {
+      "name": "chat-info-rename-refused",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-rename-refused",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-rename-refused@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "f0d438fee4fab75c6c5dfa5d80f5116ec3b5f5c6",
+        "note": "After Enter, the name stays visible with a refusal and no empty editor opens.",
+        "cells_sha256": "6a139a4b7633766a8a4d3a367e2b57562a5c095f212f6eab1f01e09d2a219e36"
+      }
+    },
+    {
+      "name": "chat-info-rename-refused",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-rename-refused",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-rename-refused@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "f0d438fee4fab75c6c5dfa5d80f5116ec3b5f5c6",
+        "note": "After Enter, the name stays visible with a refusal and no empty editor opens.",
+        "cells_sha256": "84cd217da7fde26590dfa2a2023b308b612552d50f920f3aca513f2964f8d732"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

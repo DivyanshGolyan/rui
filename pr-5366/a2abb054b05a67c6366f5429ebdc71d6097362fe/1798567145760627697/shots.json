@@ -1,0 +1,80 @@
+[
+  {
+    "name": "approval",
+    "size": "140x40",
+    "files": {
+      "png": "approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a2abb054b05a67c6366f5429ebdc71d6097362fe",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "d095e8f4cfe567b7f2b4651845d81d9f8e3590a083ba5570e6e5a02158ce8d6a"
+  },
+  {
+    "name": "approval",
+    "size": "46x30",
+    "files": {
+      "png": "approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a2abb054b05a67c6366f5429ebdc71d6097362fe",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "473a956716f0bb3601b2e8350c19416e3f33763e233134a8907aba4a9d966423"
+  },
+  {
+    "name": "approval-typing",
+    "size": "140x40",
+    "files": {
+      "png": "approval-typing@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a2abb054b05a67c6366f5429ebdc71d6097362fe",
+    "note": "17c-approval-typing: the retained draft does not hide request overflow",
+    "cells_sha256": "b462cda5fa18de5adf29c5c7c6f02a9763f0906c6fb0fc45bb4f611f9fba972f"
+  },
+  {
+    "name": "approval-typing",
+    "size": "46x30",
+    "files": {
+      "png": "approval-typing@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a2abb054b05a67c6366f5429ebdc71d6097362fe",
+    "note": "17c-approval-typing: the retained draft does not hide request overflow",
+    "cells_sha256": "45ee6b638deaeda6aa16b6ca23897308c9a03e3bdc572e96a3225e9580b2c369"
+  },
+  {
+    "name": "host-stopped-chat",
+    "size": "46x30",
+    "files": {
+      "png": "host-stopped-chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a2abb054b05a67c6366f5429ebdc71d6097362fe",
+    "note": "60b-host-down-conversation",
+    "cells_sha256": "5f847273f011f67c310e22d5f4ce15c80ba4f822d920fb1e7164d8e106e82c7f"
+  },
+  {
+    "name": "host-stopped-chat",
+    "size": "140x40",
+    "files": {
+      "png": "host-stopped-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a2abb054b05a67c6366f5429ebdc71d6097362fe",
+    "note": "60b-host-down-conversation",
+    "cells_sha256": "41ccd1db2c35411e9593109623c73185ee164779916d2953d1d4ed967f3d5478"
+  }
+]

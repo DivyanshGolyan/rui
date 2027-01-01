@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "send-failed-night",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "send-failed-night",
+        "size": "140x40",
+        "files": {
+          "png": "send-failed-night@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "234d4e2e3ba03029d146632232e4d73009a8e28c2e676a2f940fb30c9e52d0a1"
+      }
+    },
+    {
+      "name": "send-failed-night",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "send-failed-night",
+        "size": "46x30",
+        "files": {
+          "png": "send-failed-night@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "68833ede8f02a212f577bc7e6046db35bfc15b89f8fad264970d8858f6154c40"
+      }
+    },
+    {
+      "name": "chat-draft-kept",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-kept",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-kept@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "chat draft and caret kept after Esc and reopening",
+        "cells_sha256": "51b9e5df3b439ae16a380c124211b98013db53e4db326695ef60665f5a9c8a82"
+      }
+    },
+    {
+      "name": "chat-draft-kept",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-kept",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-kept@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "chat draft and caret kept after Esc and reopening",
+        "cells_sha256": "377d5672d879d6048d7ebce0be2f1467d0fc57a759b006b9346104492aa79a35"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "140x40",
+        "files": {
+          "png": "chat-failed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "37857d0c3877926590aeff7f9011a930aff4e915d34c7f8c75203f75dc9cdffc"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "46x30",
+        "files": {
+          "png": "chat-failed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "900f58670763ed98f4c4a703628582c32c6af83089759af6126bd20ccad319d1"
+      }
+    },
+    {
+      "name": "approval-typing",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "approval-typing",
+        "size": "140x40",
+        "files": {
+          "png": "approval-typing@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "17c-approval-typing: the retained draft does not hide request overflow",
+        "cells_sha256": "20b97fa40ef2d51b09145bdf0125ca7d39e98b0491f2dc5a9b1be9eb9ed42d34"
+      }
+    },
+    {
+      "name": "approval-typing",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "approval-typing",
+        "size": "46x30",
+        "files": {
+          "png": "approval-typing@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "17c-approval-typing: the retained draft does not hide request overflow",
+        "cells_sha256": "085c8ac8a4914ef69ff37ee47e86b9587089953440f0974cbfc835f9333ff398"
+      }
+    },
+    {
+      "name": "chat-retried",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-retried",
+        "size": "140x40",
+        "files": {
+          "png": "chat-retried@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
+        "cells_sha256": "f19301e15eaa7a81ed2edd503d14b9d0766239ba88b8fd28d3337cca13c4a4b8"
+      }
+    },
+    {
+      "name": "chat-retried",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-retried",
+        "size": "46x30",
+        "files": {
+          "png": "chat-retried@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "5c4bb0004673ce0859d9d8c2aea30cc6bae2e84d",
+        "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
+        "cells_sha256": "5e39f8b57aeb4c86c9132612ac71e5a8cf4967d3004b0593360d1281e6a15efd"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

@@ -1,0 +1,132 @@
+[
+  {
+    "name": "chat-effort",
+    "size": "140x40",
+    "files": {
+      "png": "chat-effort@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "f436b7684be2330296918ac5d5180e93f3528c8b90b318f3dffcdb121a11c619"
+  },
+  {
+    "name": "chat-effort",
+    "size": "46x30",
+    "files": {
+      "png": "chat-effort@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "bc8f85018c5320b9680d5fc7823d69b86d90e9ad1857b8a63935d58157582b3d"
+  },
+  {
+    "name": "slash",
+    "size": "140x40",
+    "files": {
+      "png": "slash@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
+    "cells_sha256": "6afcf523b595fe3941ebc75e9531268e76b1c0288ef1802f848ff5d78e11c0d5"
+  },
+  {
+    "name": "slash",
+    "size": "46x30",
+    "files": {
+      "png": "slash@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
+    "cells_sha256": "9902d2eb1d6ce1563a36328c4e4bc0e992468ae56c2e337ce7c880e48c30dc13"
+  },
+  {
+    "name": "slash-hover",
+    "size": "140x40",
+    "files": {
+      "png": "slash-hover@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
+    "cells_sha256": "fe23c22a173eaa429115a968eebfb69fed74627fd502f74f83d7cbb0732e5c51"
+  },
+  {
+    "name": "slash-hover",
+    "size": "46x30",
+    "files": {
+      "png": "slash-hover@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
+    "cells_sha256": "9902d2eb1d6ce1563a36328c4e4bc0e992468ae56c2e337ce7c880e48c30dc13"
+  },
+  {
+    "name": "slash-filter",
+    "size": "140x40",
+    "files": {
+      "png": "slash-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "22-slash-filter",
+    "cells_sha256": "bdfb984173c2a2a419cc01845300228c5aa6775212c47c2932ce36ae2739f017"
+  },
+  {
+    "name": "slash-filter",
+    "size": "46x30",
+    "files": {
+      "png": "slash-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "22-slash-filter",
+    "cells_sha256": "1328ea7ea0a310d2a00205b275399fb4cfa20e6aaf46a1a48f21da8bdabf24ec"
+  },
+  {
+    "name": "chat-info-model",
+    "size": "140x40",
+    "files": {
+      "png": "chat-info-model@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+    "cells_sha256": "31b301cd2188bed462d119a3ea005d79fa0fcb7da60570fd7ac9009996c7b417"
+  },
+  {
+    "name": "chat-info-model",
+    "size": "46x30",
+    "files": {
+      "png": "chat-info-model@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d3926c274338227eb2d9bf6a299ed6e23754b4cd",
+    "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+    "cells_sha256": "54e104b4167826b9e476e7ce2133f95cea8eff0f0cb3e5a39a3133e805a57cba"
+  }
+]

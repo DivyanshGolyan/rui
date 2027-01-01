@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "mcp-configuration-approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "mcp-configuration-approval",
+        "size": "140x40",
+        "files": {
+          "png": "mcp-configuration-approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1650f37c35568a148b6d97f252463aaafc284831",
+        "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+        "cells_sha256": "d1d3166b212d561f06a22d80b26d0761e6b0b23bb52efbd0e1e9142c6edb0804"
+      }
+    },
+    {
+      "name": "mcp-configuration-approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "mcp-configuration-approval",
+        "size": "46x30",
+        "files": {
+          "png": "mcp-configuration-approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1650f37c35568a148b6d97f252463aaafc284831",
+        "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+        "cells_sha256": "658c5378788c4490f58d681ea3cdfc3ea3a10bcf5748dd6aa93a6f504d07daa3"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

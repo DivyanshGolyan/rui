@@ -1,0 +1,392 @@
+[
+  {
+    "name": "chat",
+    "size": "140x40",
+    "files": {
+      "png": "chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "d140b328c25d1390a2e5633782051c6a32ff9608f947b1b7381d197b9040ef5d"
+  },
+  {
+    "name": "chat",
+    "size": "46x30",
+    "files": {
+      "png": "chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "2f6b24d4f73449a9a23ed4a72c139d8afe16fd00fd5e13b2a121e0aa8e2f5014"
+  },
+  {
+    "name": "message-revealed",
+    "size": "140x40",
+    "files": {
+      "png": "message-revealed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+    "cells_sha256": "fd531ea99a146c51436f291892027425986a07be1cc140cf9cbb858b6bc4acbe"
+  },
+  {
+    "name": "message-revealed",
+    "size": "46x30",
+    "files": {
+      "png": "message-revealed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+    "cells_sha256": "89275992e65b37a462eff299782c7974ea5a5deede927f06e05aa22378363da3"
+  },
+  {
+    "name": "answer-revealed",
+    "size": "140x40",
+    "files": {
+      "png": "answer-revealed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
+    "cells_sha256": "35d39f0a765b1d82d65974501a22127a40e2634f24543fb7291112786494cfef"
+  },
+  {
+    "name": "answer-revealed",
+    "size": "46x30",
+    "files": {
+      "png": "answer-revealed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
+    "cells_sha256": "0e7d99c6820ad543760deb1c959a4503eda196b81edc5951912720f508397df8"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "140x40",
+    "files": {
+      "png": "chat-scrolled@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "01a5e4952e47edfce62eff1d7e1f324bcea40860e088cd0b217d6258e6e03f05"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "46x30",
+    "files": {
+      "png": "chat-scrolled@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "02c10603a330e1c63418022a611c5f5525bed95336bcbb9abcdfcf06f796e292"
+  },
+  {
+    "name": "chat-top",
+    "size": "140x40",
+    "files": {
+      "png": "chat-top@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "12-conversation-top",
+    "cells_sha256": "4fc1795ed8c4d0ad3fc8d9a8c3a49ef4edef1dbb70d804244bdb4dfc1199dad7"
+  },
+  {
+    "name": "chat-top",
+    "size": "46x30",
+    "files": {
+      "png": "chat-top@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "12-conversation-top",
+    "cells_sha256": "02c10603a330e1c63418022a611c5f5525bed95336bcbb9abcdfcf06f796e292"
+  },
+  {
+    "name": "markdown",
+    "size": "140x40",
+    "files": {
+      "png": "markdown@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "12b-markdown-code-table-link",
+    "cells_sha256": "3d6a491dc200f8f98443802be7303c0384de8ffc71014a9783be6b4a0a6e765c"
+  },
+  {
+    "name": "markdown",
+    "size": "46x30",
+    "files": {
+      "png": "markdown@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "12b-markdown-code-table-link",
+    "cells_sha256": "1eef5eeb85c144faa4423067c834b5d466543f26f0c593840f3c63bc5848f9b9"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-wrapped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "1eef5eeb85c144faa4423067c834b5d466543f26f0c593840f3c63bc5848f9b9"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-wrapped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "264f8866ecad26c076cdb547b510bfdc2c884b81e23a0a7f8c1f33aae97d254a"
+  },
+  {
+    "name": "markdown-links",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-links@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+    "cells_sha256": "760e1c3e94facbdfaa2206f4237d2787ca652edb9b16642dbe16d47d6b868dc5"
+  },
+  {
+    "name": "markdown-links",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-links@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+    "cells_sha256": "5906a190f60e499b1475c2e6afcfaea41bd62b89a1973d22a78fa7297a35202a"
+  },
+  {
+    "name": "markdown-blocks",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-blocks@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+    "cells_sha256": "0a3ce9475b92ea3ea7041be294a04152c0b6a2ee7b3d4fa8651a4f77829f5ae5"
+  },
+  {
+    "name": "markdown-blocks",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-blocks@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+    "cells_sha256": "b74ca4eecd32439d1a8c0c57ce0cf82a31abf685d96fd0a27cbb8da4d0e44c7e"
+  },
+  {
+    "name": "markdown-code",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-code@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "A nested quote and Zig snippet in a sent message with a second copy target in the answer",
+    "cells_sha256": "56c467bfda6ca2a9e504595436c8231e18e1a9d7a3a9df9b1ec14d03b1e2c21e"
+  },
+  {
+    "name": "markdown-code",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-code@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "A nested quote and Zig snippet in a sent message with a second copy target in the answer",
+    "cells_sha256": "272d74fb2a7305ac8ff15f722f14b28ec4849e97e58422583d74887130434457"
+  },
+  {
+    "name": "markdown-code-copied",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-code-copied@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "Copying the sent block changes only its own header",
+    "cells_sha256": "32d45bef5a628b3efd81910d3b5fdc656c5cc04972ffd65b708b942bde4e6653"
+  },
+  {
+    "name": "markdown-code-copied",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-code-copied@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "Copying the sent block changes only its own header",
+    "cells_sha256": "e91da68b0b9852af316c0c72522cd77fa7a0591a335c1ccc5556c57fbb854376"
+  },
+  {
+    "name": "mermaid-labels",
+    "size": "140x40",
+    "files": {
+      "png": "mermaid-labels@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+    "cells_sha256": "d7dc76b831a9754e4b76ddf2671abbbacd7a1b9110229af103b20a8e1f0638c5"
+  },
+  {
+    "name": "mermaid-labels",
+    "size": "46x30",
+    "files": {
+      "png": "mermaid-labels@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+    "cells_sha256": "94b71b7a2a8478bb868f378d78c58bdfb61e69a7a481ee6136f41fb2ed33c433"
+  },
+  {
+    "name": "markdown-fence",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-fence@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+    "cells_sha256": "b501c34a41d537e2cbd0051ec17fbe8bba7a69a2201b7952c6c10372c42d5a67"
+  },
+  {
+    "name": "markdown-fence",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-fence@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+    "cells_sha256": "517ef55eb39faf1d0a397b2d4b5635e013e05d0e2f7b41a012318d52716a99e0"
+  },
+  {
+    "name": "day-chat",
+    "size": "140x40",
+    "files": {
+      "png": "day-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "71-light-conversation",
+    "cells_sha256": "4c6cddef39975ff7f1574c5db5c2d4b44071f72118304dd0db9371a87c301e47"
+  },
+  {
+    "name": "day-chat",
+    "size": "46x30",
+    "files": {
+      "png": "day-chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "71-light-conversation",
+    "cells_sha256": "c24d6a54a882aa8f1b12165da2aa0559b12b245401a2f2aafb3ae200f2343884"
+  },
+  {
+    "name": "no-color",
+    "size": "140x40",
+    "files": {
+      "png": "no-color@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "72-no-color: quiet one-line sidebar alongside the chat",
+    "cells_sha256": "fda8a4e1d76664b76efc93a0d4362673caaffcd31f7e9230f5b411c95cb2e9e7"
+  },
+  {
+    "name": "no-color",
+    "size": "46x30",
+    "files": {
+      "png": "no-color@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f8a4ea0c87dfcd6ad8cbe47c2af306da52d9edbe",
+    "note": "72-no-color: quiet one-line sidebar alongside the chat",
+    "cells_sha256": "77b50a258e402a171ddb49e12d7caab4985b8a462d1ca5422b50af3786ce7f8a"
+  }
+]

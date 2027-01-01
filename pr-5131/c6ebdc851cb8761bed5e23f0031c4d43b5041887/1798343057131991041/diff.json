@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "archived-view",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "140x40",
+        "files": {
+          "png": "archived-view@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "5efaed26d0761ac7ec4e68aacc1a38f4be9b201116651985ff2866bfca6e070a"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "46x30",
+        "files": {
+          "png": "archived-view@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "51a72992317568d5893d827419fc63d4400543e434f8a95f2b69176a84ed7e2d"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "140x40",
+        "files": {
+          "png": "search-names@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "A chat found by its name occupies one row with each matched word bold.",
+        "cells_sha256": "a259ed3e5bc45f9c2d5e62568054583505b7b15524a3139c51f9f10cd602a578"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "46x30",
+        "files": {
+          "png": "search-names@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "A chat found by its name occupies one row with each matched word bold.",
+        "cells_sha256": "71cfd565537b551366a1d554c3ab0e248706c7f15376f8d7914a36c548ae7f49"
+      }
+    },
+    {
+      "name": "many-sessions",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "51-many-sessions",
+        "cells_sha256": "4c9b16aa4659648181394a927c907059b9156936c96f9107695858b56c6bba7b"
+      }
+    },
+    {
+      "name": "many-sessions",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "51-many-sessions",
+        "cells_sha256": "9ebca298e9f8c980590ddeb332c56425c5a7b74beecebe7a3d2c367ca2de4c82"
+      }
+    },
+    {
+      "name": "many-sessions-end",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-end",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-end@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "51b-many-sessions-end",
+        "cells_sha256": "f7f7ae2951ff60e984c2cd3835b7ed5e4effcdb4d6598ef252a2ceef0077c14d"
+      }
+    },
+    {
+      "name": "many-sessions-end",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-end",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-end@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "51b-many-sessions-end",
+        "cells_sha256": "430f9fe934fef7890b87f4047a165a7ae76970dc458d9e6f4b10de23023a19ab"
+      }
+    },
+    {
+      "name": "many-sessions-pinned-end",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "many-sessions-pinned-end",
+        "size": "46x30",
+        "files": {
+          "png": "many-sessions-pinned-end@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "51c-many-sessions-pinned-end",
+        "cells_sha256": "95a34ff8ac8f53d63963e73e3444d435cae3f60b14c451ea15be1a8852120b9f"
+      }
+    },
+    {
+      "name": "many-sessions-pinned-end",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "many-sessions-pinned-end",
+        "size": "140x40",
+        "files": {
+          "png": "many-sessions-pinned-end@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c6ebdc851cb8761bed5e23f0031c4d43b5041887",
+        "note": "51c-many-sessions-pinned-end",
+        "cells_sha256": "3854063944fdb343becf69d6aa374b1a79f483c3951894ae812e0878ae1891fc"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

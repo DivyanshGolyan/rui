@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "173a71a6e138010c3801dffd1ba115ba16772207e8410a6ac94aa762cb62e147"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "eecb71653e09a8941bdc22a45314f2d896feb31bfede5d85ac34248dde02b0f3"
+      }
+    },
+    {
+      "name": "start-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-model",
+        "size": "140x40",
+        "files": {
+          "png": "start-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "Empty-chat model word opens the shared Model choice alone above the input",
+        "cells_sha256": "bdc96c337af9b20921e24f5ba4c13cbc7f76b73752f7152d1ebafa1c41f89a80"
+      }
+    },
+    {
+      "name": "start-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-model",
+        "size": "46x30",
+        "files": {
+          "png": "start-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "Empty-chat model word opens the shared Model choice alone above the input",
+        "cells_sha256": "f805b3ee69c671a350c1daf432b5a33e0da51946c01c42c5726a289d402d36b3"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "140x40",
+        "files": {
+          "png": "start-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "31fbc0626547f81199d8bb91cb9b34e11142354530d8ecdc52eb6e578dea4073"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "46x30",
+        "files": {
+          "png": "start-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "572ddae4ea231cfa6a4ffcd6765aa52e205a856b17b387a0c9cef9ff67265d59"
+      }
+    },
+    {
+      "name": "start-draft",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-draft",
+        "size": "140x40",
+        "files": {
+          "png": "start-draft@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "48-new-chat-draft: task typing happens only after New Session opens",
+        "cells_sha256": "1d1b050431666e8ece0cf244f5788a26b0dad4c51f397664d8d10b7b5fd46bc5"
+      }
+    },
+    {
+      "name": "start-draft",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-draft",
+        "size": "46x30",
+        "files": {
+          "png": "start-draft@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "30b5246f2df6aee8d008b7617315f9132956e7f7",
+        "note": "48-new-chat-draft: task typing happens only after New Session opens",
+        "cells_sha256": "ef27c3c7ffd84f2eb220ba2e36ff717c074bdb311bcf924726e0f4d5a84411e2"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

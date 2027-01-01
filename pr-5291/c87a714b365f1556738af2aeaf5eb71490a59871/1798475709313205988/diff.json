@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-after-upgrade",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "140x40",
+        "files": {
+          "png": "chat-after-upgrade@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c87a714b365f1556738af2aeaf5eb71490a59871",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "5ec8ffb0ae600be7ece503b581bd0141b49742d3e62e7a269488be98e94d5708"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "46x30",
+        "files": {
+          "png": "chat-after-upgrade@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c87a714b365f1556738af2aeaf5eb71490a59871",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "97354f51e506d1fe3dbbb2d1eb3894abcbf31de997442d98c3831f1b346091e5"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

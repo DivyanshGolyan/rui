@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "deleted-answer-content",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "deleted-answer-content",
+        "size": "140x40",
+        "files": {
+          "png": "deleted-answer-content@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "848fa251cf93f2652c5b65244a1a45d943c4d9ac",
+        "note": "A Turn answer whose content row a database team deleted from the Store draws a content unavailable line under its Message, below a readable answer",
+        "cells_sha256": "0e9ce0aadfa12fa1c3069d6a32f0ab8faf7b4ed7e689cd36ae3a5f3c5a379963"
+      }
+    },
+    {
+      "name": "deleted-answer-content",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "deleted-answer-content",
+        "size": "46x30",
+        "files": {
+          "png": "deleted-answer-content@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "848fa251cf93f2652c5b65244a1a45d943c4d9ac",
+        "note": "A Turn answer whose content row a database team deleted from the Store draws a content unavailable line under its Message, below a readable answer",
+        "cells_sha256": "e30c40b2e86c939087195015daa1ab4c7307b86ba38b94261e71718c1382c40e"
+      }
+    },
+    {
+      "name": "chat-draft-multiline",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-draft-multiline",
+        "size": "140x40",
+        "files": {
+          "png": "chat-draft-multiline@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "848fa251cf93f2652c5b65244a1a45d943c4d9ac",
+        "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+        "cells_sha256": "0ba75244f336832ecdb18bdf0f1a31783563a5fb2ee6bd3371ee29fe9cacb7be"
+      }
+    },
+    {
+      "name": "chat-draft-multiline",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-draft-multiline",
+        "size": "46x30",
+        "files": {
+          "png": "chat-draft-multiline@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "848fa251cf93f2652c5b65244a1a45d943c4d9ac",
+        "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+        "cells_sha256": "c898f9b0c6a5175f3f039727b23b4f7431fea597f081b8edf0a971ca5e6816b0"
+      }
+    },
+    {
+      "name": "first-message-admitted",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "first-message-admitted",
+        "size": "140x40",
+        "files": {
+          "png": "first-message-admitted@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "848fa251cf93f2652c5b65244a1a45d943c4d9ac",
+        "note": "Enter sends the prospective draft and the same composer shows the first answer in the accepted chat",
+        "cells_sha256": "cb97603a880e1bcb75c62302847ac8bfa21e1d72a975de0724a7e56f4ce63f80"
+      }
+    },
+    {
+      "name": "first-message-admitted",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "first-message-admitted",
+        "size": "46x30",
+        "files": {
+          "png": "first-message-admitted@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "848fa251cf93f2652c5b65244a1a45d943c4d9ac",
+        "note": "Enter sends the prospective draft and the same composer shows the first answer in the accepted chat",
+        "cells_sha256": "c88a5a09d753427e4d02bcf4767de10cd80e76952292654ba847c30ae49fb471"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

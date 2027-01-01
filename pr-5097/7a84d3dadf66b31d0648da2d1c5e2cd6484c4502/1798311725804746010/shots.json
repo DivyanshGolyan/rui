@@ -1,0 +1,184 @@
+[
+  {
+    "name": "settings-model",
+    "size": "140x40",
+    "files": {
+      "png": "settings-model@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Open Settings from the overview, move to Model, and open the shared choice",
+    "cells_sha256": "99310a89762932808cecd2b8b1aac3cc4440bbfa441e6f14a408ffeec4736691"
+  },
+  {
+    "name": "settings-model",
+    "size": "46x30",
+    "files": {
+      "png": "settings-model@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Open Settings from the overview, move to Model, and open the shared choice",
+    "cells_sha256": "1a152addef7cf8c1386dd1b270cee90a8577acfe447ec68da21f522ae6719ffc"
+  },
+  {
+    "name": "settings-model-filter",
+    "size": "140x40",
+    "files": {
+      "png": "settings-model-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Filter the shared settings Model choice by typing sol",
+    "cells_sha256": "937ba88c3f0b0b31cc8ea442a3c50440186928d558a1d5533a59e5280dc8f1d9"
+  },
+  {
+    "name": "settings-model-filter",
+    "size": "46x30",
+    "files": {
+      "png": "settings-model-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Filter the shared settings Model choice by typing sol",
+    "cells_sha256": "32ceac7e9e37df59b92e120ce8a9fe13faaf33afb49590cbeb2aa648c3751b06"
+  },
+  {
+    "name": "start-model",
+    "size": "140x40",
+    "files": {
+      "png": "start-model@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Empty-chat model word opens the shared Model choice alone above the input",
+    "cells_sha256": "6fe375ccd250a604db9d25e0daf90a4ba3bafbb899773f97a5be92452b9fd137"
+  },
+  {
+    "name": "start-model",
+    "size": "46x30",
+    "files": {
+      "png": "start-model@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Empty-chat model word opens the shared Model choice alone above the input",
+    "cells_sha256": "f805b3ee69c671a350c1daf432b5a33e0da51946c01c42c5726a289d402d36b3"
+  },
+  {
+    "name": "chat-info",
+    "size": "140x40",
+    "files": {
+      "png": "chat-info@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+    "cells_sha256": "a7f70a763189800d39644e7c9265a76a5cdee81af37278dd4bc99e11ff8da8cc"
+  },
+  {
+    "name": "chat-info",
+    "size": "46x30",
+    "files": {
+      "png": "chat-info@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+    "cells_sha256": "2f6ddacae8b0815e08413ac1d6061dc58a53aefd6fb8393c222ff89c5068074e"
+  },
+  {
+    "name": "chat-info-model",
+    "size": "140x40",
+    "files": {
+      "png": "chat-info-model@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+    "cells_sha256": "2b393f1b6eefa62c259cbc800ed87fef591327d084bf0de72ef7089288099e62"
+  },
+  {
+    "name": "chat-info-model",
+    "size": "46x30",
+    "files": {
+      "png": "chat-info-model@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+    "cells_sha256": "54e104b4167826b9e476e7ce2133f95cea8eff0f0cb3e5a39a3133e805a57cba"
+  },
+  {
+    "name": "model-picker",
+    "size": "140x40",
+    "files": {
+      "png": "model-picker@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "App settings inline Model value editor with compact matches",
+    "cells_sha256": "99310a89762932808cecd2b8b1aac3cc4440bbfa441e6f14a408ffeec4736691"
+  },
+  {
+    "name": "model-picker",
+    "size": "46x30",
+    "files": {
+      "png": "model-picker@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "App settings inline Model value editor with compact matches",
+    "cells_sha256": "1a152addef7cf8c1386dd1b270cee90a8577acfe447ec68da21f522ae6719ffc"
+  },
+  {
+    "name": "model-filter",
+    "size": "140x40",
+    "files": {
+      "png": "model-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "App settings Model inline value filtered by ter; no separate Filter row",
+    "cells_sha256": "f64ec2802911b8a5dfecee5a917dba707a23928bc52ec2d6c313d7a2eb3d5a57"
+  },
+  {
+    "name": "model-filter",
+    "size": "46x30",
+    "files": {
+      "png": "model-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7a84d3dadf66b31d0648da2d1c5e2cd6484c4502",
+    "note": "App settings Model inline value filtered by ter; no separate Filter row",
+    "cells_sha256": "18e0ea115020a9f9bc3de25c7c142b3d65042d84db813d72035f4727d2bd2542"
+  }
+]

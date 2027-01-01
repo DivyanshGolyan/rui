@@ -1,0 +1,80 @@
+[
+  {
+    "name": "tool-open",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ed4025e116990d103dd7946457f71d39037383ad",
+    "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "772045c872606fbcdccf454b93b901e629088b80d6d4fb4772d7bda8432c85b0"
+  },
+  {
+    "name": "tool-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ed4025e116990d103dd7946457f71d39037383ad",
+    "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "6cf6d0fbfd6e13fc876e0841f6554c9dc5ae62e864badd5470c159d757cf6c17"
+  },
+  {
+    "name": "tool-open-two",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open-two@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ed4025e116990d103dd7946457f71d39037383ad",
+    "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll back up and click List, then show both quiet stored results before and after the sidebar appears",
+    "cells_sha256": "63ebcbc09060b57d2ba56939e8e8829827af4d7ffdd9d4827158cce8d0f2d7eb"
+  },
+  {
+    "name": "tool-open-two",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open-two@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ed4025e116990d103dd7946457f71d39037383ad",
+    "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll back up and click List, then show both quiet stored results before and after the sidebar appears",
+    "cells_sha256": "dedaf735fbc058862677f92d5f952b568d471bc497b0da09ec299c4d00e1c2b2"
+  },
+  {
+    "name": "tool-open-nocolor",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open-nocolor@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ed4025e116990d103dd7946457f71d39037383ad",
+    "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "138425760e88138d63782c4312c076d10a0448e5c95970398c649d5aca7fd3d6"
+  },
+  {
+    "name": "tool-open-nocolor",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open-nocolor@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ed4025e116990d103dd7946457f71d39037383ad",
+    "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "1d6c6bc2f88d99698da3015d86425942e846859d166a8001e49e87a8ef647f86"
+  }
+]

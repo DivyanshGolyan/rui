@@ -1,0 +1,80 @@
+[
+  {
+    "name": "approval",
+    "size": "140x40",
+    "files": {
+      "png": "approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "06f83532ea8c52d9b1a1b142b583475a617b8f3e",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "941703884479fe4f689f2c7e4ee332dc6efede0820905e12ca164b49885a7f7e"
+  },
+  {
+    "name": "approval",
+    "size": "46x30",
+    "files": {
+      "png": "approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "06f83532ea8c52d9b1a1b142b583475a617b8f3e",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "c4e422da03426ce73d89ce316bf5b9c2ff28c199a0afa13fa4f1ba8d6863a464"
+  },
+  {
+    "name": "mcp-configuration-approval",
+    "size": "140x40",
+    "files": {
+      "png": "mcp-configuration-approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "06f83532ea8c52d9b1a1b142b583475a617b8f3e",
+    "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+    "cells_sha256": "c0c3ce1d8f2a31221619821be8a809dbdb754d11c17616ffa72dd464438bf9f1"
+  },
+  {
+    "name": "mcp-configuration-approval",
+    "size": "46x30",
+    "files": {
+      "png": "mcp-configuration-approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "06f83532ea8c52d9b1a1b142b583475a617b8f3e",
+    "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+    "cells_sha256": "658c5378788c4490f58d681ea3cdfc3ea3a10bcf5748dd6aa93a6f504d07daa3"
+  },
+  {
+    "name": "read-image-approval",
+    "size": "140x40",
+    "files": {
+      "png": "read-image-approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "06f83532ea8c52d9b1a1b142b583475a617b8f3e",
+    "note": "Built-in image read awaiting approval; exact local path and no MCP server label",
+    "cells_sha256": "1139264b0d1704a1a5c0fbbf6afd3134b5fcb0e9c5bb5e2f10f68e8f2f8555e0"
+  },
+  {
+    "name": "read-image-approval",
+    "size": "46x30",
+    "files": {
+      "png": "read-image-approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "06f83532ea8c52d9b1a1b142b583475a617b8f3e",
+    "note": "Built-in image read awaiting approval; exact local path and no MCP server label",
+    "cells_sha256": "de40321e8fcb85b05772af1ee0af65bb895a854edbac26fd9c0020821345a41e"
+  }
+]

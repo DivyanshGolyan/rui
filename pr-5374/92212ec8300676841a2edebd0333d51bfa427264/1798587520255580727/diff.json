@@ -1,0 +1,225 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "8f3115f35f74793fc56cd1bb1891223ded4bfaf9009c3dad3674c7a97354feb0"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "b1c1fb64bbe97ea2e5fdb7f9055d3f584e7e6ceb11cf78fb991bfd49e1870022"
+      }
+    },
+    {
+      "name": "settings-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-model",
+        "size": "140x40",
+        "files": {
+          "png": "settings-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "Open Settings from the overview, move to Model, and open the shared choice",
+        "cells_sha256": "99310a89762932808cecd2b8b1aac3cc4440bbfa441e6f14a408ffeec4736691"
+      }
+    },
+    {
+      "name": "settings-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-model",
+        "size": "46x30",
+        "files": {
+          "png": "settings-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "Open Settings from the overview, move to Model, and open the shared choice",
+        "cells_sha256": "1a152addef7cf8c1386dd1b270cee90a8577acfe447ec68da21f522ae6719ffc"
+      }
+    },
+    {
+      "name": "settings-model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "settings-model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "937ba88c3f0b0b31cc8ea442a3c50440186928d558a1d5533a59e5280dc8f1d9"
+      }
+    },
+    {
+      "name": "settings-model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "settings-model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "Filter the shared settings Model choice by typing sol",
+        "cells_sha256": "32ceac7e9e37df59b92e120ce8a9fe13faaf33afb49590cbeb2aa648c3751b06"
+      }
+    },
+    {
+      "name": "settings-connections-signed-out",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-out",
+        "size": "140x40",
+        "files": {
+          "png": "settings-connections-signed-out@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+        "cells_sha256": "313ab2c13e1ee8fb9ff12afc35924bd37ba327b7205dd3136ded599bd6791e84"
+      }
+    },
+    {
+      "name": "settings-connections-signed-out",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings-connections-signed-out",
+        "size": "46x30",
+        "files": {
+          "png": "settings-connections-signed-out@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+        "cells_sha256": "cba6cf75e4606a58d0b4f34171d96a22945b2c60485481f89a8a31d65e818fb5"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "140x40",
+        "files": {
+          "png": "model-picker@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "827deeb10125545b15a6383f3be09d9beb0bdc5375ff88825349286ad414c65b"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "46x30",
+        "files": {
+          "png": "model-picker@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "063f38cc3a6938932448cc1de9e2909511737324ab8b781d45246196975ddd85"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "140x40",
+        "files": {
+          "png": "model-filter@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "6f5d0d9a35914e56651c8e217f77f7c9c711ed4fcbdb8114226faaed434b0b62"
+      }
+    },
+    {
+      "name": "model-filter",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-filter",
+        "size": "46x30",
+        "files": {
+          "png": "model-filter@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "92212ec8300676841a2edebd0333d51bfa427264",
+        "note": "App settings Model inline value filtered by ter; no separate Filter row",
+        "cells_sha256": "91132265b9fd0cb611cda208e73be064f47f9ef10b1ecb0d1dc73bbe800a0f2f"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

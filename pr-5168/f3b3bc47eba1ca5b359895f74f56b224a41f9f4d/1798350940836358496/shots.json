@@ -1,0 +1,106 @@
+[
+  {
+    "name": "appcmds-conversation",
+    "size": "140x40",
+    "files": {
+      "png": "appcmds-conversation@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "Untitled bounded panel shows the first commands and an overflow label",
+    "cells_sha256": "5cddce5b61068c75dfa0831da7234f182bcad2d799426c164035e39c749978b9"
+  },
+  {
+    "name": "appcmds-conversation",
+    "size": "46x30",
+    "files": {
+      "png": "appcmds-conversation@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "Untitled bounded panel shows the first commands and an overflow label",
+    "cells_sha256": "dc89e7f2fd038d73eaa3600593432864f2f742a46c8a301db7cf379fe263277b"
+  },
+  {
+    "name": "slash",
+    "size": "140x40",
+    "files": {
+      "png": "slash@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
+    "cells_sha256": "df357357111377644f3feb3c5d9d9374e895417a580b1d7dfcb31b7c9f10146e"
+  },
+  {
+    "name": "slash",
+    "size": "46x30",
+    "files": {
+      "png": "slash@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
+    "cells_sha256": "9902d2eb1d6ce1563a36328c4e4bc0e992468ae56c2e337ce7c880e48c30dc13"
+  },
+  {
+    "name": "slash-hover",
+    "size": "140x40",
+    "files": {
+      "png": "slash-hover@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
+    "cells_sha256": "7e026b39aad8da01b0ace3a42b29f1e98b0e17242bcb6d38728699a50f77ed56"
+  },
+  {
+    "name": "slash-hover",
+    "size": "46x30",
+    "files": {
+      "png": "slash-hover@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
+    "cells_sha256": "9902d2eb1d6ce1563a36328c4e4bc0e992468ae56c2e337ce7c880e48c30dc13"
+  },
+  {
+    "name": "slash-filter",
+    "size": "140x40",
+    "files": {
+      "png": "slash-filter@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "22-slash-filter",
+    "cells_sha256": "4de9bc4d664cc4312aa60b78eb2495a5b3f682e80b55f48e9e10839dcb986f01"
+  },
+  {
+    "name": "slash-filter",
+    "size": "46x30",
+    "files": {
+      "png": "slash-filter@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b3bc47eba1ca5b359895f74f56b224a41f9f4d",
+    "note": "22-slash-filter",
+    "cells_sha256": "1328ea7ea0a310d2a00205b275399fb4cfa20e6aaf46a1a48f21da8bdabf24ec"
+  }
+]

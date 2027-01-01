@@ -1,0 +1,369 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "appcmds-conversation",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation",
+        "size": "140x40",
+        "files": {
+          "png": "appcmds-conversation@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Untitled bounded panel shows the first commands and an overflow label",
+        "cells_sha256": "a2a06cbf080cc73f3b6f4cb8481b496e24e0575ee129c4b5aea8ef72ef58d570"
+      }
+    },
+    {
+      "name": "appcmds-conversation",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation",
+        "size": "46x30",
+        "files": {
+          "png": "appcmds-conversation@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Untitled bounded panel shows the first commands and an overflow label",
+        "cells_sha256": "7ad892caf3cdaace3e796b8f0f4574d98c4ea3ff589b4716573ab22b90b1c6dd"
+      }
+    },
+    {
+      "name": "appcmds-conversation-end",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation-end",
+        "size": "140x40",
+        "files": {
+          "png": "appcmds-conversation-end@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Moving selection scrolls the bounded panel to the last command",
+        "cells_sha256": "ea43a851641394853ca264ef553297b3223ed06fb16c106e6ac11f9fcabb7d44"
+      }
+    },
+    {
+      "name": "appcmds-conversation-end",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation-end",
+        "size": "46x30",
+        "files": {
+          "png": "appcmds-conversation-end@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Moving selection scrolls the bounded panel to the last command",
+        "cells_sha256": "e20b41631933272194f3ef06ad588f9ad07bafb837fc510c87bded73513214ae"
+      }
+    },
+    {
+      "name": "appcmds-agent-commands",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "appcmds-agent-commands",
+        "size": "140x40",
+        "files": {
+          "png": "appcmds-agent-commands@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Short chat phrases plus a long loaded-skill description, ellipsized at narrow width",
+        "cells_sha256": "a7a35b4972b60ef72ffc40a8ffd6c1e509b3d2f41972ac0b255dc4eaf34d62dd"
+      }
+    },
+    {
+      "name": "appcmds-agent-commands",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "appcmds-agent-commands",
+        "size": "46x30",
+        "files": {
+          "png": "appcmds-agent-commands@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Short chat phrases plus a long loaded-skill description, ellipsized at narrow width",
+        "cells_sha256": "7609ded9a5f8a2fa38b5f48a1a47710294945f23df6e04e22a0ad44b00318c8c"
+      }
+    },
+    {
+      "name": "slashlist-help",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-help",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-help@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "b2953778b8ec6f125c72c3f0a7e8f02611feab64c0a520d1118596b41acb51a7"
+      }
+    },
+    {
+      "name": "slashlist-help",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-help",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-help@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, night: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "5b482e7964c0a03ff169d84551a96727ef6c39c8e300f363b848dbf749e4cc18"
+      }
+    },
+    {
+      "name": "slashlist-description",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-description",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-description@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "6c641bba19d93fb4a46d7dc09cdf9723b6c6b212592c40db1d0c19d26dbb8b78"
+      }
+    },
+    {
+      "name": "slashlist-description",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-description",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-description@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, night: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "24c1af2d8c2ff38b23a6c27ac1892af7a6870a16ecaba1bed06c818aeeea514d"
+      }
+    },
+    {
+      "name": "slashlist-known",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-known",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-known@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, night: a command Rui knows is drawn in the command colour; descriptions holding new follow",
+        "cells_sha256": "cfe7092ecf99286c981e5b34106467e1e7015225076f65aeaa41317e85977acf"
+      }
+    },
+    {
+      "name": "slashlist-known",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-known",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-known@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, night: a command Rui knows is drawn in the command colour; descriptions holding new follow",
+        "cells_sha256": "4b5597930cac720483f230c7972b7770c12512521e3ca6cd2880b90458734894"
+      }
+    },
+    {
+      "name": "slashlist-help-day",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-help-day",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-help-day@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, day: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "dc3230458a64b6cdf5459b35de220cd46433133c4dfed599fc6f3e0fb2ebc1db"
+      }
+    },
+    {
+      "name": "slashlist-help-day",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-help-day",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-help-day@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, day: /help ranks the exact skill first, then a name holding help, matched part bold",
+        "cells_sha256": "9ee4c11f92aa8454dd121d81a6ff9bff198d6dd9d8b247d5532fc876a609b645"
+      }
+    },
+    {
+      "name": "slashlist-description-day",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-description-day",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-description-day@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, day: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "288a6801c04663ded12ca4a261fae53e80f98685d42d0133036f4aaade40135f"
+      }
+    },
+    {
+      "name": "slashlist-description-day",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-description-day",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-description-day@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, day: a word only skill descriptions hold lists them, the description's match bold",
+        "cells_sha256": "ad0d0ff7e28992339afcc3147fa729e779165ad0693192262c8b40f5bd3c76ac"
+      }
+    },
+    {
+      "name": "slashlist-known-day",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "slashlist-known-day",
+        "size": "140x40",
+        "files": {
+          "png": "slashlist-known-day@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, day: a command Rui knows is drawn in the command colour; descriptions holding new follow",
+        "cells_sha256": "f9008223bebcd9b028e2d07a2c0e4b507de961d0d726051b8a67736700689ad1"
+      }
+    },
+    {
+      "name": "slashlist-known-day",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "slashlist-known-day",
+        "size": "46x30",
+        "files": {
+          "png": "slashlist-known-day@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "Slash list, day: a command Rui knows is drawn in the command colour; descriptions holding new follow",
+        "cells_sha256": "c0815c508303f86ed6330d115b811e6690ea68face6f04eeebff4615bb70ddc6"
+      }
+    },
+    {
+      "name": "misused-command",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "misused-command",
+        "size": "140x40",
+        "files": {
+          "png": "misused-command@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "The retired command stays local and misused commands still give usage",
+        "cells_sha256": "dbc8df5aa8c0756941b400c35b24c51b4d88a6168140cebe4ffdfc21b2a2b012"
+      }
+    },
+    {
+      "name": "misused-command",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "misused-command",
+        "size": "46x30",
+        "files": {
+          "png": "misused-command@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "6fc586731aa9fde0845734fea4c9942a994e800e",
+        "note": "The retired command stays local and misused commands still give usage",
+        "cells_sha256": "04eb5fbcfd8b4045db691d883e6a49478a0bc355239b7402c6d3638901e7707e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

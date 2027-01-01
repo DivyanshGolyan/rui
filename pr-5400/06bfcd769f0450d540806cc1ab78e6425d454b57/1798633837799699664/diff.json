@@ -1,0 +1,171 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "140x40",
+        "files": {
+          "png": "chat-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "6884c8afe37f99bd6086031c5361b5652d1135662d38c5079f6afc473109580c"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "46x30",
+        "files": {
+          "png": "chat-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "bc8f85018c5320b9680d5fc7823d69b86d90e9ad1857b8a63935d58157582b3d"
+      }
+    },
+    {
+      "name": "stop",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "stop",
+        "size": "140x40",
+        "files": {
+          "png": "stop@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "The first settled chat frame and its list row agree: Stopped, with no old answer preview",
+        "cells_sha256": "f12bdf9775c388b8fb1a4c57e4b4f1490a323b347d478bdf8f42d6d3b6429e70"
+      }
+    },
+    {
+      "name": "stopped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "stopped",
+        "size": "140x40",
+        "files": {
+          "png": "stopped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+        "cells_sha256": "c9a09d581813e6e78620a123cac9fac09d6c272e14ec8239f3138ace8b2c0042"
+      }
+    },
+    {
+      "name": "stopped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "stopped",
+        "size": "46x30",
+        "files": {
+          "png": "stopped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+        "cells_sha256": "9e0295545d1c7b9c00708a89cb780555f9ae46112e0fed441d7d817144380dc8"
+      }
+    },
+    {
+      "name": "chat-info-rename",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-rename",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-rename@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "Before Enter, Rename is selected for a name that starts with a combining mark.",
+        "cells_sha256": "77c11c6e83b2f49e78d4c625463c16dfd6fed07037deacda9c9e503e91614c0f"
+      }
+    },
+    {
+      "name": "chat-info-rename",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-rename",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-rename@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "Before Enter, Rename is selected for a name that starts with a combining mark.",
+        "cells_sha256": "c5e323312eab2050fdfc8ef59ad3bddff3f6b1c78935ccc46188309feeb95788"
+      }
+    },
+    {
+      "name": "chat-info-archive",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-archive",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-archive@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "Arrow focus on the horizontal action row; copied feedback uses the existing notice lifetime.",
+        "cells_sha256": "78ab918d5b7fc1af4f4517921d6dea480a71914c526e0621dcc18c15474c3790"
+      }
+    },
+    {
+      "name": "chat-info-archive",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-archive",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-archive@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "06bfcd769f0450d540806cc1ab78e6425d454b57",
+        "note": "Arrow focus on the horizontal action row; copied feedback uses the existing notice lifetime.",
+        "cells_sha256": "b780d70b7fb849b43e3d655d3ece657eef7263f9c90c27a32ab9c1d3c1687ad0"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

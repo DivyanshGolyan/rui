@@ -1,0 +1,106 @@
+[
+  {
+    "name": "fold-mixed-activity",
+    "size": "140x40",
+    "files": {
+      "png": "fold-mixed-activity@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "The hosted web action and the local Bash call share the grouped row gutter",
+    "cells_sha256": "5bcc0cfda642f1ba4b44483bc2eb88dfff72505c6eaea3f98a4e5a27e7f3d8bf"
+  },
+  {
+    "name": "fold-mixed-activity",
+    "size": "46x30",
+    "files": {
+      "png": "fold-mixed-activity@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "The hosted web action and the local Bash call share the grouped row gutter",
+    "cells_sha256": "116fa7a5d7b7ed217b56f4c23b6f85828650d4ee1528b4548903962a577e143b"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "140x40",
+    "files": {
+      "png": "chat-scrolled@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "1825259326424ce9b3d6c3cbdb3d45d1859ae50e2dcb3e2aef77a182d088b66a"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "46x30",
+    "files": {
+      "png": "chat-scrolled@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "8a84225dababaafd55b82bcd2b337c368ed6d5182859ab6cf48cfaab9383c1a3"
+  },
+  {
+    "name": "chat-top",
+    "size": "140x40",
+    "files": {
+      "png": "chat-top@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "12-conversation-top",
+    "cells_sha256": "2c406bb4f53a2995a28ebe9bdd53ad4a5ce08c7acd63139fe309bccdc0180eb9"
+  },
+  {
+    "name": "chat-top",
+    "size": "46x30",
+    "files": {
+      "png": "chat-top@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "12-conversation-top",
+    "cells_sha256": "8a84225dababaafd55b82bcd2b337c368ed6d5182859ab6cf48cfaab9383c1a3"
+  },
+  {
+    "name": "chat-new-below",
+    "size": "140x40",
+    "files": {
+      "png": "chat-new-below@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+    "cells_sha256": "be099b7a0ace2d78b8728608c77a6a46a540036cb7499cacd00b031fae3cdaac"
+  },
+  {
+    "name": "chat-new-below",
+    "size": "46x30",
+    "files": {
+      "png": "chat-new-below@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "380b65cdfd3fb25660f89afa71fb9f6ad29f7add",
+    "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+    "cells_sha256": "130bf5893f7914d6cec734b2b34f825db202c5b78f65806c8c953a2029465196"
+  }
+]

@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "settings",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "140x40",
+        "files": {
+          "png": "settings@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "8f3115f35f74793fc56cd1bb1891223ded4bfaf9009c3dad3674c7a97354feb0"
+      }
+    },
+    {
+      "name": "settings",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "settings",
+        "size": "46x30",
+        "files": {
+          "png": "settings@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+        "cells_sha256": "b1c1fb64bbe97ea2e5fdb7f9055d3f584e7e6ceb11cf78fb991bfd49e1870022"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "140x40",
+        "files": {
+          "png": "start-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "f4fbab55fc2a89c55d35e5e8218a7583606286389a64a75e47c1323c63d8146e"
+      }
+    },
+    {
+      "name": "start-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-effort",
+        "size": "46x30",
+        "files": {
+          "png": "start-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "Tab Tab Enter opens the shared Effort choice alone above the input",
+        "cells_sha256": "572ddae4ea231cfa6a4ffcd6765aa52e205a856b17b387a0c9cef9ff67265d59"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "140x40",
+        "files": {
+          "png": "chat-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "a8a5cba6a6106de612d56523c18cbce8acb2164f32d958c922bd1b8c3991ad2c"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "46x30",
+        "files": {
+          "png": "chat-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "f1f14cdf574c8556198e7c3ae15dbbd473019d5ca6b4b9d5dcf3f3871281650c"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "140x40",
+        "files": {
+          "png": "model-picker@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "99310a89762932808cecd2b8b1aac3cc4440bbfa441e6f14a408ffeec4736691"
+      }
+    },
+    {
+      "name": "model-picker",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-picker",
+        "size": "46x30",
+        "files": {
+          "png": "model-picker@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "ec0d4c0bc88b9413f905eee01ec2aa2660771df2",
+        "note": "App settings inline Model value editor with compact matches",
+        "cells_sha256": "1a152addef7cf8c1386dd1b270cee90a8577acfe447ec68da21f522ae6719ffc"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

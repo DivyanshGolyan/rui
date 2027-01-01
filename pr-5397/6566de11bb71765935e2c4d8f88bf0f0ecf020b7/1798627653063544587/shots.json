@@ -1,0 +1,93 @@
+[
+  {
+    "name": "stop",
+    "size": "140x40",
+    "files": {
+      "png": "stop@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "The first settled chat frame and its list row agree: Stopped, with no old answer preview",
+    "cells_sha256": "9baef2979844e6524e6aa49bd57f8613dad4ab6b741be887a119d86ffa5ca571"
+  },
+  {
+    "name": "stopped",
+    "size": "140x40",
+    "files": {
+      "png": "stopped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "e93666608c75f0208fbd5afcb8f7720866bc4d78da716d32f4db9a06a5baca8b"
+  },
+  {
+    "name": "stopped",
+    "size": "46x30",
+    "files": {
+      "png": "stopped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "9e0295545d1c7b9c00708a89cb780555f9ae46112e0fed441d7d817144380dc8"
+  },
+  {
+    "name": "host-stopped-chat",
+    "size": "46x30",
+    "files": {
+      "png": "host-stopped-chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "60b-host-down-conversation",
+    "cells_sha256": "5f847273f011f67c310e22d5f4ce15c80ba4f822d920fb1e7164d8e106e82c7f"
+  },
+  {
+    "name": "host-stopped-chat",
+    "size": "140x40",
+    "files": {
+      "png": "host-stopped-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "60b-host-down-conversation",
+    "cells_sha256": "78ebee776db04ae118a1412ff9827a903e425886b3b6966b53c6a6f85c5a7e10"
+  },
+  {
+    "name": "host-back",
+    "size": "140x40",
+    "files": {
+      "png": "host-back@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "61-host-back",
+    "cells_sha256": "684b05ead83e1498108ace42b42212a6f6059090c5b15627a99221712e2f7e1e"
+  },
+  {
+    "name": "host-back",
+    "size": "46x30",
+    "files": {
+      "png": "host-back@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6566de11bb71765935e2c4d8f88bf0f0ecf020b7",
+    "note": "61-host-back",
+    "cells_sha256": "b70da5444c01728929c54c932d3dbdd415d395f1f409779d44b4033804e59954"
+  }
+]

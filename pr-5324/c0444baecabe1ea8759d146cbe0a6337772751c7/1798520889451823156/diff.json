@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "quiet-overview",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-overview",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-overview@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c0444baecabe1ea8759d146cbe0a6337772751c7",
+        "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
+        "cells_sha256": "d8dd2139381a832a1e11456a0ad60afd8ef8f07d48dbda7d21ad94a5ebe0ebba"
+      }
+    },
+    {
+      "name": "quiet-overview",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "quiet-overview",
+        "size": "46x30",
+        "files": {
+          "png": "quiet-overview@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c0444baecabe1ea8759d146cbe0a6337772751c7",
+        "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
+        "cells_sha256": "2806dc9d35818b5ebbaab5366c37a35de39839252db2ac8ebaf62c5f379fdf04"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "140x40",
+        "files": {
+          "png": "chat-failed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c0444baecabe1ea8759d146cbe0a6337772751c7",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "f99cd16ddbea785497c461e6f708dc2ead9692e4a1b066ed994478cec50c78b7"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "46x30",
+        "files": {
+          "png": "chat-failed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "c0444baecabe1ea8759d146cbe0a6337772751c7",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "900f58670763ed98f4c4a703628582c32c6af83089759af6126bd20ccad319d1"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

@@ -1,0 +1,132 @@
+[
+  {
+    "name": "send-failed-night",
+    "size": "140x40",
+    "files": {
+      "png": "send-failed-night@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+    "cells_sha256": "234d4e2e3ba03029d146632232e4d73009a8e28c2e676a2f940fb30c9e52d0a1"
+  },
+  {
+    "name": "send-failed-night",
+    "size": "46x30",
+    "files": {
+      "png": "send-failed-night@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+    "cells_sha256": "68833ede8f02a212f577bc7e6046db35bfc15b89f8fad264970d8858f6154c40"
+  },
+  {
+    "name": "chat-draft-kept",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-kept@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "chat draft and caret kept after Esc and reopening",
+    "cells_sha256": "3bf3b38216a0d222468b6318a9ee5a64092ab27fe3af52f6aed121d8a31f3bbf"
+  },
+  {
+    "name": "chat-draft-kept",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-kept@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "chat draft and caret kept after Esc and reopening",
+    "cells_sha256": "377d5672d879d6048d7ebce0be2f1467d0fc57a759b006b9346104492aa79a35"
+  },
+  {
+    "name": "chat-failed",
+    "size": "140x40",
+    "files": {
+      "png": "chat-failed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+    "cells_sha256": "5d585c53726eacf6511fac49ef0ce2556de4f7d02fcbda7b2148f0ca2a3979ae"
+  },
+  {
+    "name": "chat-failed",
+    "size": "46x30",
+    "files": {
+      "png": "chat-failed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+    "cells_sha256": "900f58670763ed98f4c4a703628582c32c6af83089759af6126bd20ccad319d1"
+  },
+  {
+    "name": "approval-typing",
+    "size": "140x40",
+    "files": {
+      "png": "approval-typing@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "17c-approval-typing: the retained draft does not hide request overflow",
+    "cells_sha256": "f644b44d9c0cbeec41b6c4c0973defc70110c71915be8e994619fd15c0a43e0e"
+  },
+  {
+    "name": "approval-typing",
+    "size": "46x30",
+    "files": {
+      "png": "approval-typing@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "17c-approval-typing: the retained draft does not hide request overflow",
+    "cells_sha256": "388d2f8798751041360d0262c90c555a579f656240fc4dc7961d342ac6e54bfc"
+  },
+  {
+    "name": "chat-retried",
+    "size": "140x40",
+    "files": {
+      "png": "chat-retried@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
+    "cells_sha256": "f19301e15eaa7a81ed2edd503d14b9d0766239ba88b8fd28d3337cca13c4a4b8"
+  },
+  {
+    "name": "chat-retried",
+    "size": "46x30",
+    "files": {
+      "png": "chat-retried@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "58b85bec62927e843b06684d750c230bc94932be",
+    "note": "ctrl+r retries the failed chat and leaves its draft in the composer after the answer arrives",
+    "cells_sha256": "5e39f8b57aeb4c86c9132612ac71e5a8cf4967d3004b0593360d1281e6a15efd"
+  }
+]

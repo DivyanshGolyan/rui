@@ -1,0 +1,132 @@
+[
+  {
+    "name": "archive-state",
+    "size": "140x40",
+    "files": {
+      "png": "archive-state@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "Archive confirmation is one durable left fact; editable model/effort precede the optional name, on the last terminal row",
+    "cells_sha256": "e1dd43988ca759d74512551e8931e23687dfe316f16cbe06075c16ee7b96fdc9"
+  },
+  {
+    "name": "archive-state",
+    "size": "46x30",
+    "files": {
+      "png": "archive-state@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "Archive confirmation is one durable left fact; editable model/effort precede the optional name, on the last terminal row",
+    "cells_sha256": "90d946ea0dc63363700e70e981afa7d4624760b2e3970dae4e61732b6f88d1bc"
+  },
+  {
+    "name": "tools-running",
+    "size": "140x40",
+    "files": {
+      "png": "tools-running@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
+    "cells_sha256": "2485807316730d10a554c2811e7b00c97e17c7bba5f5a8c57bf9f3fff1446391"
+  },
+  {
+    "name": "tools-running",
+    "size": "46x30",
+    "files": {
+      "png": "tools-running@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
+    "cells_sha256": "eab23905d05885848ab22cbee89a46ebbf85be3c499d24daa42813e34ed7b776"
+  },
+  {
+    "name": "stop",
+    "size": "140x40",
+    "files": {
+      "png": "stop@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "The first settled chat frame and its list row agree: Stopped, with no old answer preview",
+    "cells_sha256": "e348af2ec405be54a64af544fcffd7387cefc8a366404d958eb390c9508ab1ca"
+  },
+  {
+    "name": "stop-narrow",
+    "size": "46x30",
+    "files": {
+      "png": "stop-narrow@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "A fresh settled stop in the narrow chat; its list pane is hidden",
+    "cells_sha256": "b265ac3e76a8a90333a7302999cd5537dca4075fbc6733b28480b47d6205dc65"
+  },
+  {
+    "name": "stopped",
+    "size": "140x40",
+    "files": {
+      "png": "stopped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "83883090c463bb918b2eaec8eddfb0aa864d653abe21f244c2f17f2ceb243ff7"
+  },
+  {
+    "name": "stopped",
+    "size": "46x30",
+    "files": {
+      "png": "stopped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "9e0295545d1c7b9c00708a89cb780555f9ae46112e0fed441d7d817144380dc8"
+  },
+  {
+    "name": "exit",
+    "size": "46x30",
+    "files": {
+      "png": "exit@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "81-exit: quiescent main-screen diagnostic after Rui exits",
+    "cells_sha256": "d71c74215b7cb527418e9f76c20c5caf3a7246c33f821d0ad412e6458f33074b"
+  },
+  {
+    "name": "exit",
+    "size": "140x40",
+    "files": {
+      "png": "exit@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fb7ec127923fff225a4307ee1dad30459d8f86b2",
+    "note": "81-exit: quiescent main-screen diagnostic after Rui exits",
+    "cells_sha256": "ab6aeccdb7c4e2094b91b18c89dc4dbcb4d08166b4cb24cff130df0dfb2506d2"
+  }
+]

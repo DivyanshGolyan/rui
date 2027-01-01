@@ -1,0 +1,54 @@
+[
+  {
+    "name": "chat-queued",
+    "size": "140x40",
+    "files": {
+      "png": "chat-queued@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "286c8af24b1100ae6e2e9735040958f1a6a3babd",
+    "note": "13d-queued-message: owns its slow Turn instead of borrowing chat-working work",
+    "cells_sha256": "590fc4709d394513d16dd3f62a42e5fdb62728765644d0d9bfe5c5ef394e6d84"
+  },
+  {
+    "name": "chat-queued",
+    "size": "46x30",
+    "files": {
+      "png": "chat-queued@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "286c8af24b1100ae6e2e9735040958f1a6a3babd",
+    "note": "13d-queued-message: owns its slow Turn instead of borrowing chat-working work",
+    "cells_sha256": "45df166cffc3d8243b9062f0961276191663c9fb7ae9e314d3cdc54f1de8ee8b"
+  },
+  {
+    "name": "stopped",
+    "size": "140x40",
+    "files": {
+      "png": "stopped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "286c8af24b1100ae6e2e9735040958f1a6a3babd",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "c45cfa239aae5bd08e4fbfd67003f9a7ab7073a48ea0de3faf446ee447547e45"
+  },
+  {
+    "name": "stopped",
+    "size": "46x30",
+    "files": {
+      "png": "stopped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "286c8af24b1100ae6e2e9735040958f1a6a3babd",
+    "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
+    "cells_sha256": "9e0295545d1c7b9c00708a89cb780555f9ae46112e0fed441d7d817144380dc8"
+  }
+]

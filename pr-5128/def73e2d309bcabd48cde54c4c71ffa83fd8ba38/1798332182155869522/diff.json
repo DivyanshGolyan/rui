@@ -1,0 +1,225 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "sidebar-current",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-current",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-current@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "e69f41fd3893ffae0a35f91a333450bd1d00e591570228a37f91adefe6239ddc"
+      }
+    },
+    {
+      "name": "sidebar-current",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-current",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-current@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "0019a9ab113286022aefefb8a83df5e27f9c4430682a0702ae6bd1c5ad36a889"
+      }
+    },
+    {
+      "name": "sidebar-available",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-available",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-available@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "c41fde2d7e43bd9c986570dfd615e2ea1e80f1f796fdbd5175a158bd824d9fc9"
+      }
+    },
+    {
+      "name": "sidebar-available",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-available",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-available@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "c16d76ae651c2ab6d81b4743a76d0fef528f20433c1bffdfd380fa51ff878651"
+      }
+    },
+    {
+      "name": "sidebar-updating",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-updating",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-updating@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "b046b73ee2be91354745067064206e910b6ff056e3ab44818c1e602a38a17e82"
+      }
+    },
+    {
+      "name": "sidebar-updating",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-updating",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-updating@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "4d31a25c74918dfdaa09a0f9f6a719685c87820a71d168348f45324131979da8"
+      }
+    },
+    {
+      "name": "sidebar-failure",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "sidebar-failure",
+        "size": "140x40",
+        "files": {
+          "png": "sidebar-failure@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "8664bb29279828df28f4afe6fbb191df043e1fb050b0d8dc8396825b79747f30"
+      }
+    },
+    {
+      "name": "sidebar-failure",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "sidebar-failure",
+        "size": "46x30",
+        "files": {
+          "png": "sidebar-failure@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "47ac4d80bf12676fd2a508bec988e9ab39c047166daffda2106512f20c0e869c"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "140x40",
+        "files": {
+          "png": "chat-after-upgrade@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "5ec8ffb0ae600be7ece503b581bd0141b49742d3e62e7a269488be98e94d5708"
+      }
+    },
+    {
+      "name": "chat-after-upgrade",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-after-upgrade",
+        "size": "46x30",
+        "files": {
+          "png": "chat-after-upgrade@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; comparison uses native controls on each revision",
+        "cells_sha256": "97354f51e506d1fe3dbbb2d1eb3894abcbf31de997442d98c3831f1b346091e5"
+      }
+    },
+    {
+      "name": "day-sidebar-current",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "day-sidebar-current",
+        "size": "140x40",
+        "files": {
+          "png": "day-sidebar-current@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "89e135391f7c85ca08128aca576d78eb7dab1726759caa50b7cc0a3a7a0b4520"
+      }
+    },
+    {
+      "name": "day-sidebar-current",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "day-sidebar-current",
+        "size": "46x30",
+        "files": {
+          "png": "day-sidebar-current@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "def73e2d309bcabd48cde54c4c71ffa83fd8ba38",
+        "note": "Real release HTTP discovery and managed install; divider above Settings with memory or an update, current version hidden",
+        "cells_sha256": "95e297036a533683c1dad2ad66e8806ae81ff08e232764027824b9018db68cf1"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

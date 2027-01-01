@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "send-optimistic-night",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "send-optimistic-night",
+        "size": "140x40",
+        "files": {
+          "png": "send-optimistic-night@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; capture before the admission deadline with an empty composer",
+        "cells_sha256": "d6d84eac53891a0d6e12418e48f5bd7eb6b7cdecb25957397b639d30191878b0"
+      }
+    },
+    {
+      "name": "send-optimistic-night",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "send-optimistic-night",
+        "size": "46x30",
+        "files": {
+          "png": "send-optimistic-night@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; capture before the admission deadline with an empty composer",
+        "cells_sha256": "196bf37bc8d6c77ba267900e3311fd01a65696bcbd77b06bf63db85802e544d3"
+      }
+    },
+    {
+      "name": "send-failed-night",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "send-failed-night",
+        "size": "140x40",
+        "files": {
+          "png": "send-failed-night@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "2b9cff9506be0d2438b93a4cf933f82fde9da8e1f888935aa6b22d14d6b1155a"
+      }
+    },
+    {
+      "name": "send-failed-night",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "send-failed-night",
+        "size": "46x30",
+        "files": {
+          "png": "send-failed-night@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "3bd1c04182ffebd574b8e8a4d7028b58262464d30afa6588c6b5683d70fc3014"
+      }
+    },
+    {
+      "name": "chat-scrolled",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-scrolled",
+        "size": "140x40",
+        "files": {
+          "png": "chat-scrolled@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "11-conversation-scrolled",
+        "cells_sha256": "7d93a9208d8ec5233aa2291aab5fd3e6496b54ba4bb470ef928bfc610e448eb2"
+      }
+    },
+    {
+      "name": "chat-scrolled",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-scrolled",
+        "size": "46x30",
+        "files": {
+          "png": "chat-scrolled@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "11-conversation-scrolled",
+        "cells_sha256": "02c10603a330e1c63418022a611c5f5525bed95336bcbb9abcdfcf06f796e292"
+      }
+    },
+    {
+      "name": "chat-info",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+        "cells_sha256": "8b0ce6dea7ed7b774c94f11a93b54d7da16411739b16413b70829d836b397914"
+      }
+    },
+    {
+      "name": "chat-info",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b4e8fb5e08a0acf26429299d9071355e01e406d2",
+        "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+        "cells_sha256": "2f6ddacae8b0815e08413ac1d6061dc58a53aefd6fb8393c222ff89c5068074e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

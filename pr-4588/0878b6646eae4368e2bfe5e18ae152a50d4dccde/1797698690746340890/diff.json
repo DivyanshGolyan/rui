@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chatfeed-night-blank-line",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chatfeed-night-blank-line",
+        "size": "140x40",
+        "files": {
+          "png": "chatfeed-night-blank-line@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0878b6646eae4368e2bfe5e18ae152a50d4dccde",
+        "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
+        "cells_sha256": "06614afc1112d60418cd039cb7315c81280f86d636baef60a580a4a5302dd614"
+      }
+    },
+    {
+      "name": "chatfeed-night-blank-line",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chatfeed-night-blank-line",
+        "size": "46x30",
+        "files": {
+          "png": "chatfeed-night-blank-line@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0878b6646eae4368e2bfe5e18ae152a50d4dccde",
+        "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
+        "cells_sha256": "28b3d0586550aa7d40f9b222e2c7fa0d34cce78928f037b86efc38fe60326e65"
+      }
+    },
+    {
+      "name": "chatfeed-day-blank-line",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chatfeed-day-blank-line",
+        "size": "140x40",
+        "files": {
+          "png": "chatfeed-day-blank-line@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0878b6646eae4368e2bfe5e18ae152a50d4dccde",
+        "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
+        "cells_sha256": "f6fa1d12ae6efc11e9197ccccd6b587b0619edccd0d12e5d13b58412f0ca9325"
+      }
+    },
+    {
+      "name": "chatfeed-day-blank-line",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chatfeed-day-blank-line",
+        "size": "46x30",
+        "files": {
+          "png": "chatfeed-day-blank-line@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0878b6646eae4368e2bfe5e18ae152a50d4dccde",
+        "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
+        "cells_sha256": "f91faee8687c624c24b099b271405252f9f20fd00ab084fd7773982499fb3396"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

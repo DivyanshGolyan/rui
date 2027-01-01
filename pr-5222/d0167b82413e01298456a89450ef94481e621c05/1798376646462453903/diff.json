@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "6489c465b46433a2da73ee1a81476c5751af802073e468d97ed1ec61d430f2fc"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "c2d707ad9a5d5da2c0b2ce16e9cdab676efc2b84b3fba396cfe590eb51a3544e"
+      }
+    },
+    {
+      "name": "message-open-in-place",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-open-in-place",
+        "size": "140x40",
+        "files": {
+          "png": "message-open-in-place@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "A long sent message opens in place: every line shows in the feed, ending in the mark that closes it.",
+        "cells_sha256": "da55414ba3af01c0a23c8117051d865630c9c0d8d8b2e03e5432b65b2e30cf12"
+      }
+    },
+    {
+      "name": "tool-output-pieces",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-output-pieces",
+        "size": "140x40",
+        "files": {
+          "png": "tool-output-pieces@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "A 3,000-line output opens whole and reads in pieces as you scroll; deep inside it the tool's heading and the Output label stay pinned on top",
+        "cells_sha256": "616cec8ab6e60f4706488d8bf724e8b6fcf65dfe2643988e5832f2b1f3d556f2"
+      }
+    },
+    {
+      "name": "chat-new-below",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-new-below",
+        "size": "140x40",
+        "files": {
+          "png": "chat-new-below@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+        "cells_sha256": "caa20a2010d21650da22a6abb9e79233fa504cf77ea33796dfb1325339959f13"
+      }
+    },
+    {
+      "name": "chat-new-below",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-new-below",
+        "size": "46x30",
+        "files": {
+          "png": "chat-new-below@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
+        "cells_sha256": "cdd52c6911cd7f9e632d4690169c06ac7b75cd06ef02de88e89190c6cff8566f"
+      }
+    },
+    {
+      "name": "mermaid-labels",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "mermaid-labels",
+        "size": "140x40",
+        "files": {
+          "png": "mermaid-labels@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+        "cells_sha256": "090cdd7445cd3769a4662d681cca2d2ed8e245dbdfa637f78c480278b1740fc9"
+      }
+    },
+    {
+      "name": "mermaid-labels",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "mermaid-labels",
+        "size": "46x30",
+        "files": {
+          "png": "mermaid-labels@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d0167b82413e01298456a89450ef94481e621c05",
+        "note": "A Mermaid preview keeps a middle dot, a bullet and a marker for an unavailable character in a readable label",
+        "cells_sha256": "94b71b7a2a8478bb868f378d78c58bdfb61e69a7a481ee6136f41fb2ed33c433"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

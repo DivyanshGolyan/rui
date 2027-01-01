@@ -1,0 +1,63 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "search-lands-message",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-message",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-message@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e19f4d31bf4affecf0d773e70ff12515445e5aed",
+        "note": "Opening a message match highlights the matching reply with the composer focused.",
+        "cells_sha256": "dbb2829aa993c84dc72ab53d79533224b16f8db6f06edd15a7af71d0b149ccbd"
+      }
+    },
+    {
+      "name": "search-edit-after-landing",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-edit-after-landing",
+        "size": "140x40",
+        "files": {
+          "png": "search-edit-after-landing@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e19f4d31bf4affecf0d773e70ff12515445e5aed",
+        "note": "Typing removes the highlight while the reply stays in view.",
+        "cells_sha256": "d16ab3f538876576bcc1592682660544e4e1c4ca5008582a33dcddbd79d7fcfa"
+      }
+    },
+    {
+      "name": "search-lands-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-tool",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "e19f4d31bf4affecf0d773e70ff12515445e5aed",
+        "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+        "cells_sha256": "2bad2aa58c0ceb1e85db1c6a51b668fff3e834627170e5957af92e69df52b040"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

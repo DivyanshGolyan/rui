@@ -1,0 +1,106 @@
+[
+  {
+    "name": "appcmds-new",
+    "size": "140x40",
+    "files": {
+      "png": "appcmds-new@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "The alias opens a prospective composer with no saved Session",
+    "cells_sha256": "20a3d8aa362fe9b7dbc1479febf9dc8dacf8c639878fb4b9fdea445e6a6515e1"
+  },
+  {
+    "name": "appcmds-new",
+    "size": "46x30",
+    "files": {
+      "png": "appcmds-new@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "The alias opens a prospective composer with no saved Session",
+    "cells_sha256": "9a67731711c73143816a35f9f7b1c5e7dfaad9f473495e87177b460f3f068bb7"
+  },
+  {
+    "name": "first-run",
+    "size": "140x40",
+    "files": {
+      "png": "first-run@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "Centered guided account chooser; no Session or chat composer is created",
+    "cells_sha256": "5769901c05f8f86242a09126648cfcb24247d890b58b7b2ace85499ff541f4c7"
+  },
+  {
+    "name": "first-run",
+    "size": "46x30",
+    "files": {
+      "png": "first-run@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "Centered guided account chooser; no Session or chat composer is created",
+    "cells_sha256": "7112b5d7c193e789ef4dbfd054911855b96144242397d2eeb1618c64bebc3c70"
+  },
+  {
+    "name": "start-model",
+    "size": "140x40",
+    "files": {
+      "png": "start-model@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "Empty-chat model word opens the shared Model choice alone above the input",
+    "cells_sha256": "bdc96c337af9b20921e24f5ba4c13cbc7f76b73752f7152d1ebafa1c41f89a80"
+  },
+  {
+    "name": "start-model",
+    "size": "46x30",
+    "files": {
+      "png": "start-model@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "Empty-chat model word opens the shared Model choice alone above the input",
+    "cells_sha256": "f805b3ee69c671a350c1daf432b5a33e0da51946c01c42c5726a289d402d36b3"
+  },
+  {
+    "name": "start-draft",
+    "size": "140x40",
+    "files": {
+      "png": "start-draft@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "48-new-chat-draft: task typing happens only after New Session opens",
+    "cells_sha256": "1d1b050431666e8ece0cf244f5788a26b0dad4c51f397664d8d10b7b5fd46bc5"
+  },
+  {
+    "name": "start-draft",
+    "size": "46x30",
+    "files": {
+      "png": "start-draft@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "55fd4397124abf4c42ec23bbf8ee5c2fd5370c10",
+    "note": "48-new-chat-draft: task typing happens only after New Session opens",
+    "cells_sha256": "ef27c3c7ffd84f2eb220ba2e36ff717c074bdb311bcf924726e0f4d5a84411e2"
+  }
+]

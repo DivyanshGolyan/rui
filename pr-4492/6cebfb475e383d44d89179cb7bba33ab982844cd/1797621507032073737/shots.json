@@ -1,0 +1,93 @@
+[
+  {
+    "name": "list-to-chat",
+    "size": "140x40",
+    "files": {
+      "png": "list-to-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Right on the open row returns to its retained input, without reopening the feed.",
+    "cells_sha256": "f270c00ab51ca98d23e28bcd21cf2b2ab0b3e0abcd50038e906da22874a48bbf"
+  },
+  {
+    "name": "focus-browse-wide",
+    "size": "140x40",
+    "files": {
+      "png": "focus-browse-wide@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
+    "cells_sha256": "1ae71edc2bc75bdb4aaabd21bc33a61d51f7bb790964fca27fd147afc575fa93"
+  },
+  {
+    "name": "focus-browse-narrow",
+    "size": "46x30",
+    "files": {
+      "png": "focus-browse-narrow@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Narrow Down selects only: the chat feed stays closed until explicit activation.",
+    "cells_sha256": "76f97ae2e7aed8c950adc7c780929f5c6b9f4fde929f8bc752af152cda2d7804"
+  },
+  {
+    "name": "overview-selection",
+    "size": "140x40",
+    "files": {
+      "png": "overview-selection@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Two selected chats expose actions above Settings without opening either chat.",
+    "cells_sha256": "d4f87f10424e80bdb7147d269c6da965be4496a3e6a63de8e436f65ca8ac226c"
+  },
+  {
+    "name": "overview-selection",
+    "size": "46x30",
+    "files": {
+      "png": "overview-selection@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Two selected chats expose actions above Settings without opening either chat.",
+    "cells_sha256": "fb05e535cdab35a9f498165eb57664e9d3f3dde10bce1c03daadc394fc27ef5f"
+  },
+  {
+    "name": "overview-selection-cleared",
+    "size": "140x40",
+    "files": {
+      "png": "overview-selection-cleared@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Escape clears the selected rows and hides bulk actions.",
+    "cells_sha256": "80f12522a2c4c13658c4ca5a4accb470f1e74a4612e466ab3eb88205f0a8aad4"
+  },
+  {
+    "name": "overview-selection-cleared",
+    "size": "46x30",
+    "files": {
+      "png": "overview-selection-cleared@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6cebfb475e383d44d89179cb7bba33ab982844cd",
+    "note": "Escape clears the selected rows and hides bulk actions.",
+    "cells_sha256": "7e7435059e6763ffd1fc622ea227009927a1728e87b90d27bdeedbac4d8ff959"
+  }
+]

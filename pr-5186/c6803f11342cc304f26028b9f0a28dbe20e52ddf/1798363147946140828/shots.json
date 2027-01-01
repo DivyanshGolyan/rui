@@ -1,0 +1,132 @@
+[
+  {
+    "name": "settings",
+    "size": "140x40",
+    "files": {
+      "png": "settings@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+    "cells_sha256": "8f3115f35f74793fc56cd1bb1891223ded4bfaf9009c3dad3674c7a97354feb0"
+  },
+  {
+    "name": "settings",
+    "size": "46x30",
+    "files": {
+      "png": "settings@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "App settings by selecting the list's Settings row (End) and pressing Enter",
+    "cells_sha256": "b1c1fb64bbe97ea2e5fdb7f9055d3f584e7e6ceb11cf78fb991bfd49e1870022"
+  },
+  {
+    "name": "settings-profiling",
+    "size": "140x40",
+    "files": {
+      "png": "settings-profiling@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Open the local profiling choices without starting a recording.",
+    "cells_sha256": "0938ceb67f2982caa458b3aee70e5aa5fbfdfb7019473e703ef7b60b9bd327ac"
+  },
+  {
+    "name": "settings-profiling",
+    "size": "46x30",
+    "files": {
+      "png": "settings-profiling@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Open the local profiling choices without starting a recording.",
+    "cells_sha256": "ad01d974df29dca25adca6d465bf699e761bd989f58023af3ad1082479dca29a"
+  },
+  {
+    "name": "chat-effort",
+    "size": "140x40",
+    "files": {
+      "png": "chat-effort@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "0318d27b30bfd230d61174d7bd0b65b10eb099ba450e0354ceaf4cfa9e1f803e"
+  },
+  {
+    "name": "chat-effort",
+    "size": "46x30",
+    "files": {
+      "png": "chat-effort@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "bc8f85018c5320b9680d5fc7823d69b86d90e9ad1857b8a63935d58157582b3d"
+  },
+  {
+    "name": "settings-connections-anthropic",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-anthropic@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Enter a masked Anthropic key without submitting it.",
+    "cells_sha256": "682afd4d3f6ff82380cb3368dd3a376309b2775ca4c979c65ae8c4340f018267"
+  },
+  {
+    "name": "settings-connections-anthropic",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-anthropic@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Enter a masked Anthropic key without submitting it.",
+    "cells_sha256": "6aeaf7487c59dba773905efa74d697d50fc3014b1ec88f18ba51c868edec17a0"
+  },
+  {
+    "name": "settings-connections-editor-choices",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor-choices@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
+    "cells_sha256": "1b10c419d5ef3ca975f62c9722060d7b07b1f093b0af181859d23465bc3ae378"
+  },
+  {
+    "name": "settings-connections-editor-choices",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor-choices@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c6803f11342cc304f26028b9f0a28dbe20e52ddf",
+    "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
+    "cells_sha256": "c0762511a837ef6f87c5c1c8f38648c794da883c3a2e95018e7d60ee6e71be10"
+  }
+]

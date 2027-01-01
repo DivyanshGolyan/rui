@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-peer-exchange",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "c832f018da8c10f4755194327aff0710c6c347e73771a5991d81072e50eebddc"
+      }
+    },
+    {
+      "name": "fold-peer-exchange",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "ec62f59b4fd116b2c110174891ec2bd10b0e5d3218be043f55a0da4f9b1cb0a9"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "6489c465b46433a2da73ee1a81476c5751af802073e468d97ed1ec61d430f2fc"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "c2d707ad9a5d5da2c0b2ce16e9cdab676efc2b84b3fba396cfe590eb51a3544e"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "140x40",
+        "files": {
+          "png": "chat-history-images@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "63e960c560988587368d715cbac3537d7c64171efa0ff4e5961b5642adbe220b"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "46x30",
+        "files": {
+          "png": "chat-history-images@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "cf39a4d39fbadf08880b59c63086f975bcd565424bb62ce4f1549b5b846da866"
+      }
+    },
+    {
+      "name": "chat-tool-image",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-tool-image",
+        "size": "140x40",
+        "files": {
+          "png": "chat-tool-image@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+        "cells_sha256": "6331014ddcda310577151a498395b106cfca0caac68a4ea7b7115ecc69fca24c"
+      }
+    },
+    {
+      "name": "chat-tool-image",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-tool-image",
+        "size": "46x30",
+        "files": {
+          "png": "chat-tool-image@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "4803364d0feefdbd6a93fa40c1be46ebd9730860",
+        "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+        "cells_sha256": "b64b8556b161bb0f3a8f14333e26c393371bbe6f07fbab5f1cc8bba311161e9d"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}

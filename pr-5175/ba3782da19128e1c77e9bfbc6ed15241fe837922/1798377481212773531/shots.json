@@ -1,0 +1,106 @@
+[
+  {
+    "name": "deleted-answer-content",
+    "size": "140x40",
+    "files": {
+      "png": "deleted-answer-content@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "A Turn answer whose content row a database team deleted from the Store draws a content unavailable line under its Message, below a readable answer",
+    "cells_sha256": "0e9ce0aadfa12fa1c3069d6a32f0ab8faf7b4ed7e689cd36ae3a5f3c5a379963"
+  },
+  {
+    "name": "deleted-answer-content",
+    "size": "46x30",
+    "files": {
+      "png": "deleted-answer-content@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "A Turn answer whose content row a database team deleted from the Store draws a content unavailable line under its Message, below a readable answer",
+    "cells_sha256": "e30c40b2e86c939087195015daa1ab4c7307b86ba38b94261e71718c1382c40e"
+  },
+  {
+    "name": "chat-draft-multiline",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-multiline@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+    "cells_sha256": "aa16f90fa2b70ef57f9e36c08e6b1080d3528a21a96e69480a627bcae8bc382a"
+  },
+  {
+    "name": "chat-draft-multiline",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-multiline@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+    "cells_sha256": "c898f9b0c6a5175f3f039727b23b4f7431fea597f081b8edf0a971ca5e6816b0"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "140x40",
+    "files": {
+      "png": "chat-scrolled@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "c7cb4342a9d023408045501cde416c3a1a19fcde942a355c41e6e0818df9d60c"
+  },
+  {
+    "name": "chat-scrolled",
+    "size": "46x30",
+    "files": {
+      "png": "chat-scrolled@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "11-conversation-scrolled",
+    "cells_sha256": "02c10603a330e1c63418022a611c5f5525bed95336bcbb9abcdfcf06f796e292"
+  },
+  {
+    "name": "first-message-admitted",
+    "size": "140x40",
+    "files": {
+      "png": "first-message-admitted@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "Enter sends the prospective draft and the same composer shows the first answer in the accepted chat",
+    "cells_sha256": "696e034a98580d21ec2f68f5a3d7af8a6859092beae383f49c37c6dd3bc9a817"
+  },
+  {
+    "name": "first-message-admitted",
+    "size": "46x30",
+    "files": {
+      "png": "first-message-admitted@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ba3782da19128e1c77e9bfbc6ed15241fe837922",
+    "note": "Enter sends the prospective draft and the same composer shows the first answer in the accepted chat",
+    "cells_sha256": "c88a5a09d753427e4d02bcf4767de10cd80e76952292654ba847c30ae49fb471"
+  }
+]

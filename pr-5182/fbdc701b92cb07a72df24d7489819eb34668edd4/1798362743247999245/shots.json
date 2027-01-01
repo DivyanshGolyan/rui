@@ -1,0 +1,28 @@
+[
+  {
+    "name": "mcp-configuration-approval",
+    "size": "140x40",
+    "files": {
+      "png": "mcp-configuration-approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fbdc701b92cb07a72df24d7489819eb34668edd4",
+    "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+    "cells_sha256": "8b0d35f5e69ab21472a826efd2a187bdfc8700cf7ca327aa03d5a7e9d6f97fc6"
+  },
+  {
+    "name": "mcp-configuration-approval",
+    "size": "46x30",
+    "files": {
+      "png": "mcp-configuration-approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "fbdc701b92cb07a72df24d7489819eb34668edd4",
+    "note": "Ask shows the saved MCP configuration arguments and both choices before the Host reloads any servers",
+    "cells_sha256": "658c5378788c4490f58d681ea3cdfc3ea3a10bcf5748dd6aa93a6f504d07daa3"
+  }
+]

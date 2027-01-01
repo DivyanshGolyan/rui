@@ -1,0 +1,93 @@
+[
+  {
+    "name": "focus-browse-wide",
+    "size": "140x40",
+    "files": {
+      "png": "focus-browse-wide@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
+    "cells_sha256": "1f432a02755b08ed94591e57c5eef13bc78978d2584b18c0da4f9601333989de"
+  },
+  {
+    "name": "focus-browse-narrow",
+    "size": "46x30",
+    "files": {
+      "png": "focus-browse-narrow@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "Narrow Down selects only: the chat feed stays closed until explicit activation.",
+    "cells_sha256": "e1bf4d0121403f6795f135a7b146d956edd36815aedbd7455f3f699f07a2fa98"
+  },
+  {
+    "name": "overview-selection",
+    "size": "140x40",
+    "files": {
+      "png": "overview-selection@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "Two selected chats expose actions above Settings without opening either chat.",
+    "cells_sha256": "1085b0031a0db36adb0cb70f61b9a10999beff9d7c6889f3baa2b47c02cf4f81"
+  },
+  {
+    "name": "overview-selection",
+    "size": "46x30",
+    "files": {
+      "png": "overview-selection@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "Two selected chats expose actions above Settings without opening either chat.",
+    "cells_sha256": "7735f406dda22bf2508dea00f376619aa3195ab85dcbc1cf611edac08ce942ad"
+  },
+  {
+    "name": "overview-selection-cleared",
+    "size": "140x40",
+    "files": {
+      "png": "overview-selection-cleared@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "Escape clears the selected rows and hides bulk actions.",
+    "cells_sha256": "2470dc818bb01a2194a558bd1482d15397e93a41d5590748c0e28def4142a789"
+  },
+  {
+    "name": "overview-selection-cleared",
+    "size": "46x30",
+    "files": {
+      "png": "overview-selection-cleared@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "Escape clears the selected rows and hides bulk actions.",
+    "cells_sha256": "e5f9b199b565567c77b3a86c97513118197f7f5e8c68375aca312746daf156e0"
+  },
+  {
+    "name": "focus-tab-list",
+    "size": "140x40",
+    "files": {
+      "png": "focus-tab-list@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "abbd56a2e4cecd7f8024b2e8e7296605281be546",
+    "note": "List focus: selected row, quiet chat prompt and no caret.",
+    "cells_sha256": "2470dc818bb01a2194a558bd1482d15397e93a41d5590748c0e28def4142a789"
+  }
+]
