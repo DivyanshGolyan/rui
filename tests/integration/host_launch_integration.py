@@ -1868,7 +1868,7 @@ def main():
             assert os_semantics.user_termios(actual_terminal) == os_semantics.user_termios(original_terminal), (actual_terminal, original_terminal, output)
             assert b"host_status" not in output and b'"diagnostics"' not in output, output
             assert instance(status(bare_store, bare_env))
-            listed = subprocess.run([RUI, "session", "list", "--store", bare_store, "--all"],
+            listed = subprocess.run([RUI, "session", "list", "--store", bare_store],
                 env=bare_env, capture_output=True, text=True, timeout=5)
             assert listed.returncode == 0 and json.loads(listed.stdout)["sessions"] == [], listed
             assert_configure_defaults(root, bare_store, bare_env)

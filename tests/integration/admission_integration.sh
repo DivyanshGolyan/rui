@@ -22,7 +22,7 @@ session_id() {
     python3 -c 'import json, sys; reply=json.load(sys.stdin); identity=reply["answer"]["session"]; assert reply["answer"]["status"] == "accepted", reply; assert len(identity) == 6 and all(c in "0123456789abcdefghjkmnpqrstvwxyz" for c in identity), reply; assert reply["context"]["session"] == identity, reply; print(identity)'
 }
 session_refs() {
-    "$rui" session list --store "$store" --all | python3 -c 'import json, sys; print(json.dumps(sorted(row["reference"] for row in json.load(sys.stdin)["sessions"])))'
+    "$rui" session list --store "$store" | python3 -c 'import json, sys; print(json.dumps(sorted(row["reference"] for row in json.load(sys.stdin)["sessions"])))'
 }
 
 ready_socket() {

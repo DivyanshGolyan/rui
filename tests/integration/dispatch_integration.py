@@ -46,7 +46,7 @@ def start_retry_message(state, store, name, text=None):
 
 def future_retries(store, sessions, attempt):
     calls = {}
-    for row in command("session", "list", "--store", store, "--all")["sessions"]:
+    for row in command("session", "list", "--store", store)["sessions"]:
         session = row["reference"]
         work = row["work"]
         retry = work["state"]
@@ -4553,7 +4553,7 @@ def main(mode="all", correlation_case="all"):
                   "recovery settled before the first nonterminal observation")
 
         def exhausted_sessions():
-            rows = command("session", "list", "--store", recovery_store, "--all")["sessions"]
+            rows = command("session", "list", "--store", recovery_store)["sessions"]
             return {row["reference"] for row in rows if row["work"]["state"].get("code") == "retry_exhausted"}
 
         wait_for(exhausted_sessions, "every interrupted final Attempt settled", deadline=recovery_deadline,

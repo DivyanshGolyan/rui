@@ -237,8 +237,7 @@ If the title looks misaligned, try IBM Plex Mono. Set `NO_COLOR` to keep your te
 
 ```sh
 rui session resume SESSION_REF     # an exact Session
-rui session list                   # this project's Sessions, as JSON
-rui session list --all             # Sessions from every project
+rui session list                   # active Sessions in this Store, as JSON
 ```
 
 Existing Sessions keep their saved settings, including approval mode and model.
@@ -295,7 +294,7 @@ rui session list --include-archived
 rui session unarchive --session SESSION_REF
 ```
 
-`--all` still means every Workspace, not archived Sessions.
+`rui session list` shows Sessions from every project in the selected Store. Changing folders does not filter the list. If you used `session list --all`, drop `--all`.
 
 ## Paste an image into chat
 

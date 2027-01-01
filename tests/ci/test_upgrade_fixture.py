@@ -259,7 +259,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         self.observe(footer)
         self.assertEqual(self.case.json.call_args_list, [
             call("session", "inspect", "--store", self.case.store, "--session", self.session),
-            call("session", "list", "--store", self.case.store, "--all")])
+            call("session", "list", "--store", self.case.store)])
         for field, value in (("session", {"reference": "wrong1", "model": "gpt-6-luna"}),
                              ("selected_message", "message1"), ("recent_messages", [{"message": "message1"}])):
             report = {**self.report, field: value}
@@ -332,7 +332,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         self.hidden(frame)
         self.assertEqual(self.case.json.call_args_list, [
             call("session", "inspect", "--store", self.case.store, "--session", self.session),
-            call("session", "list", "--store", self.case.store, "--all")])
+            call("session", "list", "--store", self.case.store)])
         for field, value in (("session", {"reference": "wrong1", "model": "gpt-6-luna"}),
                              ("selected_message", "message1"), ("recent_messages", [{"message": "message1"}])):
             with self.subTest(field=field), self.assertRaises(AssertionError):

@@ -105,7 +105,7 @@ def agent_efforts(state, store, endpoint):
         requests = [json.loads(raw) for raw in endpoint.requests[first:]]
     outputs = {item["call_id"]: item["output"] for req in requests for item in req["input"]
                if item.get("type") == "function_call_output"}
-    rows = fixture.command("session", "list", "--store", store, "--all")["sessions"]
+    rows = fixture.command("session", "list", "--store", store)["sessions"]
     children = {row["reference"] for row in rows if row["creator"] == parent}
     for key, (_, expected) in cases.items():
         if expected is None:

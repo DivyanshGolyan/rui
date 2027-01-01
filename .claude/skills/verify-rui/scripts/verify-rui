@@ -1298,7 +1298,7 @@ def cmd_doctor(args):
     held = subprocess.run(["lsof", "-a", "-p", str(host_pid), "-Fn"], capture_output=True, text=True).stdout if host_pid else ""
     check("owned Host process holds this Store open", any(line[1:].startswith(str(run.store)) for line in held.splitlines()),
           f"pid={host_pid}")
-    sessions = run.rui_cmd("session", "list", "--store", run.store, "--all", log=False)
+    sessions = run.rui_cmd("session", "list", "--store", run.store, log=False)
     no_sessions = run.meta.get("no_sessions", False)
     registered = run.meta.get("sessions")
     registry_ok = (type(no_sessions) is bool and isinstance(registered, dict)
@@ -1912,7 +1912,7 @@ def export_evidence(run):
         return result.stdout
 
     request_list = save_report("request-list", "request", "list")
-    save_report("sessions", "session", "list", "--store", run.store, "--all")
+    save_report("sessions", "session", "list", "--store", run.store)
     sessions = run.meta.get("sessions")
     registry_error = None
     if isinstance(sessions, dict):
@@ -3128,7 +3128,7 @@ def creator_birth(run, entry):
     from product_defaults import compaction_trigger, start_effort
     parent = run.sid(entry["creator"])
     def listing():
-        result = frame_command(run.rui_cmd("session", "list", "--store", run.store, "--all"), "list Sessions")
+        result = frame_command(run.rui_cmd("session", "list", "--store", run.store), "list Sessions")
         return json.loads(result.stdout)["sessions"]
     before = {row["reference"] for row in listing()}
     inspection = frame_command(run.rui_cmd("session", "inspect", "--store", run.store, "--session", parent), "inspect creator")

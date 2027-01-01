@@ -4294,7 +4294,7 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
     var damaged: usize = 0;
 
     while (true) {
-        const page = readSessionPage(init, store, null, .active, traversal.cursor) catch |err| {
+        const page = readSessionPage(init, store, .active, traversal.cursor) catch |err| {
             if (asked != 0) stderr.diagnostic("rui: the Session listing failed after {d} stops ({s}); Sessions it had not listed yet were not stopped.\n", .{ asked, @tagName(caller_error.of(err)) });
             return err;
         };
@@ -5441,8 +5441,8 @@ fn requestIdentity(init: std.process.Init, parsed: *const cli_args.Parsed) !Requ
     return identity;
 }
 
-fn sessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, traversal: *protocol_reply.SessionTraversal, rows: *std.Io.File.Writer) !bool {
-    const page = &try readSessionPage(init, store, workspace, archive, traversal.cursor);
+fn sessionPage(init: std.process.Init, store: []const u8, archive: protocol.SessionArchiveFilter, traversal: *protocol_reply.SessionTraversal, rows: *std.Io.File.Writer) !bool {
+    const page = &try readSessionPage(init, store, archive, traversal.cursor);
     if (traversal.restarts(page)) {
         try rows.seekTo(0);
         try rows.end();
@@ -5453,12 +5453,12 @@ fn sessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8
     return traversal.advance(page);
 }
 
-fn readSessionPage(init: std.process.Init, store: []const u8, workspace: ?[]const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
+fn readSessionPage(init: std.process.Init, store: []const u8, archive: protocol.SessionArchiveFilter, cursor: protocol_reply.SessionListCursor) !protocol_reply.SessionListPage {
     const file = try renderScratch(init);
     defer file.close(init.io);
     var buffer: client.ReplyBuffer = .{};
-    const reply = client.listSessionsFiltered(init.io, store, workspace, archive, cursor, file, &buffer) catch |err| return readTransportFailure(init.io, store, err);
-    return switch (try protocol_reply.SessionListReply.decode(init.io, file, workspace, cursor, reply)) {
+    const reply = client.listSessionsFiltered(init.io, store, null, archive, cursor, file, &buffer) catch |err| return readTransportFailure(init.io, store, err);
+    return switch (try protocol_reply.SessionListReply.decode(init.io, file, null, cursor, reply)) {
         .page => |page| page,
         .failure => |failure| {
             var bytes: [256]u8 = undefined;
@@ -5590,20 +5590,13 @@ fn sessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const since = if (parsed.get("since")) |text| try sinceArgument(text) else null;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace: ?[]const u8 = if (parsed.has("all")) null else blk: {
-        var directory = try std.Io.Dir.cwd().openDir(init.io, ".", .{});
-        defer directory.close(init.io);
-        const length = try directory.realPath(init.io, &workspace_buffer);
-        break :blk workspace_buffer[0..length];
-    };
     var traversal = protocol_reply.SessionTraversal.init(since);
     const scratch = try renderScratch(init);
     defer scratch.close(init.io);
     var rows_buffer: [protocol.content_window_bytes]u8 = undefined;
     var rows = scratch.writer(init.io, &rows_buffer);
     const archive: protocol.SessionArchiveFilter = if (parsed.has("archived")) .archived else if (parsed.has("include-archived")) .all else .active;
-    while (try sessionPage(init, store, workspace, archive, &traversal, &rows)) {}
+    while (try sessionPage(init, store, archive, &traversal, &rows)) {}
     try rows.end();
     var output: JsonOutput = undefined;
     const writer = output.init(init.io, .stdout);

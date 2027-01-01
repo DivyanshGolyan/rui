@@ -758,7 +758,7 @@ class TerminalScreen:
         facts = report["session"]
         assert facts["reference"] == session, report
         assert report["selected_message"] is None and report["recent_messages"] == [], report
-        listing = case.json("session", "list", "--store", case.store, "--all")
+        listing = case.json("session", "list", "--store", case.store)
         assert {row["reference"] for row in listing["sessions"]} == {session}, listing
         return facts
 
