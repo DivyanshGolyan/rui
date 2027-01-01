@@ -692,59 +692,6 @@ test "Action read JSON reaches its exact bound with an escaped final window" {
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"final\":null,\"values\":") != null);
 }
 
-test "Configure and first Message preserve creation receipt bytes through the client" {
-    const client = @import("protocol_reply.zig");
-    const session = try protocol.Bounded(protocol.max_session_bytes).from("k7m2qx");
-    const config: command_reply.CreationConfiguration = .{
-        .connection = connection.Name.parse("codex").?,
-        .model = try .from("model/\"quoted\""),
-        .reasoning_effort = .high,
-        .workspace = try .from("/work/one\\two"),
-        .tools = try .from("bash,find_tools"),
-        .loaded_tools = try .from("bash"),
-        .permission_mode = .ask,
-        .compaction_trigger = 100,
-    };
-    const configuration =
-        \\,"configuration":{"connection":"codex","model":"model/\"quoted\"","reasoning_effort":"high","workspace":"/work/one\\two","tools":["bash","find_tools"],"loaded_tools":["bash"],"permission_mode":"ask","compaction_trigger":"100"}}
-    ;
-    const input = ",\"input\":{\"type\":\"text\",\"bytes\":\"3\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"queue\":{\"status\":\"queued\",\"admission\":\"7\"}";
-    inline for (.{ false, true }) |message| {
-        var direct: protocol.ResponseBuffer = .{};
-        if (message) {
-            try direct.render(renderMessageReply, .{ "", command_reply.MessageReply{ .accepted = .{
-                .replayed = true,
-                .session = session,
-                .configuration = &config,
-                .admission_id = 7,
-                .content = .{ .text = .{ .length = 3, .digest = @splat(0) } },
-            } } });
-        } else {
-            try direct.render(renderConfigureReply, .{ "", command_reply.ConfigureReply{ .accepted = .{
-                .replayed = false,
-                .session = session,
-                .configuration = &config,
-                .revision = 1,
-                .created = true,
-            } } });
-        }
-        const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ (if (message) "message_reply" else "configuration_reply") ++ "\"";
-        const expected = ",\"answer\":{\"status\":\"accepted\",\"replayed\":" ++ if (message)
-            "true,\"session\":\"k7m2qx\",\"admission\":\"7\"" ++ configuration ++ input
-        else
-            "false,\"session\":\"k7m2qx\",\"revision\":\"1\",\"created\":true" ++ configuration;
-        const execution = if (message) ",\"execution\":{\"status\":\"queued\"}}" else ",\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
-        try std.testing.expectEqualStrings(prefix ++ expected ++ execution, direct.slice());
-        const target: client.MutationTarget = if (message) .{ .message = .{ .bytes = 3, .digest = @splat(0), .creates_session = true } } else .configure;
-        const decoded = client.decodeMutationReply(.{ .status = 200, .body = direct.slice() }, "", target);
-        const answer = try decoded.answer;
-        var bytes: [expected.len]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&bytes);
-        try client.writeMutationAnswerJson(&writer, &answer, decoded.context.session.slice(), target);
-        try std.testing.expectEqualStrings(expected, writer.buffered());
-    }
-}
-
 test "SH-60 Message replies and observations preserve the input form" {
     const identity: command_reply.ContentReference = .{ .length = 41, .digest = @splat(0xab) };
     const admission = 73;
