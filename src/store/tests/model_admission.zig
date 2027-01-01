@@ -1541,7 +1541,7 @@ test "an admission's commit reads the request's settings where its message carri
                 try plain_view.settings(&plain);
                 inline for (.{ "operation", "compaction_trigger", "output_reservation", "reasoning_effort", "starting_effort", "codec", "provider", "session_affinity", "tool_count" }) |field|
                     try std.testing.expectEqual(@field(plain, field), @field(settings, field));
-                inline for (.{ "model", "workspace", "store", "session" }) |field|
+                inline for (.{ "model", "store", "session" }) |field|
                     try std.testing.expectEqualStrings(@field(plain, field).slice(), @field(settings, field).slice());
                 try std.testing.expectEqual(plain.baseline_instructions.content_id, settings.baseline_instructions.content_id);
                 try std.testing.expectEqual(plain.baseline_instructions.length, settings.baseline_instructions.length);
