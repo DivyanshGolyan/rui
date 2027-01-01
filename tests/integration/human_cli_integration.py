@@ -862,6 +862,26 @@ def terminal_bulk(master, command, marker=None, *, submit=True, draft=None, care
     return output
 
 
+def incompatible_capture(home, records, stop, route):
+    foreign = "1d1bc27b" if host_process.WIRE_VERSION != "1d1bc27b" else "b1d9f6ac"
+    handle = "01234567-89ab-4cde-8012-3456789abcdd"
+    record = records / f"{handle}.json"
+    original = json.dumps({**stop, "version": foreign, "key": handle}, separators=(",", ":")).encode()
+    record.write_bytes(original)
+    record.chmod(0o600)
+    routing = records / f"{handle}.json.routing"
+    routing.write_bytes(route)
+    routing.chmod(0o600)
+    before = json.loads(run(home, "request", "inspect", handle))
+    assert before["key"] == handle and before["observation"]["status"] == "absent", before
+    refused = invoke(home, "request", "recover", handle, expect=4)
+    assert not refused.stdout and "[request_wire_incompatible]" in refused.stderr, refused
+    assert "rui request inspect" in refused.stderr, refused
+    assert json.loads(run(home, "request", "inspect", handle))["observation"] == before["observation"]
+    assert record.read_bytes() == original and routing.read_bytes() == route
+    return handle
+
+
 def saved_capture_cases(state, store, workspace):
     home = state / "capture-home"
     home.mkdir()
@@ -999,12 +1019,14 @@ int fsync(int fd) {
     assert recovered_stop["context"] == {"store": str(store.resolve()), "session": session,
         "key": stopped, "kind": "session_stop"}, recovered_stop
     assert recovered_stop["answer"]["status"] == "accepted", recovered_stop
+    foreign = incompatible_capture(home, records, stop, route.read_bytes())
     with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
         session], env={**os.environ, "HOME": str(home)},
     ) as (entered, master):
         read_terminal(master)
         listing = terminal_step(master, "/requests", "Local recovery handles", composer=True)
         assert handle in listing and failed_notice in listing and f"{stopped} (session_stop)" in listing, listing
+        assert f"{foreign} (session_stop)" in listing, listing
         assert invalid not in listing and all(handle not in listing for handle in rejected_handles), listing
         terminal_step(master, "\x03", "Your chats keep working")
         assert entered.wait(timeout=5) == 0

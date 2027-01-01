@@ -74,6 +74,8 @@ Records are recovery custody, not a Session directory, job database, dispatch qu
 Read-only observation closes its capture reader before waiting.
 If the caller exits before delivering its handle, enumeration cannot reliably correlate one concurrent invocation; callers needing pre-known identity use the explicit key/record capability.
 No automatic retry or fresh-key replacement follows from a failed process exit.
+`request inspect` uses the recorded Store and key to check a saved command without submitting it.
+If the saved identity is readable but its wire version differs, inspection still works. `request recover` refuses to resend or convert the command.
 
 ## Client transport and observations
 

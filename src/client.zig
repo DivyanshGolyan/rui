@@ -2668,7 +2668,8 @@ fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.Muta
     };
     const parsed = try std.json.parseFromSlice(Fields, std.heap.c_allocator, head[0 .. kind_marker + 1], .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    if (!std.mem.eql(u8, parsed.value.version, protocol.wire_version) or !std.mem.eql(u8, parsed.value.key, handle)) return error.InvalidRequestRecord;
+    _ = hex_value.decodeLowerExact(protocol.wire_version.len / 2, parsed.value.version) catch return error.InvalidRequestRecord;
+    if (!std.mem.eql(u8, parsed.value.key, handle)) return error.InvalidRequestRecord;
     var store: @FieldType(protocol_reply.MutationIdentity, "store") = .{};
     try store.set(parsed.value.store);
     var key: @FieldType(protocol_reply.MutationIdentity, "key") = .{};
@@ -7031,7 +7032,7 @@ test "Session settings client writes every setting and the Host parser preserves
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{}"), &configuration.output_schema.digest);
 }
 
-test "saved request wire mismatch refuses recovery before returning a captured owner" {
+test "saved request wire mismatch permits identity inspection but refuses recovery before routing" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -7039,8 +7040,27 @@ test "saved request wire mismatch refuses recovery before returning a captured o
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const handle = "01234567-89ab-4cde-8012-3456789abcde";
-    try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"kind\":\"configure\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",\"configuration\":{}}" });
-    try std.testing.expectError(error.SavedRequestWireVersionMismatch, openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } }));
+    const foreign = if (comptime std.mem.eql(u8, protocol.wire_version, "1234abcd")) "2345bcde" else "1234abcd";
+    const header = "{\"version\":\"" ++ foreign ++ "\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",";
+    for ([_][]const u8{
+        header ++ "\"kind\":\"configure\",\"configuration\":{\"workspace\":\"/old\"},\"reload_skills\":true}",
+        header ++ "\"kind\":\"message\",\"text\":{\"state\":\"value\",\"value\":\"original\"}}",
+    }) |body| {
+        try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = body });
+        try std.testing.expectError(error.SavedRequestWireVersionMismatch, openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } }));
+        const identity = try inspectCaptured(io, root, handle);
+        try std.testing.expectEqualStrings(handle, identity.key.slice());
+        try std.testing.expectEqualStrings("k7m2qx", identity.session.slice());
+    }
+}
+
+test "capture inspection rejects malformed versions and mismatched handles" {
+    const handle = "01234567-89ab-4cde-8012-3456789abcde";
+    const suffix = "\",\"kind\":\"session_stop\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\"}";
+    inline for (.{ "1234abc", "1234abcde", "1234ABCD", "1234abcg" }) |version| {
+        try std.testing.expectError(error.InvalidRequestRecord, capturedIdentity("{\"version\":\"" ++ version ++ suffix, handle));
+    }
+    try std.testing.expectError(error.InvalidRequestRecord, capturedIdentity("{\"version\":\"1234abcd" ++ suffix, "01234567-89ab-4cde-8012-3456789abcdf"));
 }
 
 test "schema file capture writes an object and refuses invalid input before publication" {

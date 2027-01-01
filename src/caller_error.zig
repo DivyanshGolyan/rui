@@ -565,7 +565,7 @@ pub fn facts(code: Code) Facts {
         .store_identity_mismatch => .{ .act = .operate, .input = null, .accepted = .none, .says = "This SQLite Store belongs to a different canonical folder.", .next = "Stop Hosts and preserve the complete Store; restore its saved original canonical folder, or back up this Store and choose a fresh --store." },
         .store_locked => .{ .act = .operate, .input = null, .accepted = .none, .says = "Another Host owns this Store.", .next = "Check rui host status. Follow the recovery steps for a fenced Host. Wait for confirmed shutdown before starting another Host." },
         .wait_timed_out => .{ .act = .wait, .input = null, .accepted = .none, .says = "The wait ended while the request was still pending.", .next = "Run rui request wait with the same HANDLE again; never resubmit with a new key." },
-        .request_wire_incompatible => .{ .act = .recover, .input = .identity, .accepted = .none, .says = "The saved request uses a different Rui wire version; it was not sent.", .next = "Keep the original record and key. Recover it with the compatible Rui build; do not resubmit it with a new key." },
+        .request_wire_incompatible => .{ .act = .recover, .input = .identity, .accepted = .none, .says = "The saved request uses a different Rui wire version; it was not sent.", .next = "Keep the original record and key. Check the outcome with rui request inspect and do not resubmit it with a new key." },
         .request_absent => .{ .act = .recover, .input = null, .accepted = .none, .says = "The Store has no such request; admission is not confirmed.", .next = "Run rui request recover with the original HANDLE or record; never resubmit with a new key." },
         .reply_unconfirmed => .{ .act = .recover, .input = null, .accepted = .none, .says = "Admission is not confirmed.", .next = "Run rui request recover with the original HANDLE or record; never resubmit with a new key." },
         .memory_exhausted => .{ .act = .operate, .input = null, .accepted = .none, .says = "Memory was exhausted while reading the arguments.", .next = "Free memory and try the same invocation again." },
@@ -907,6 +907,7 @@ test "saved request wire mismatch has an explicit recovery diagnostic" {
     var out: std.Io.Writer = .fixed(&buffer);
     try writeLine(&out, .request_wire_incompatible, .{ .resource = "request", .operation = "recover" });
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "different Rui wire version; it was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "rui request inspect") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "do not resubmit it with a new key") != null);
 }
 
