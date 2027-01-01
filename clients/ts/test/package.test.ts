@@ -39,7 +39,7 @@ test("TS-10 binary resolution refuses without a platform package", () => {
 	}
 });
 
-test("the packed tarballs install the importer and start a Host from the platform package", { skip, timeout: 120_000 }, () => {
+test("the packed tarballs install the importer and start a Host from the platform package", { skip, timeout: 120_000 }, (t) => {
 	const work = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pkg-")));
 	try {
 		const packs = join(work, "packs");
@@ -67,6 +67,8 @@ test("the packed tarballs install the importer and start a Host from the platfor
 		assert.equal(missing.status, 1);
 		assert.match(missing.stderr, /missing\.mjs/);
 		assert.equal(execFileSync(process.execPath, ["--input-type=module", "-e", 'import "ruicode/pi-durable"'], { cwd: app, encoding: "utf8" }), "");
+		const dir = realpathSync(mkdtempSync("/tmp/rui-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
 		writeFileSync(
 			join(app, "run.mjs"),
 			`import assert from "node:assert/strict";
@@ -76,7 +78,7 @@ import { Rui } from "ruicode";
 import { SCRIPTED_MODEL, ScriptedProvider } from "ruicode/testing";
 const cli = ${JSON.stringify(join(app, "node_modules", platform as string, "bin", "rui"))};
 const store = ${JSON.stringify(join(work, "store"))};
-const dir = ${JSON.stringify(join(work, "iface"))};
+const dir = ${JSON.stringify(dir)};
 execFileSync(cli, ["host", "set", "--store", store, "interface.dir", dir]);
 const provider = await ScriptedProvider.start();
 let rui;
