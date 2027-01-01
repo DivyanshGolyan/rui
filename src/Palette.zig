@@ -270,6 +270,39 @@ test "Palette offers a choice only with visible ink and restores it after regrow
     }
 }
 
+test "Palette clicks keep the drawn command option when an edit puts another choice in its row" {
+    var menu: slash_menu.Menu = .{};
+    var selected: Selection = .{};
+    var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selection.select };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 2 }, .cell_size = .{} };
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const first: slash_menu.Source = .{ .draft = .{ .bytes = "/copy ", .caret = "/copy ".len, .revision = 7, .skills = &.{} } };
+    palette.present(.{ .caps = .{}, .frame = menu.frame(first).? });
+    const before = try palette.widget().draw(ctx);
+    try std.testing.expectEqualStrings("code", std.mem.trimStart(u8, try rowText(arena.allocator(), before, 0), " "));
+    const drawn = menu.drawnPick().?;
+    try std.testing.expectEqual(drawn, menu.accepting(first, .{ .pick = drawn }).?.pick);
+
+    const edited: slash_menu.Source = .{ .draft = .{ .bytes = "/copy f", .caret = "/copy f".len, .revision = 8, .skills = &.{} } };
+    const current = menu.current(edited).?;
+    try std.testing.expectEqualStrings("ile", current.completion());
+    try std.testing.expectEqual(current.pick(0), menu.accepting(edited, .enter).?.pick);
+    const stale = (try selected.press(palette.widget(), &events, RowInset.left, 0)).?;
+    try std.testing.expectEqual(drawn, stale);
+    try std.testing.expectEqual(null, menu.accepting(edited, .{ .pick = stale }));
+
+    palette.present(.{ .caps = .{}, .frame = menu.frame(edited).? });
+    try std.testing.expectEqual(null, try selected.press(palette.widget(), &events, RowInset.left, 0));
+    const after = try palette.widget().draw(ctx);
+    try std.testing.expectEqualStrings("file", std.mem.trimStart(u8, try rowText(arena.allocator(), after, 0), " "));
+    try std.testing.expectEqual(null, menu.accepting(edited, .{ .pick = stale }));
+    const fresh = (try selected.press(palette.widget(), &events, RowInset.left, 0)).?;
+    const accepted = menu.accepting(edited, .{ .pick = fresh }).?;
+    try std.testing.expectEqualStrings("ile", menu.accept(edited, accepted).completion());
+}
+
 test "Palette retires the previous choice when the composer skips a draw" {
     const source: slash_menu.Source = .{ .requests = .{ .revision = 7, .source = 1, .list = commands.conversation.listedForTests() } };
     var menu: slash_menu.Menu = .{};
