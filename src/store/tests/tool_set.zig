@@ -518,6 +518,12 @@ test "Host installation bounds omitted defaults and fresh offers without rewriti
             var allowed = try sessionConfiguration("allowed", "", "model-a");
             allowed.configuration.tools = try .of(&.{"bash"});
             const granted = (try storage.configure(&allowed, .{})).accepted.session;
+            const both: []const []const u8 = &.{ "bash", "timer" };
+            for ([_][]const u8{ following, partial, explicit.slice(), granted.slice() }, [_][]const []const u8{ both, both, &.{}, &.{"bash"} }) |session, expected| {
+                var listed = try shared_fixtures.testingListRow(&storage, &tmp, session);
+                defer listed.deinit();
+                try expectReportedToolNames(listed.get(&.{"tools"}), expected);
+            }
             try opening.saveHostToolSet(&storage, &empty);
             try std.testing.expectEqual(empty_id, storage.hostTools().set_id);
             try expectOfferStale(&storage, granted.slice(), true);

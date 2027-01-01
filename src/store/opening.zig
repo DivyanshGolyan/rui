@@ -286,3 +286,52 @@ test "dispatch requires the frozen local record even when an installed name stil
         }
     }.run);
 }
+
+test "listing and inspecting an installed or removed tool do not walk its earlier versions" {
+    if (!@import("build_options").bundled_tools) return error.SkipZigTest;
+    const testing = @import("testing.zig");
+    const fixtures = @import("tests.zig");
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const current = tool_record.record(.read_transcript);
+            var command = try testing.sessionConfiguration("pinned", "", "model-a");
+            command.configuration.tools = try .of(&.{current.name});
+            const session = try testing.createSession(&storage, &command);
+            var baseline: [2]u64 = undefined;
+            for (0..2) |round| {
+                if (round != 0) for (0..64) |n| {
+                    var bytes: [64]u8 = undefined;
+                    var prior = current.*;
+                    prior.description = try std.fmt.bufPrint(&bytes, "Earlier description {d}", .{n});
+                    _ = try saveToolSet(&storage, &.{ .records = &.{prior}, .digests = &.{tool_record.recordDigest(&prior)} }, null);
+                };
+                for (0..2) |installed| {
+                    const records = current[0..1][0..installed];
+                    const digests = [_][32]u8{tool_record.recordDigest(current)};
+                    try saveHostToolSet(&storage, &.{ .records = records, .digests = digests[0..installed] });
+                    var work: testing.ReadWork = .{};
+                    try work.begin(case, &storage);
+                    defer work.cancel();
+                    var row = try fixtures.testingListRow(&storage, &tmp, session.slice());
+                    defer row.deinit();
+                    const report = try fixtures.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
+                    defer std.testing.allocator.free(report);
+                    const cost = try work.finish();
+                    const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, report, .{});
+                    defer decoded.deinit();
+                    for ([_]std.json.Value{ row.get(&.{"tools"}), decoded.value.object.get("session").?.object.get("tools").? }) |value| {
+                        try std.testing.expectEqual(installed, value.array.items.len);
+                        if (installed == 1) try std.testing.expectEqualStrings(current.name, value.array.items[0].string);
+                    }
+                    std.debug.print("versions {s} {d} installed {d} work {d}\n", .{ @tagName(case.engine), round * 64, installed, cost });
+                    if (round == 0) baseline[installed] = cost else try std.testing.expect(cost <= baseline[installed] + 10);
+                }
+            }
+        }
+    }.run);
+}

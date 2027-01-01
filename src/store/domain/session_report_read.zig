@@ -377,6 +377,7 @@ const app_names = rsql.Read(.{
 });
 
 const set_names = rsql.Read(.{
+    .compound = true,
     .sql = "SELECT " ++ tool_set.currentNamesSql("s", "head", false) ++ " AS names,CASE WHEN head.loaded_tool_set_id IS NULL THEN NULL ELSE " ++ tool_set.currentNamesSql("s", "head", true) ++ " END AS loaded_names FROM session s" ++ rsql.headRevisionSql("s", "head") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { names: ?Bounded(tool_set.max_names_bytes), loaded_names: ?Bounded(tool_set.max_names_bytes) },

@@ -77,11 +77,11 @@ pub fn namesSql(comptime set_column: []const u8) []const u8 {
 pub fn currentNamesSql(comptime session: []const u8, comptime head: []const u8, comptime loaded: bool) []const u8 {
     const host = "(SELECT host_tool_set_id FROM store WHERE slot=1)";
     const mode = modeSql(session);
-    const defaults_set = "(CASE WHEN " ++ mode ++ "=1 THEN " ++ host ++ " END)";
     const saved = head ++ ".tool_set_id";
     const filter = if (loaded) " AND (" ++ loadedSql(head ++ ".loaded_tool_set_id", "tool") ++ " OR " ++ missingDiscoverySql(head ++ ".loaded_tool_set_id", host) ++ ")" else "";
-    return "(SELECT @ordered @list(tool.name) FROM tool_set_member member CROSS JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "WHERE member.tool_set_id IN (" ++ saved ++ "," ++ defaults_set ++ ") AND " ++ effectiveSql("tool", saved, host, mode) ++ filter ++
+    return "(WITH tool_sources(id) AS (SELECT " ++ saved ++ " UNION ALL SELECT host_tool_set_id FROM store WHERE slot=1 AND " ++ mode ++ "=1 AND host_tool_set_id<>" ++ saved ++ ") " ++
+        "SELECT @ordered @list(tool.name) FROM tool_sources CROSS JOIN tool_set_member member ON member.tool_set_id=tool_sources.id " ++
+        "CROSS JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE " ++ effectiveSql("tool", saved, host, mode) ++ filter ++
         " AND NOT " ++ uninstalledSql("tool", host) ++ " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
         " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
 }
@@ -655,8 +655,9 @@ fn sameIdentitySql(comptime current: []const u8, comptime saved: []const u8) []c
 }
 
 pub fn installedRecordSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
-    return "(SELECT im.tool_record_id FROM tool_set_member im JOIN tool_record it ON it.tool_record_id=im.tool_record_id WHERE im.tool_set_id=" ++ host ++
-        " AND " ++ sameIdentitySql("it", record) ++ ")";
+    return "COALESCE((SELECT exact.tool_record_id FROM tool_set_member exact WHERE exact.tool_set_id=" ++ host ++ " AND exact.tool_record_id=" ++ record ++ ".tool_record_id)," ++
+        "(SELECT @ordered im.tool_record_id FROM tool_set_member im CROSS JOIN tool_record it ON it.tool_record_id=im.tool_record_id WHERE im.tool_set_id=" ++ host ++
+        " AND " ++ sameIdentitySql("it", record) ++ "))";
 }
 
 fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
