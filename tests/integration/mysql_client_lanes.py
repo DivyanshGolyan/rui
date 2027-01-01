@@ -17,14 +17,25 @@ import loop_cost
 
 
 @contextlib.contextmanager
-def park(mysql, lane):
+def park(mysql, *, lane=None, session=None):
+    if session is None:
+        row = f'lane FROM store_lane WHERE lane={lane}'
+    else:
+        row = f"session_ref FROM session_state WHERE session_ref=X'{session.encode().hex()}'"
     with subprocess.Popen([*mysql.command, '--unbuffered', mysql.database], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as lock:
-        lock.stdin.write(f'START TRANSACTION; SELECT lane FROM store_lane WHERE lane={lane} FOR UPDATE;\n')
+        lock.stdin.write(f'START TRANSACTION; SELECT CONNECTION_ID(), {row} FOR UPDATE;\n')
         lock.stdin.flush()
-        assert lock.stdout.readline().strip() == str(lane)
+        blocker, target = lock.stdout.readline().split()
+        assert target == (session if session is not None else str(lane)), target
+
+        def waiting():
+            return mysql.sql('SELECT COUNT(*) FROM performance_schema.data_lock_waits w '
+                             'JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID '
+                             f'WHERE t.PROCESSLIST_ID={int(blocker)}').strip() != '0'
+
         try:
-            yield
+            yield waiting
         finally:
             lock.stdin.write('ROLLBACK;\n')
             host_process.close_stdin(lock)
@@ -73,11 +84,10 @@ def exercise(mysql, ready, diagnostics, root):
         if child_kind == 'message':
             fields['text'] = text
         with contextlib.ExitStack() as clients:
-            with park(mysql, lane):
+            with park(mysql, lane=lane) as waiting:
                 number = len(routes)
                 pending = clients.enter_context(request(child_kind, **fields))
-                host_process.wait_for(lambda: mysql.sql('SELECT COUNT(*) FROM performance_schema.data_lock_waits').strip() != '0',
-                                      'child reservation parked on parent')
+                host_process.wait_for(waiting, 'child reservation parked on parent')
                 answer = call('configure', session=other, key=f'free-child-{i}', configuration=dict(label='free'))
                 assert answer['answer']['status'] == 'accepted', answer
                 assert call('message', session=other, key=f'free-message-{i}', text=text)['answer']['status'] == 'accepted'
@@ -96,11 +106,10 @@ def exercise(mysql, ready, diagnostics, root):
             fields = dict(session=subject, key=key)
             if kind == 'configure':
                 fields['configuration'] = dict(label=key)
-            with park(mysql, lane):
+            with park(mysql, lane=lane) as waiting:
                 number = len(routes)
                 with request(kind, **fields) as held:
-                    host_process.wait_for(lambda: mysql.sql('SELECT COUNT(*) FROM performance_schema.data_lock_waits').strip() != '0',
-                                          'client blocked at its own COMMIT')
+                    host_process.wait_for(waiting, 'client blocked at its own COMMIT')
                     held.shutdown(socket.SHUT_RDWR)
                 print(f'parked {kind} on {lane}', flush=True)
                 for op in ['configure', 'inspect', 'session_stop']:
@@ -125,10 +134,9 @@ def exercise(mysql, ready, diagnostics, root):
     reload_key = 'empty-reload-0'
     assert all((1 + sum(key.encode())) % 2 == 1 for key in (contested, reload_key))
     with contextlib.ExitStack() as clients:
-        with park(mysql, 0):
+        with park(mysql, session=owner) as waiting:
             stop = clients.enter_context(request('session_stop', session=owner, key=contested))
-            host_process.wait_for(lambda: mysql.sql('SELECT COUNT(*) FROM performance_schema.data_lock_waits').strip() != '0',
-                                  'Stop holding the creation key')
+            host_process.wait_for(waiting, 'Stop holding the creation key')
             number = len(routes)
             creation = clients.enter_context(request('configure', session='', key=contested,
                                                      configuration=h2_fixture.codex_wait_configuration(root)))
