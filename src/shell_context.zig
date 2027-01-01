@@ -153,17 +153,11 @@ pub const Owner = struct {
         var opened = try std.Io.Dir.openDirAbsolute(self.io, directory, .{});
         defer opened.close(self.io);
         try opened.access(self.io, ".", .{ .execute = true });
-        const files = try agents_md.candidates(arena, self.io, &.{directory}, .{ .bytes = guidance_bytes });
-        var guidance: std.ArrayList(u8) = .empty;
-        for (files) |file| {
-            if (file.text.len + 1 > guidance_bytes - guidance.items.len) break;
-            try guidance.appendSlice(arena, file.text);
-            try guidance.append(arena, '\n');
-        }
+        const guidance = try agents_md.guidance(arena, self.io, directory, guidance_bytes);
         const saved = try self.allocator.dupe(u8, directory);
         if (context.directory) |old| self.allocator.free(old);
         context.directory = saved;
-        return .{ .id = ticket.id, .directory = directory, .guidance = guidance.items };
+        return .{ .id = ticket.id, .directory = directory, .guidance = guidance };
     }
 
     pub fn run(self: *Owner, ticket: Ticket, prepared: *bash.Prepared, execution: *bash.Execution, refused: *bash.ArgumentSizes, pad: *const bash.LaunchPad) !void {
@@ -613,20 +607,86 @@ test "explicit shell teardown stops the active child and invalidates its queued 
     try std.testing.expectError(error.ShellLost, fixture.owner.ready(pending));
 }
 
-test "explicit shell guidance stops at the aggregate byte budget" {
+test "explicit shell keeps its directory on a dangling guidance link and accepts a missing entry" {
+    var fixture: ShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = std.testing.io;
+    const shell = try fixture.open("alpha");
+    const next = try fixture.path("next");
+    const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = next } };
+    const arena = fixture.memory.allocator();
+    try fixture.tmp.dir.symLink(io, "deleted", "next/AGENTS.md", .{});
+    try std.testing.expectError(error.FileNotFound, fixture.owner.setup(try fixture.accept(configure), arena));
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
+    try std.testing.expectError(error.FileNotFound, fixture.open("next"));
+    try fixture.tmp.dir.deleteFile(io, "next/AGENTS.md");
+    const moved = try fixture.owner.setup(try fixture.accept(configure), arena);
+    try std.testing.expectEqualStrings("", moved.guidance);
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", next);
+}
+
+test "explicit shell distinguishes absent guidance from an unreadable or changing file before publication" {
+    const Fault = struct {
+        fn denied(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return error.AccessDenied;
+        }
+
+        fn truncated(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return 0;
+        }
+    };
+    var fixture: ShellFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const shell = try fixture.open("alpha");
+    try std.testing.expectEqualStrings("", shell.guidance);
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "next/AGENTS.md", .data = "required" });
+    const next = try fixture.path("next");
+    const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = next } };
+    for ([_]anyerror{ error.AccessDenied, error.FileChanged }) |err| {
+        var table = std.testing.io.vtable.*;
+        table.fileReadPositional = if (err == error.AccessDenied) Fault.denied else Fault.truncated;
+        {
+            fixture.owner.io.vtable = &table;
+            defer fixture.owner.io = std.testing.io;
+            try std.testing.expectError(err, fixture.open("next"));
+            try std.testing.expectError(err, fixture.owner.setup(try fixture.accept(configure), fixture.memory.allocator()));
+        }
+        try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
+    }
+    const result = try fixture.owner.setup(try fixture.accept(configure), fixture.memory.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, result.guidance, "required") != null);
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", next);
+}
+
+test "explicit shell limits the guidance reply but still checks the destination before changing directory" {
     var fixture: ShellFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const io = std.testing.io;
     const arena = fixture.memory.allocator();
+    const shell = try fixture.open("alpha");
     const body = try arena.alloc(u8, agents_md.max_file_bytes);
     @memset(body, 'x');
     try fixture.tmp.dir.createDirPath(io, "a/b/c/d");
-    for ([_][]const u8{ "", "a/", "a/b/", "a/b/c/", "a/b/c/d/" }) |prefix| {
+    for ([_][]const u8{ "", "a/", "a/b/", "a/b/c/" }) |prefix| {
         const name = try std.mem.concat(arena, u8, &.{ prefix, "AGENTS.md" });
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = name, .data = body });
     }
-    const shell = try fixture.open("a/b/c/d");
-    try std.testing.expect(shell.guidance.len > body.len);
-    try std.testing.expect(shell.guidance.len <= guidance_bytes);
+    const destination = try fixture.path("a/b/c/d");
+    const configure: Operation = .{ .configure = .{ .id = shell.id, .directory = destination } };
+    const leaf = "a/b/c/d/AGENTS.md";
+    try fixture.tmp.dir.symLink(io, "missing", leaf, .{});
+    try std.testing.expectError(error.FileNotFound, fixture.owner.setup(try fixture.accept(configure), arena));
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", shell.directory);
+
+    try fixture.tmp.dir.deleteFile(io, leaf);
+    const moved = try fixture.owner.setup(try fixture.accept(configure), arena);
+    try std.testing.expect(moved.guidance.len > 3 * body.len);
+    try std.testing.expect(moved.guidance.len <= guidance_bytes);
+    try fixture.run(shell.id, "printf '%s' \"$PWD\"", destination);
+
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = "shorter than the space left" });
+    try std.testing.expectEqualStrings(moved.guidance, (try fixture.open("a/b/c/d")).guidance);
 }

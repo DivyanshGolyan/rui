@@ -69,7 +69,7 @@ pub fn changedSince(arena: Allocator, scratch_allocator: Allocator, io: std.Io, 
 }
 
 fn reread(arena: Allocator, io: std.Io, directory: []const u8) !?[]const u8 {
-    const file = readGoverning(arena, io, directory) catch |err| switch (err) {
+    const file = readGoverning(arena, io, directory, .skip) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.FileNotFound, error.NotDir => null,
         else => return null,
@@ -218,7 +218,7 @@ fn withFiles(arena: Allocator, io: std.Io, directories: []const []const u8) ![]c
 fn holdsFile(io: std.Io, directory: []const u8) !bool {
     var path: [std.fs.max_path_bytes + file_name.len + 1]u8 = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(&path);
-    const opened = openGoverning(scratch.allocator(), io, directory) catch |err| switch (err) {
+    const opened = openGoverning(scratch.allocator(), io, directory, .skip) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     } orelse return false;
@@ -265,7 +265,11 @@ fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []c
     const canonical = try arena.dupe(u8, try repository.canonical(scratch.allocator(), io, path));
     const stat = try std.Io.Dir.cwd().statFile(io, canonical, .{});
     const directory = if (stat.kind == .directory) canonical else std.fs.path.dirname(canonical) orelse return &.{};
-    const root = try repository.root(arena, io, directory);
+    return directoryChain(arena, io, directory, .skip);
+}
+
+fn directoryChain(arena: Allocator, io: std.Io, directory: []const u8, missing: repository.Missing) ![]const []const u8 {
+    const root = try repository.findRoot(arena, io, directory, missing);
     var directories: std.ArrayList([]const u8) = .empty;
     var cursor: ?[]const u8 = directory;
     while (cursor) |current| : (cursor = std.fs.path.dirname(current)) {
@@ -274,6 +278,28 @@ fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []c
     }
     std.mem.reverse([]const u8, directories.items);
     return directories.items;
+}
+
+pub fn guidance(arena: Allocator, io: std.Io, directory: []const u8, limit: usize) ![]const u8 {
+    var scratch = std.heap.ArenaAllocator.init(arena);
+    defer scratch.deinit();
+    var result: std.ArrayList(u8) = .empty;
+    var remaining = limit;
+    for (try directoryChain(arena, io, directory, .verify)) |current| {
+        if (!scratch.reset(.retain_capacity)) return error.OutOfMemory;
+        const loaded = readGoverning(scratch.allocator(), io, current, .verify) catch |err| switch (err) {
+            error.SkillFileChanged => return error.FileChanged,
+            else => return err,
+        } orelse continue;
+        if (remaining == 0) continue;
+        const text = try render(scratch.allocator(), loaded);
+        if (text.len < remaining) {
+            try result.appendSlice(arena, text);
+            try result.append(arena, '\n');
+        }
+        remaining -|= text.len + 1;
+    }
+    return result.items;
 }
 
 pub fn render(allocator: Allocator, file: File) ![]const u8 {
@@ -286,23 +312,29 @@ pub fn render(allocator: Allocator, file: File) ![]const u8 {
 }
 
 fn governing(arena: Allocator, io: std.Io, directory: []const u8) Allocator.Error!?File {
-    return readGoverning(arena, io, directory) catch |err| switch (err) {
+    return readGoverning(arena, io, directory, .skip) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
 }
 
-fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?File {
-    const opened = try openGoverning(arena, io, directory) orelse return null;
+fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8, missing: repository.Missing) !?File {
+    const opened = try openGoverning(arena, io, directory, missing) orelse return null;
     defer opened.file.close(io);
     return .{ .path = try repository.canonical(arena, io, opened.path), .directory = directory, .text = try readText(arena, io, opened.file, opened.size) };
 }
 
 const Opened = struct { file: std.Io.File, path: []const u8, size: u64 };
 
-fn openGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?Opened {
+fn openGoverning(arena: Allocator, io: std.Io, directory: []const u8, missing: repository.Missing) !?Opened {
     const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
-    const fd = try std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    const fd = std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        error.FileNotFound => {
+            try missing.check(io, file_path);
+            return null;
+        },
+        else => return err,
+    };
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer file.close(io);
     const stat = try file.stat(io);
@@ -967,4 +999,120 @@ test "agents md rendered byte boundary on touch and reload" {
     try std.testing.expectEqual(@as(usize, 1), retry.len);
     try std.testing.expectEqualStrings(workspace, retry[0].directory);
     try std.testing.expectEqual(message[last].text.len, retry[0].text.len);
+}
+
+fn expectedFile(arena: Allocator, directory: []const u8, body: []const u8) ![]const u8 {
+    return std.mem.concat(arena, u8, &.{ "# AGENTS.md instructions for ", directory, "\n\n<INSTRUCTIONS>\n", body, "\n</INSTRUCTIONS>\n" });
+}
+
+test "agents md guidance charges complete files including their final newline" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = std.testing.io;
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    try writeFixture(tmp.dir, ".git", "");
+    try writeFixture(tmp.dir, "AGENTS.md", "first");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "second");
+    const first = try expectedFile(arena, root, "first");
+    const second = try expectedFile(arena, sub, "second");
+    const both = try std.mem.concat(arena, u8, &.{ first, second });
+    try std.testing.expectEqualStrings(both, try guidance(arena, io, sub, both.len));
+    try std.testing.expectEqualStrings(first, try guidance(arena, io, sub, both.len - 1));
+    try std.testing.expectEqualStrings(first, try guidance(arena, io, sub, first.len));
+    try std.testing.expectEqualStrings("", try guidance(arena, io, sub, first.len - 1));
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "edited");
+    const edited = try expectedFile(arena, sub, "edited");
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ first, edited }), try guidance(arena, io, sub, both.len));
+
+    try tmp.dir.deleteFile(io, "sub/AGENTS.md");
+    try tmp.dir.symLink(io, "missing", "sub/AGENTS.md", .{});
+    for ([_]usize{ 0, first.len - 1, first.len }) |limit| {
+        try std.testing.expectError(error.FileNotFound, guidance(arena, io, sub, limit));
+    }
+}
+
+test "agents md lookup failures are not missing files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = std.testing.io;
+    const root = try skills.fixturePath(arena, tmp.dir);
+    try tmp.dir.symLink(io, "missing", ".git", .{});
+    try std.testing.expectError(error.FileNotFound, guidance(arena, io, root, 4096));
+    try tmp.dir.deleteFile(io, ".git");
+    try tmp.dir.symLink(io, ".git", ".git", .{});
+    try std.testing.expectError(error.SymLinkLoop, guidance(arena, io, root, 4096));
+    try tmp.dir.deleteFile(io, ".git");
+    try writeFixture(tmp.dir, ".git", "");
+    try tmp.dir.symLink(io, file_name, file_name, .{});
+    try std.testing.expectError(error.SymLinkLoop, guidance(arena, io, root, 4096));
+}
+
+test "agents md guidance skips a symlink to a FIFO without a writer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = std.testing.io;
+    const root = try skills.fixturePath(arena, tmp.dir);
+    try writeFixture(tmp.dir, ".git", "");
+    try std.testing.expectEqual(@as(c_int, 0), @import("posix").mkfifoat(tmp.dir.handle, "fifo", 0o600));
+    try tmp.dir.symLink(io, "fifo", "AGENTS.md", .{});
+    try std.testing.expectEqualStrings("", try guidance(arena, io, root, 4096));
+}
+
+test "agents md guidance propagates allocation failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixture(tmp.dir, ".git", "");
+    try writeFixture(tmp.dir, file_name, "rules");
+    const root = try skills.fixturePath(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(root);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: Allocator, directory: []const u8) !void {
+            var memory: std.heap.ArenaAllocator = .init(allocator);
+            defer memory.deinit();
+            const text = try guidance(memory.allocator(), std.testing.io, directory, 4096);
+            try std.testing.expect(text.len > 0);
+        }
+    }.check, .{root});
+}
+
+test "agents md guidance follows valid links inside the nearest repository and reports invalid UTF-8" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = std.testing.io;
+    const root = try skills.fixturePath(arena, tmp.dir);
+    try writeFixture(tmp.dir, ".git", "");
+    try writeFixture(tmp.dir, "AGENTS.md", "outer");
+    try writeFixture(tmp.dir, "inner/marker", "");
+    try tmp.dir.symLink(io, "marker", "inner/.git", .{});
+    try writeFixture(tmp.dir, "inner/rules", "inner");
+    try tmp.dir.symLink(io, "rules", "inner/AGENTS.md", .{});
+    try writeFixture(tmp.dir, "inner/sub/AGENTS.md", "\xff");
+    const inner = try std.fs.path.join(arena, &.{ root, "inner" });
+    const sub = try std.fs.path.join(arena, &.{ inner, "sub" });
+    const text = try guidance(arena, io, sub, 4096);
+    try std.testing.expect(std.mem.startsWith(u8, text, try expectedFile(arena, inner, "inner")));
+    try std.testing.expect(std.mem.indexOf(u8, text, "not UTF-8 text") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+
+    try tmp.dir.deleteFile(io, "inner/marker");
+    try std.testing.expectError(error.FileNotFound, guidance(arena, io, sub, 4096));
+    try std.testing.expectEqualStrings(root, try repository.root(arena, io, sub));
+    try tmp.dir.deleteFile(io, "inner/rules");
+    const captured = try candidates(arena, io, &.{sub}, .{});
+    try std.testing.expectEqual(2, captured.len);
+    try std.testing.expectEqualStrings(root, captured[0].directory);
+    try std.testing.expectEqualStrings(sub, captured[1].directory);
 }
