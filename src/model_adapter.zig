@@ -2072,20 +2072,7 @@ const PreparationTestSetup = struct {
     }
 
     fn configure(self: *PreparationTestSetup, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-        var command: wire_request.ConfigureCommand = .{};
-        try command.key.set(key);
-        command.configuration.workspace.state = .value;
-        try command.configuration.workspace.value.set(self.workspace);
-        command.configuration.provider.state = .value;
-        try command.configuration.provider.value.set("codex");
-        command.configuration.model.state = .value;
-        try command.configuration.model.value.set("model-a");
-        command.configuration.tools = try .of(&.{ "bash", "web_search" });
-        command.configuration.permission_mode.state = .value;
-        try command.configuration.permission_mode.value.set("bypass");
-        command.configuration.compaction_trigger.state = .value;
-        try command.configuration.compaction_trigger.value.set("115200");
-        command.configuration.reasoning_effort.state = .explicit_null;
+        var command = try store.testing.completeConfiguration(key, "", self.workspace, "model-a");
         const configured = try self.storage.configure(&command, .{});
         try std.testing.expect(configured == .accepted);
         try std.testing.expect(protocol.validSessionId(configured.accepted.session.slice()));
