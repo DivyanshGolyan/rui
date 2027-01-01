@@ -10813,6 +10813,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     try tmp.dir.createDirPath(io, ".git");
     var workspace: [protocol.max_workspace_bytes]u8 = undefined;
     const path = workspace[0..try tmp.dir.realPath(io, &workspace)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Never requested by this child" });
     const name: []const u8 = switch (case) {
         .message, .message_unknown => "message_agent",
         else => "start_agent",
@@ -10933,6 +10934,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
         try std.testing.expectEqual(@intFromBool(case == .fork_attached), try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2", .{ child.slice(), session.slice() }));
         try std.testing.expectEqual(@intFromBool(!forked), try testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN session_origin o ON s.birth_id=o.birth_id WHERE s.session_ref=?1", .{child.slice()}));
         if (forked) try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill' AND name='home-only'", .{child.slice()}));
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{child.slice()}));
     }
 }
 

@@ -68,7 +68,8 @@ Child answers and failure reports are text. Names such as `/demo` in a result do
 ## AGENTS.md
 
 A path in a Bash command is not a request for guidance. Completing a command does not discover or add instructions from that path.
-Creating a Session, sending a Message or receiving mail does not discover AGENTS.md files. A named skill still binds as a skill, not as project guidance.
+A Workspace is not permission to read its instructions. This replaces automatic Workspace guidance ([#2668](https://github.com/DivyanshGolyan/rui/issues/2668)).
+Creating a Session, starting a child, sending a Message or receiving mail does not discover AGENTS.md files. A named skill still binds as a skill, not as project guidance.
 Previously captured instructions remain part of the conversation. An explicit reload can still refresh files already in that history.
 History floors never drop an `agents_md` entry, so a captured file stays shown for the Session's life.
 
