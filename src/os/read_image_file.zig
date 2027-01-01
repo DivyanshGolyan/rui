@@ -8,13 +8,20 @@ pub const available = switch (builtin.os.tag) {
 };
 
 pub fn open(io: std.Io, workspace: []const u8, path: []const u8) !std.Io.File {
+    if (std.fs.path.isAbsolute(path)) return openAbsolute(io, path);
     if (!available) return error.SafeImageReadUnsupported;
-    var directory: ?std.Io.Dir = null;
-    defer if (directory) |dir| dir.close(io);
-    const parent = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else relative: {
-        directory = try std.Io.Dir.openDirAbsolute(io, workspace, .{});
-        break :relative directory.?;
-    };
+    const directory = try std.Io.Dir.openDirAbsolute(io, workspace, .{});
+    defer directory.close(io);
+    return openAt(io, directory, path);
+}
+
+pub fn openAbsolute(io: std.Io, path: []const u8) !std.Io.File {
+    if (!available) return error.SafeImageReadUnsupported;
+    std.debug.assert(std.fs.path.isAbsolute(path));
+    return openAt(io, .cwd(), path);
+}
+
+fn openAt(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.File {
     return switch (builtin.os.tag) {
         .linux => openLinux(io, parent, path),
         .macos => openPortable(io, parent, path),

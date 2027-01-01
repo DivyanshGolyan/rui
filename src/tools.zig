@@ -419,12 +419,12 @@ test "read_image classification uses offered built-in records and typed path arg
     };
     const Case = struct { arguments: []const u8, offered: bool = true, rejection: ?protocol.ProposalRejection = null };
     for ([_]Case{
-        .{ .arguments = "{\"path\":\"pixel.png\"}" },
+        .{ .arguments = "{\"path\":\"pixel.png\"}", .rejection = .invalid_arguments },
         .{ .arguments = "{\"path\":\"/tmp/pixel.jpg\"}" },
         .{ .arguments = "{}", .rejection = .invalid_arguments },
         .{ .arguments = "{\"path\":null}", .rejection = .invalid_arguments },
         .{ .arguments = "{\"path\":\"https://example.com/image.png\"}", .rejection = .invalid_arguments },
-        .{ .arguments = "{\"path\":\"pixel.png\"}", .offered = false, .rejection = .unknown_tool },
+        .{ .arguments = "{\"path\":\"/tmp/pixel.png\"}", .offered = false, .rejection = .unknown_tool },
     }) |case| {
         var name: Name = .{};
         var arguments: TestSource = .{ .bytes = case.arguments };

@@ -26,6 +26,7 @@ The provider does not check a call against its schema; Rui does.
 
 The **Tool Catalog** holds definitions, schemas and result contracts, never execution authority.
 A model known not to accept images omits `read_image` from a fresh Session.
+`read_image` requires an absolute Host path of at most 4096 UTF-8 bytes. Rui rejects relative paths before requesting permission or opening a file.
 The Host never supplies a tools list (D104), and existing Sessions keep their saved sets.
 The agent's Bash starts from the caller's client environment, installed as the task commits.
 `search_sessions` searches public Activity in the current Store. An agent can pass a hit’s Session ID, position and ordinal to `read_transcript` for the full entry. See [Search Session history](inspection.md#search-session-history).

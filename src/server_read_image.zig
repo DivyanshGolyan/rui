@@ -77,12 +77,12 @@ fn preparationFailure(active: *Active, fault: result_fault.Failure) !?Resolution
     };
 }
 
-pub fn startLocal(results: tool_result.Results, active: *Active, input: store.ActionExecutionInput.ImageRead, bytes: []const u8, ticket: store.Ticket) !?Resolution {
+pub fn startLocal(results: tool_result.Results, active: *Active, admitted_timeout_ms: u64, bytes: []const u8, ticket: store.Ticket) !?Resolution {
     var path: arguments.Path = .{};
     var source: @import("core_tools.zig").SliceSource = .{ .bytes = bytes };
     if (!try arguments.parse(&source, &path)) return preparationFailure(active, .{ .source = error.InvalidImageArguments });
     const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-    active.deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(input.timeout_ms)), .clock = .awake });
+    active.deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(admitted_timeout_ms)), .clock = .awake });
     const launch = active.attempt.launchDurable(.effect, now, ticket, {}, struct {
         fn begin(_: void) !void {}
     }.begin);
@@ -91,7 +91,7 @@ pub fn startLocal(results: tool_result.Results, active: *Active, input: store.Ac
         .authority, .handoff => |err| return if (action_attempt.launchDeferred(err)) err else preparationFailure(active, .{ .store = err }),
     }
     std.debug.assert(active.attempt.stage == .began);
-    active.source = source_file.open(results.io, input.workspace, path.slice()) catch |err| return preparationFailure(active, .{ .source = err });
+    active.source = source_file.openAbsolute(results.io, path.slice()) catch |err| return preparationFailure(active, .{ .source = err });
     const length = (active.source.?.stat(results.io) catch |err| return preparationFailure(active, .{ .source = err })).size;
     _ = image_intake.preflight(length, null, .{}) catch |err| return preparationFailure(active, .{ .source = err });
     active.file_source = .{ .io = results.io, .file = active.source.?, .length = length };

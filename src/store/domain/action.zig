@@ -33,7 +33,6 @@ const sqlite = @import("../sqlite.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
-const agents_md = @import("agents_md.zig");
 const content_parts = @import("content_parts.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -555,7 +554,7 @@ pub const ActionExecutionInput = struct {
     timeout_ms: u64,
     runner: union(enum) {
         bash: struct { workspace: Bounded(workspace_path.max_bytes), arguments: content_domain.StoredContent },
-        read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
+        read_image,
         github_pr_watch,
         timer,
         mcp: struct {
@@ -573,16 +572,10 @@ pub const ActionExecutionInput = struct {
     fn prepare(input: *ActionExecutionInput, runner: tool_defs.Runner) void {
         input.runner = switch (runner) {
             .bash => .{ .bash = .{ .workspace = .{}, .arguments = undefined } },
-            .read_image => .{ .read_image = .{ .workspace = .{} } },
             .mcp => .{ .mcp = .{ .bash_offered = false, .parent = null, .root = .{}, .name = .{}, .remote_name = .{}, .server = .{}, .input_schema = null, .metadata = null } },
             .core, .provider, .app, .imported => unreachable,
             inline else => |kind| @unionInit(@FieldType(ActionExecutionInput, "runner"), @tagName(kind), {}),
         };
-    }
-
-    pub const ImageRead = struct { workspace: []const u8, timeout_ms: u64 };
-    pub fn imageRead(input: *const ActionExecutionInput) ImageRead {
-        return .{ .workspace = input.runner.read_image.workspace.slice(), .timeout_ms = input.timeout_ms };
     }
 
     pub const McpCall = struct {
@@ -910,37 +903,19 @@ fn localInput(comptime runner: tool_defs.Runner) type {
     });
 }
 
-const LocalLaunch = struct {
-    directory: agents_md.workspace.Row = undefined,
-    found: store_access.Found = undefined,
-
-    fn queue(launch: *LocalLaunch, a: anytype, runner: tool_defs.Runner, session: []const u8, out: *ActionExecutionInput) void {
-        out.prepare(runner);
-        if (runner != .read_image) return;
-        launch.directory = .{ .workspace = &out.runner.read_image.workspace };
-        a.readInto(agents_md.workspace, .{ .session = session }, &launch.directory, &launch.found);
-    }
-
-    fn check(launch: *const LocalLaunch, out: *const ActionExecutionInput) !void {
-        if (out.runner == .read_image and !launch.found.get()) return error.CorruptStore;
-    }
-};
-
 pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
     const input = localInput(runner);
     out.binding = binding;
-    var launch: LocalLaunch = .{};
-    launch.queue(a, runner, &binding.session, out);
     var row: input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .timeout_ms = undefined, .runner_matches = undefined };
     var found: store_access.Found = undefined;
     a.readInto(input, callArgs(&binding), &row, &found);
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
-    try launch.check(out);
     const position = (row.position orelse return error.CorruptStore).get();
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
     const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
+    out.prepare(runner);
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     out.timeout_ms = row.timeout_ms.get();
 }
@@ -1934,15 +1909,13 @@ pub const AdmitSelected = struct {
     facts: ?ReadyFacts = undefined,
     sender: [32]u8 = undefined,
     local: local_ready.Result = undefined,
-    launch: LocalLaunch = .{},
 
     pub fn step(t: *AdmitSelected, r: *transition.Round(AdmitSelected), ran: ?rounds.At) !transition.Next(AdmitSelected) {
         if (ran == null) {
             if (t.input.selected.runner == .bash) return .{ .done = null };
             queueReadyFacts(r, &t.input.selected, &t.facts);
-            if (t.input.local) |local| {
+            if (t.input.local != null) {
                 const selected = &t.input.selected;
-                t.launch.queue(r, selected.runner, &selected.session, &local.execution);
                 r.read(local_ready, .{ .action_id = selected.action_id, .session = &selected.session }, &t.local);
             }
             return .{ .round = .facts };
@@ -1958,8 +1931,8 @@ pub const AdmitSelected = struct {
         if (t.input.local) |local| {
             const row = if (t.local) |*row| row else return error.CorruptStore;
             if (!row.permitted or row.runner != t.input.selected.runner) return error.CorruptStore;
-            try t.launch.check(&local.execution);
             local.arguments = try certifiedArguments(row);
+            local.execution.prepare(row.runner);
             local.execution.binding = t.binding(found);
             local.execution.session = try .from(&found.session.ref);
             local.execution.sender_handle = try .from(&t.sender);
