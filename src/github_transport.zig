@@ -4,6 +4,7 @@ const Reply = @import("github_reply.zig").Reply;
 const watch = @import("github_pr_watch.zig");
 const descriptor = @import("github_pr_watch_descriptor.zig");
 const secrets = @import("secret_value.zig");
+const pages = @import("os/pages.zig");
 const capture = @import("process_capture.zig");
 
 pub const Cancel = *const std.atomic.Value(bool);
@@ -488,8 +489,8 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
     defer {
         secrets.wipeAndFree(allocator, auth, .fromByteUnits(@alignOf(u8)), @returnAddress());
     }
-    const body = try allocator.alloc(u8, max_body);
-    defer secrets.wipeAndFree(allocator, body, .fromByteUnits(1), @returnAddress());
+    const body = pages.mapZeroed(u8, max_body) catch return error.OutOfMemory;
+    defer pages.unmapZeroed(body);
     var client: http.Client = undefined;
     try client.init(allocator, io, .{ .stream_capacity = 1, .inactivity_ns = 30 * std.time.ns_per_s, .connect_timeout_ns = 10 * std.time.ns_per_s, .proxy = proxy });
     defer client.deinit();
@@ -505,7 +506,7 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
         var receiver: Receiver = .{ .allocator = allocator, .response = &response };
         defer if (receiver.location) |value| secrets.wipeAndFree(allocator, value, .fromByteUnits(1), @returnAddress());
         const planned = try read.request().plan(auth);
-        const len = try exchange(&client, try client.addEndpoint(url), &planned, body, &receiver, io, deadline, cancel);
+        try exchange(&client, try client.addEndpoint(url), &planned, body, &receiver, io, deadline, cancel);
         if (read == .get) {
             const reply = response.reply();
             if (reply.isRedirect() and reply.exhausted()) return response;
@@ -517,12 +518,11 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
                 continue;
             }
         }
-        response.body = try allocator.dupe(u8, body[0..len]);
         return response;
     }
 }
 
-fn exchange(client: *http.Client, target: http.Endpoint, planned: *const Request.Plan, body: []u8, receiver: *Receiver, io: std.Io, deadline: Deadline, cancel: Cancel) !usize {
+fn exchange(client: *http.Client, target: http.Endpoint, planned: *const Request.Plan, body: []u8, receiver: *Receiver, io: std.Io, deadline: Deadline, cancel: Cancel) !void {
     var stream: http.Stream = .idle;
     try client.prepare(&stream, .{
         .endpoint = target,
@@ -533,6 +533,7 @@ fn exchange(client: *http.Client, target: http.Endpoint, planned: *const Request
     });
     defer {
         client.cancel(&stream);
+        std.crypto.secureZero(u8, body[0..@intCast(stream.responseLength())]);
         stream.deinit();
     }
     client.launch(&stream);
@@ -541,7 +542,9 @@ fn exchange(client: *http.Client, target: http.Endpoint, planned: *const Request
         try client.drive(receiver);
         if (client.nextFinished()) |_| {
             if (receiver.failed or stream.end().?.cause != .complete or receiver.response.status == 0) return error.RequestFailed;
-            return @intCast(stream.responseLength());
+            if (planned.method == .get and receiver.response.reply().isRedirect()) return;
+            receiver.response.body = try receiver.allocator.dupe(u8, body[0..@intCast(stream.responseLength())]);
+            return;
         }
         try client.waitForProgress(deadline, cancel.load(.acquire), .down);
     }
@@ -681,6 +684,91 @@ test "PRW-8 gh discovery and exact account token use a scrubbed noninteractive e
     stopped.store(false, .release);
     const expired: Deadline = .fromNow(io, .{ .raw = .fromMilliseconds(0), .clock = .awake });
     try std.testing.expectError(error.Timeout, token(a, io, &env, "alice", expired, &stopped, executable));
+}
+
+test "GitHub small replies leave less than one response limit in the caller arena" {
+    const Peer = http.testing.Peer;
+    const PollPeer = @import("github_subscription.zig").PollPeer;
+    try PollPeer.exercise(struct {
+        pub fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (std.mem.eql(u8, stream.path.items, "/user"))
+                return peer.respondHeaders(stream, 302, "redirect body", &.{.{ .name = "location", .value = "/moved" }});
+            peer.respond(stream, 200, "ok");
+        }
+
+        pub fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            const a = storage.allocator();
+            var response = try self.client.get(a, .identity);
+            defer response.deinit(a);
+            try std.testing.expectEqualStrings("ok", response.body);
+            try std.testing.expect(storage.queryCapacity() < max_body);
+        }
+    }, 2, null);
+}
+
+test "GitHub exchanges wipe only written bytes on success, redirect, failure and cancellation" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        threadlocal var peer: *http.testing.Peer = undefined;
+        threadlocal var cancel: std.atomic.Value(bool) = .init(false);
+        threadlocal var body: [12]u8 = undefined;
+        threadlocal var cancel_after_body: bool = false;
+
+        fn pump(client: *http.Client, _: u32) http.DriveError!void {
+            if (cancel_after_body and std.mem.startsWith(u8, &body, "secret")) {
+                cancel.store(true, .release);
+                client.wake();
+                return;
+            }
+            peer.pump() catch return error.PollFailed;
+        }
+    };
+    http.test_access.before_wait = Fixture.pump;
+    defer http.test_access.before_wait = null;
+    const ok = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret";
+    const moved = "HTTP/1.1 302 Found\r\nContent-Length: 6\r\n\r\nsecret";
+    const Case = struct {
+        reply: []const u8,
+        want: anyerror![]const u8,
+        request: Request = .{ .get = null },
+        allocator: std.mem.Allocator = std.testing.allocator,
+        written: usize = 6,
+        cancel_after_body: bool = false,
+    };
+    for ([_]Case{
+        .{ .reply = ok, .want = "secret" },
+        .{ .reply = ok, .allocator = std.testing.failing_allocator, .want = error.OutOfMemory },
+        .{ .reply = moved, .want = "" },
+        .{ .reply = moved, .request = .{ .graphql = "{}" }, .want = "secret" },
+        .{ .reply = "HTTP/1.1 304 Not Modified\r\n\r\n", .written = 0, .want = "" },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsecret", .want = error.RequestFailed },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nsecret", .cancel_after_body = true, .want = error.Cancelled },
+    }) |case| {
+        Fixture.peer = try http.testing.Peer.start(a, .{ .http1_reply = case.reply });
+        defer Fixture.peer.stop();
+        Fixture.cancel.store(false, .release);
+        Fixture.body = @splat(0xa5);
+        Fixture.cancel_after_body = case.cancel_after_body;
+        var client: http.Client = undefined;
+        try client.init(a, io, .{ .stream_capacity = 1, .inactivity_ns = 5 * std.time.ns_per_s, .connect_timeout_ns = std.time.ns_per_s, .cleartext = .http1 });
+        defer client.deinit();
+        var response: Response = .{ .status = 0, .body = &.{} };
+        defer response.deinit(case.allocator);
+        var receiver: Receiver = .{ .allocator = case.allocator, .response = &response };
+        const plan = try case.request.plan("Bearer synthetic");
+        const deadline: Deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        const result = exchange(&client, try client.addEndpoint(Fixture.peer.url()), &plan, &Fixture.body, &receiver, io, deadline, &Fixture.cancel);
+        if (case.want) |want| {
+            try result;
+            try std.testing.expectEqualStrings(want, response.body);
+        } else |err| try std.testing.expectError(err, result);
+        try std.testing.expect(std.mem.allEqual(u8, Fixture.body[0..case.written], 0));
+        try std.testing.expect(std.mem.allEqual(u8, Fixture.body[case.written..], 0xa5));
+    }
 }
 
 fn checkPartialResponse(event: http.testing.PartialResponse.Event, expected: anyerror) !void {
