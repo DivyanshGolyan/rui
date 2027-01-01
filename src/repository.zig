@@ -10,15 +10,34 @@ pub fn canonical(allocator: Allocator, io: std.Io, path: []const u8) ![]const u8
 }
 
 pub fn root(allocator: Allocator, io: std.Io, canonical_dir: []const u8) ![]const u8 {
+    return findRoot(allocator, io, canonical_dir, .skip);
+}
+
+pub const Missing = enum {
+    skip,
+    verify,
+
+    pub fn check(self: Missing, io: std.Io, path: []const u8) !void {
+        if (self == .skip) return;
+        _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        return error.FileNotFound;
+    }
+};
+
+pub fn findRoot(allocator: Allocator, io: std.Io, canonical_dir: []const u8, missing: Missing) ![]const u8 {
     var directory = canonical_dir;
     while (true) {
         const marker = try std.fs.path.join(allocator, &.{ directory, ".git" });
         defer allocator.free(marker);
-        const stat = std.Io.Dir.cwd().statFile(io, marker, .{}) catch |err| switch (err) {
-            error.FileNotFound => null,
+        if (std.Io.Dir.cwd().statFile(io, marker, .{})) |stat| {
+            if (stat.kind == .directory or stat.kind == .file) return directory;
+        } else |err| switch (err) {
+            error.FileNotFound => try missing.check(io, marker),
             else => return err,
-        };
-        if (stat) |value| if (value.kind == .directory or value.kind == .file) return directory;
+        }
         directory = std.fs.path.dirname(directory) orelse break;
     }
     return canonical_dir;
