@@ -20,8 +20,7 @@ const change_ring = @import("../../change_ring.zig");
 const store_slice = @import("../../store_slice.zig");
 const TestingReader = store_testing.TestingReader;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = shared_fixtures.TestingCall;
 const expectToolSetNames = shared_fixtures.expectToolSetNames;
@@ -41,13 +40,12 @@ test "loaded tools configure defaults equality membership and reachability, and 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
-            var initial = try completeConfiguration("loaded-default", "", workspace, "model-a");
+            var initial = try sessionConfiguration("loaded-default", "", "model-a");
             const created = try storage.configure(&initial, .{});
             try std.testing.expect(created == .accepted);
             const session = created.accepted.session;
+            try store_testing.expectNoOrigins(&storage);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
 
@@ -89,7 +87,7 @@ test "loaded tools configure defaults equality membership and reachability, and 
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT count(*) FROM head_settings session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL AND revision=3", .{session.slice()}));
 
-            var equal = try completeConfiguration("loaded-create-equal", "", workspace, "model-a");
+            var equal = try sessionConfiguration("loaded-create-equal", "", "model-a");
             equal.configuration.tools = try .of(&.{"bash"});
             equal.configuration.loaded_tools = try .of(&.{"bash"});
             try std.testing.expect(try storage.configure(&equal, .{}) == .accepted);
@@ -126,9 +124,7 @@ test "loaded tools preserve and intersect a saved subset through the tool set" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var initial = try completeConfiguration("loaded-subset-create", "", workspace, "model-a");
+            var initial = try sessionConfiguration("loaded-subset-create", "", "model-a");
             initial.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
             initial.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
             const created = try storage.configure(&initial, .{});
@@ -223,8 +219,6 @@ test "loaded tools configure implicit changes cover every three-tool intent and 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const Prior = struct { tools: usize, loaded: usize, expected: [8]usize };
             const prior_intents = [_]Prior{
                 .{ .tools = 0, .loaded = 0, .expected = .{ 0, 1, 2, 3, 4, 5, 6, 7 } },
@@ -243,7 +237,7 @@ test "loaded tools configure implicit changes cover every three-tool intent and 
             };
             for (prior_intents, 0..) |prior, prior_index| for (loaded_tool_selections, 0..) |next_tools, next_index| {
                 var key_buffer: [64]u8 = undefined;
-                var initial = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "implicit-create-{d}-{d}", .{ prior_index, next_index }), "", workspace, "model-a");
+                var initial = try sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "implicit-create-{d}-{d}", .{ prior_index, next_index }), "", "model-a");
                 initial.configuration.tools = try .of(loaded_tool_selections[prior.tools]);
                 initial.configuration.loaded_tools = try .of(loaded_tool_selections[prior.loaded]);
                 const created = try storage.configure(&initial, .{});
@@ -275,8 +269,6 @@ test "loaded tools configure explicit selections retain membership and reachabil
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const Outcome = enum { accepted, outside, unreachable_set };
             const a = Outcome.accepted;
             const o = Outcome.outside;
@@ -293,7 +285,7 @@ test "loaded tools configure explicit selections retain membership and reachabil
             };
             for ([_]bool{ false, true }) |explicit_tools| for (loaded_tool_selections, 0..) |tools, tools_index| for (loaded_tool_selections, 0..) |loaded, loaded_index| {
                 var key_buffer: [64]u8 = undefined;
-                var initial = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "explicit-create-{}-{d}-{d}", .{ explicit_tools, tools_index, loaded_index }), "", workspace, "model-a");
+                var initial = try sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "explicit-create-{}-{d}-{d}", .{ explicit_tools, tools_index, loaded_index }), "", "model-a");
                 initial.configuration.tools = try .of(tools);
                 const created = try storage.configure(&initial, .{});
                 try std.testing.expect(created == .accepted);
@@ -334,14 +326,12 @@ test "loaded tools configure fallback changes saved and resumed Sessions only wi
                 const next_tools = loaded_tool_selections[next_index];
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                 var session: protocol.Bounded(protocol.session_id_bytes) = .{};
                 {
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
-                    var initial = try completeConfiguration("fallback-saved-create", "", workspace, "model-a");
+                    var initial = try sessionConfiguration("fallback-saved-create", "", "model-a");
                     initial.configuration.tools = try .of(original_tools);
                     initial.configuration.loaded_tools = try .of(original_loaded);
                     const created = try storage.configure(&initial, .{});
@@ -417,8 +407,7 @@ const MembershipCase = struct {
 };
 
 fn configureMembership(storage: *Store, tools: []const []const u8, loaded: ?[]const []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try store_testing.completeConfiguration("membership-config", "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try store_testing.sessionConfiguration("membership-config", "", "model-a");
     command.configuration.tools = try .of(tools);
     if (loaded) |names| command.configuration.loaded_tools = try .of(names);
     const reply = try storage.configure(&command, .{});
@@ -526,8 +515,7 @@ test "Host installation bounds omitted defaults and fresh offers without rewriti
             try opening.saveHostToolSet(&storage, &.{ .records = &records, .digests = &digests });
             const partial = try createRoot(&storage, "partial", null, &refs[3]);
             try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "partial-message", partial), &.{ "bash", "timer" });
-            var path: [protocol.max_workspace_bytes]u8 = undefined;
-            var allowed = try completeConfiguration("allowed", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            var allowed = try sessionConfiguration("allowed", "", "model-a");
             allowed.configuration.tools = try .of(&.{"bash"});
             const granted = (try storage.configure(&allowed, .{})).accepted.session;
             try opening.saveHostToolSet(&storage, &empty);
@@ -953,8 +941,7 @@ test "MCP missing tools refuse create update creating Message and start_agent wi
                     "spec.tools: lookup is not a known tool; MCP server notes is unavailable and may provide it"
                 else
                     "spec.tools: lookup is not a known tool";
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var create = try completeConfiguration("mcp-missing-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var create = try sessionConfiguration("mcp-missing-parent", "", "model-a");
                 const parent_names: []const []const u8 = if (mode == 2 or mode == 3) &.{ "kept", "start_agent" } else &.{"start_agent"};
                 create.configuration.tools = try .of(parent_names);
                 const parent = (try storage.configure(&create, .{})).accepted.session;
@@ -1052,8 +1039,7 @@ test "a replayed missing-tool refusal keeps its code and reads the advisory from
             var host_tool_set = tool_defs.built_in_tool_set;
             host_tool_set.configured_servers = &.{"notes"};
             try opening.saveHostToolSet(&storage, &host_tool_set);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("replay-catalog-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try sessionConfiguration("replay-catalog-parent", "", "model-a");
             create.configuration.tools = try .of(&.{ "bash", "lookup" });
             try create.key.set("replay-catalog-create");
             const first = try storage.configure(&create, .{});
@@ -1085,8 +1071,6 @@ test "a replaced Host tool set can be freed once the save returns" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
             const records_source = comptime testingHostToolRecords(&.{.{ .name = "kept", .owner = .mcp, .server = "notes", .description = "Saved tool", .input_schema = "{\"type\":\"object\"}" }});
             var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1105,7 +1089,7 @@ test "a replaced Host tool set can be freed once the save returns" {
             try opening.saveHostToolSet(&storage, &second);
             memory.deinit();
 
-            var create = try completeConfiguration("replaced-set-create", "", workspace, "model-a");
+            var create = try sessionConfiguration("replaced-set-create", "", "model-a");
             create.configuration.tools = try .of(&.{ "bash", "lookup" });
             const reply = try storage.configure(&create, .{});
             try std.testing.expect(reply == .rejected);
@@ -1139,8 +1123,7 @@ test "a model admission freezes an offer the Host's tool set no longer holds, an
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var configure = try completeConfiguration("stale-offer-one", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var configure = try sessionConfiguration("stale-offer-one", "", "model-a");
             configure.configuration.tools = try .of(&.{ "read_page", "write_page" });
             const one = (try storage.configure(&configure, .{})).accepted.session;
             try configure.key.set("stale-offer-two");
@@ -1185,8 +1168,7 @@ test "stop_action is offered exactly when it is loaded" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var configure = try completeConfiguration("paired-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var configure = try sessionConfiguration("paired-config", "", "model-a");
                 configure.configuration.tools = try switch (mask) {
                     0 => @import("../../command_input.zig").ToolsField.of(&.{}),
                     1 => @import("../../command_input.zig").ToolsField.of(&.{"read_transcript"}),
@@ -1238,8 +1220,7 @@ test "the offer at the settings limit holds exactly the loaded tools" {
                         var storage: Store = undefined;
                         try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tools });
                         defer storage.close() catch unreachable;
-                        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                        var configure = try completeConfiguration("offer-limit", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                        var configure = try sessionConfiguration("offer-limit", "", "model-a");
                         var allowed: protocol.ToolsField = .{ .state = .value };
                         var loaded: protocol.ToolsField = .{ .state = .value };
                         try allowed.insert("find_tools");
@@ -1350,9 +1331,7 @@ test "creation receipts retain maximum configured and loaded tools" {
             for (allowed.names.slice(), expected_names) |byte, *out| out.* = if (byte == ' ') ',' else byte;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("large-tools-config", "", workspace, "model-a");
+            var create = try sessionConfiguration("large-tools-config", "", "model-a");
             create.configuration.tools = allowed;
             create.configuration.loaded_tools = allowed;
             var message: wire_request.MessageCommand = .{ .configuration = create.configuration };
@@ -1408,8 +1387,7 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try store_testing.completeConfiguration("app-policy-config", "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try store_testing.sessionConfiguration("app-policy-config", "", "model-a");
             const declaration = "[{\"name\":\"ask\",\"description\":\"Ask the app.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":2,\"wait_ms\":5000}]";
             declareAppTools(&create.configuration, declaration);
             const reply = try storage.configure(&create, .{});
@@ -1672,11 +1650,9 @@ test "a lane root whose tools are exactly its declared app tools saves them as o
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const declared = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"tell\",\"description\":\"Tell.\",\"input_schema\":{\"type\":\"object\"}}]";
             for ([_][]const u8{ "app-only", "app-only-again" }) |key| {
-                var create = try store_testing.completeConfiguration(key, "", workspace, "model-a");
+                var create = try store_testing.sessionConfiguration(key, "", "model-a");
                 create.configuration.tools = try .of(&.{ "ask", "tell" });
                 declareAppTools(&create.configuration, declared);
                 const reply = try storage.configure(&create, .{});
@@ -1697,11 +1673,9 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const first = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":2,\"wait_ms\":5000}]";
             const second = "[{\"name\":\"other\",\"description\":\"Other.\",\"input_schema\":{\"type\":\"object\"}}]";
-            var create = try store_testing.completeConfiguration("app-root", "", workspace, "model-a");
+            var create = try store_testing.sessionConfiguration("app-root", "", "model-a");
             declareAppTools(&create.configuration, first);
             const root_reply = try storage.configure(&create, .{});
             try std.testing.expect(root_reply == .accepted);
@@ -1815,28 +1789,26 @@ test "SH-145 a lane root saves a declared app tool set of every supported size o
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var document: [app_tools.max_document_bytes]u8 = undefined;
             var tag_buffer: [32]u8 = undefined;
             var key_buffer: [64]u8 = undefined;
             for (declared_counts) |count| {
                 const fresh_create = try writeAppDeclaration(&document, count, try std.fmt.bufPrint(&tag_buffer, "c{d}-create", .{count}), 1000);
-                var create = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-create-fresh-{d}", .{count}), "", workspace, "model-a");
+                var create = try store_testing.sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-create-fresh-{d}", .{count}), "", "model-a");
                 declareAppTools(&create.configuration, fresh_create);
                 const created = try storage.configure(&create, .{});
                 try std.testing.expect(created == .accepted);
                 try expectAppSetReadsBack(&storage, created.accepted.session.slice(), fresh_create, count);
 
                 const stored_create = try writeAppDeclaration(&document, count, try std.fmt.bufPrint(&tag_buffer, "c{d}-create", .{count}), 2000);
-                var repeat = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-create-stored-{d}", .{count}), "", workspace, "model-a");
+                var repeat = try store_testing.sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-create-stored-{d}", .{count}), "", "model-a");
                 declareAppTools(&repeat.configuration, stored_create);
                 const repeated = try storage.configure(&repeat, .{});
                 try std.testing.expect(repeated == .accepted);
                 try expectAppSetReadsBack(&storage, repeated.accepted.session.slice(), stored_create, count);
 
                 const fresh_configure = try writeAppDeclaration(&document, count, try std.fmt.bufPrint(&tag_buffer, "c{d}-configure", .{count}), 1000);
-                var plain = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-plain-fresh-{d}", .{count}), "", workspace, "model-a");
+                var plain = try store_testing.sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-plain-fresh-{d}", .{count}), "", "model-a");
                 const plain_root = try storage.configure(&plain, .{});
                 try std.testing.expect(plain_root == .accepted);
                 const fresh_root = plain_root.accepted.session.slice();
@@ -1848,7 +1820,7 @@ test "SH-145 a lane root saves a declared app tool set of every supported size o
                 try expectAppSetReadsBack(&storage, fresh_root, fresh_configure, count);
 
                 const stored_configure = try writeAppDeclaration(&document, count, try std.fmt.bufPrint(&tag_buffer, "c{d}-configure", .{count}), 2000);
-                var plain_again = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-plain-stored-{d}", .{count}), "", workspace, "model-a");
+                var plain_again = try store_testing.sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-plain-stored-{d}", .{count}), "", "model-a");
                 const stored_plain_root = try storage.configure(&plain_again, .{});
                 try std.testing.expect(stored_plain_root == .accepted);
                 const stored_root = stored_plain_root.accepted.session.slice();
@@ -1903,8 +1875,7 @@ fn offerOf(storage: *Store, binding: AttemptBinding, out: *Offered) !void {
 }
 
 fn createRoot(storage: *Store, key: []const u8, declaration: ?[]const u8, buffer: []u8) ![]const u8 {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try store_testing.completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var create = try store_testing.sessionConfiguration(key, "", "model-a");
     create.configuration.tools = .{};
     if (declaration) |document| declareAppTools(&create.configuration, document);
     const reply = try storage.configure(&create, .{});
@@ -2132,11 +2103,10 @@ test "MCP discovery respects the saved protocol before and after a Host refresh"
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
                 defer storage.close() catch unreachable;
                 if (!refresh) try opening.saveHostToolSet(&storage, &host);
-                var path: [protocol.max_workspace_bytes]u8 = undefined;
                 const efforts = [_][]const u8{ "high", "persistent" };
                 var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ .{}, .{} };
                 for (efforts, &sessions) |effort, *session| {
-                    var create = try completeConfiguration(effort, "", try canonicalCwd(std.testing.io, &path), "gpt-6.3-astra");
+                    var create = try sessionConfiguration(effort, "", "gpt-6.3-astra");
                     create.configuration.tools = .{};
                     create.configuration.reasoning_effort.state = .value;
                     try create.configuration.reasoning_effort.value.set(effort);
@@ -2442,13 +2412,12 @@ fn appCall(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, mode: []c
 }
 
 fn appCallOn(storage: *Store, tmp: *std.testing.TmpDir, home: ?Home, key: []const u8, mode: []const u8, declaration: []const u8, buffer: []u8) !AppCall {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var name_buffer: [64]u8 = undefined;
     var key_buffer: [64]u8 = undefined;
     const draws: usize = if (home) |fixed| store_testing.homeDraws(fixed.count) else 1;
     for (0..draws) |index| {
         const name = if (home) |_| try std.fmt.bufPrint(&name_buffer, "{s}-{d}", .{ key, index }) else key;
-        var create = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "{s}-root", .{name}), "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+        var create = try sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "{s}-root", .{name}), "", "model-a");
         create.configuration.tools = .{};
         try create.configuration.permission_mode.value.set(mode);
         declareAppTools(&create.configuration, declaration);
@@ -2820,12 +2789,10 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var key_buffer: [96]u8 = undefined;
             var text_buffer: [256]u8 = undefined;
             for (lane_cases, 0..) |lane_case, index| {
-                var create = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh160-root-{d}", .{index}), "", workspace, "model-a");
+                var create = try sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh160-root-{d}", .{index}), "", "model-a");
                 declareAppTools(&create.configuration, lane_declaration);
                 create.configuration.tools = try .of(&.{ "find_tools", "start_agent" });
                 const root_reply = try storage.configure(&create, .{});
@@ -2848,7 +2815,7 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
                 } else try std.testing.expect(configured == .accepted);
 
                 if (!lane_case.refused) continue;
-                var start_root_command = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh160-start-root-{d}", .{index}), "", workspace, "model-a");
+                var start_root_command = try sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh160-start-root-{d}", .{index}), "", "model-a");
                 declareAppTools(&start_root_command.configuration, lane_declaration);
                 start_root_command.configuration.tools = try .of(&.{"start_agent"});
                 const start_root_reply = try storage.configure(&start_root_command, .{});
@@ -2881,14 +2848,12 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
             const clash = comptime testingHostToolRecords(&.{.{ .name = "ask", .owner = .mcp, .server = "notes", .description = "Saved tool", .input_schema = "{\"type\":\"object\"}" }});
             var clash_digests: [clash.len][32]u8 = undefined;
             for (&clash, &clash_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             try opening.saveHostToolSet(&storage, &.{ .records = &clash, .digests = &clash_digests });
-            var refused_create = try store_testing.completeConfiguration("sh173-clash", "", workspace, "model-a");
+            var refused_create = try store_testing.sessionConfiguration("sh173-clash", "", "model-a");
             declareAppTools(&refused_create.configuration, ask_app_tool);
             const before_clash = storage.testing_content_work.rounds;
             const refused = try storage.configure(&refused_create, .{});
@@ -2991,18 +2956,17 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             var document: [app_tools.max_document_bytes]u8 = undefined;
             var configured: protocol.ToolsField = .{ .state = .value };
             for (configured_names) |name| try configured.insert(name);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const near_limit_examples = 1226;
             var near = std.Io.Writer.fixed(&document);
             try near.writeAll("[{\"name\":\"large_app\",\"description\":\"Large.\",\"input_schema\":{\"type\":\"object\",\"examples\":[");
             for (0..near_limit_examples) |_| try near.writeAll("{\"x\":1},");
             try near.writeAll("{}]}}]");
-            var large = try completeConfiguration("near-128", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var large = try sessionConfiguration("near-128", "", "model-a");
             declareAppTools(&large.configuration, near.buffered());
             large.configuration.tools = configured;
             const accepted = try storage.configure(&large, .{});
             try std.testing.expect(accepted == .accepted);
-            var covered = try completeConfiguration("covered-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var covered = try sessionConfiguration("covered-app", "", "model-a");
             declareAppTools(&covered.configuration, ask_app_tool);
             covered.configuration.tools = try .of(&.{ "ask", "bash" });
             const before_covered = storage.testing_content_work.rounds;
@@ -3024,7 +2988,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             }
             try writer.writeByte(']');
 
-            var root_create = try completeConfiguration("sh174-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var root_create = try sessionConfiguration("sh174-root", "", "model-a");
             declareAppTools(&root_create.configuration, writer.buffered());
             root_create.configuration.tools = configured;
             const before_create = storage.testing_content_work.rounds;
@@ -3075,8 +3039,7 @@ test "retained lane tools follow the effective declaration on model and connecti
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("retain-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try sessionConfiguration("retain-app", "", "model-a");
             declareAppTools(&create.configuration, ask_only_declaration);
             create.configuration.tools = try .of(&.{ "ask", "find_tools" });
             const created = try storage.configure(&create, .{});
@@ -3121,11 +3084,9 @@ test "SH-175 a Host-shadowed app grant cannot widen to the rest of the serving l
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var refs: [4][128]u8 = undefined;
 
-            var created = try completeConfiguration("sh175-create", "", workspace, "model-a");
+            var created = try sessionConfiguration("sh175-create", "", "model-a");
             declareAppTools(&created.configuration, ask_and_other_declaration);
             created.configuration.tools = try .of(&.{ "ask", "find_tools" });
             const created_reply = try storage.configure(&created, .{});
@@ -3158,7 +3119,7 @@ test "SH-175 a Host-shadowed app grant cannot widen to the rest of the serving l
             omitted.configuration.tools = try .of(&.{ "ask", "find_tools" });
             try expectAccepted("omitted", try storage.configure(&omitted, .{}));
 
-            var shadowed = try completeConfiguration("sh175-shadowed", "", workspace, "model-a");
+            var shadowed = try sessionConfiguration("sh175-shadowed", "", "model-a");
             declareAppTools(&shadowed.configuration, lookup_and_ask_declaration);
             shadowed.configuration.tools = try .of(&.{"lookup"});
             const shadowed_reply = try storage.configure(&shadowed, .{});
@@ -3168,7 +3129,7 @@ test "SH-175 a Host-shadowed app grant cannot widen to the rest of the serving l
             var shadow_digests: [shadow.len][32]u8 = undefined;
             for (&shadow, &shadow_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             try opening.saveHostToolSet(&storage, &.{ .records = &shadow, .digests = &shadow_digests });
-            var clashing = try completeConfiguration("sh175-clash", "", workspace, "model-a");
+            var clashing = try sessionConfiguration("sh175-clash", "", "model-a");
             declareAppTools(&clashing.configuration, lookup_and_ask_declaration);
             clashing.configuration.tools = try .of(&.{"ask"});
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tool_host_clash, (try storage.configure(&clashing, .{})).rejected.code);
@@ -3183,7 +3144,7 @@ test "SH-175 a Host-shadowed app grant cannot widen to the rest of the serving l
             try std.testing.expect(blocked.owner("ask") == null);
             try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, (try storage.configure(&child_ask, .{})).rejected.code);
 
-            var subset_root_command = try completeConfiguration("sh175-subset-root", "", workspace, "model-a");
+            var subset_root_command = try sessionConfiguration("sh175-subset-root", "", "model-a");
             declareAppTools(&subset_root_command.configuration, ask_and_other_declaration);
             subset_root_command.configuration.tools = try .of(&.{ "ask", "find_tools" });
             const subset_reply = try storage.configure(&subset_root_command, .{});
@@ -3209,8 +3170,6 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const mcp_ask = comptime testingHostToolRecords(&.{.{ .name = "ask", .owner = .mcp, .server = "notes", .description = "Ask.", .input_schema = "{\"type\":\"object\"}" }});
             var mcp_digests: [mcp_ask.len][32]u8 = undefined;
             for (&mcp_ask, &mcp_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
@@ -3219,7 +3178,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
             for ([_]bool{ false, true }) |narrowed| {
                 const tag = if (narrowed) "narrow" else "wide";
                 try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
-                var create = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh176-root-{s}", .{tag}), "", workspace, "model-a");
+                var create = try store_testing.sessionConfiguration(try std.fmt.bufPrint(&key_buffer, "sh176-root-{s}", .{tag}), "", "model-a");
                 declareAppTools(&create.configuration, two_app_tools);
                 if (narrowed) create.configuration.tools = try .of(&.{ "ask", "find_tools" });
                 const root_reply = try storage.configure(&create, .{});
@@ -4184,8 +4143,7 @@ test "SH-198 an app call's line is its tool's name, and arguments that are not o
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("sh198-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try sessionConfiguration("sh198-root", "", "model-a");
             create.configuration.tools = .{};
             try create.configuration.permission_mode.value.set("bypass");
             declareAppTools(&create.configuration, two_app_tools);
@@ -4216,8 +4174,7 @@ test "case distinct app and built in names survive an offer" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("case-root", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var create = try sessionConfiguration("case-root", "", "model-a");
             create.configuration.tools = .{};
             try create.configuration.permission_mode.value.set("bypass");
             declareAppTools(&create.configuration, "[{\"name\":\"Bash\",\"description\":\"Test.\",\"input_schema\":{\"type\":\"object\"}}]");
@@ -4262,12 +4219,11 @@ test "model requests follow product defaults across Host restart within child an
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const old_names: []const []const u8 = &.{ "bash", "find_tools", "former_default" };
             const former = try configureMembership(&storage, old_names, null);
             const old_set = try store_testing.queryU64(&storage, store_testing.head_settings ++ "SELECT tool_set_id FROM head_settings session WHERE session_ref=?1", .{former.slice()});
             const retry_names: []const []const u8 = &.{ "bash", "find_tools" };
-            var retry_create = try completeConfiguration("defaults-retry", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var retry_create = try sessionConfiguration("defaults-retry", "", "model-a");
             retry_create.configuration.tools = try .of(retry_names);
             const retry_root = (try storage.configure(&retry_create, .{})).accepted.session;
             const first = try admitMessage(&storage, &tmp, "defaults-first", retry_root.slice());
@@ -4280,7 +4236,7 @@ test "model requests follow product defaults across Host restart within child an
             const child = (try configureChild(&storage, "defaults-child", root, null, &child_buffer)).accepted;
             var legacy_buffer: [128]u8 = undefined;
             const legacy = try createRoot(&storage, "defaults-legacy", null, &legacy_buffer);
-            var create = try completeConfiguration("defaults-loaded", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try sessionConfiguration("defaults-loaded", "", "model-a");
             create.configuration.tools = .{};
             create.configuration.loaded_tools = try .of(&.{"find_tools"});
             const loaded = (try storage.configure(&create, .{})).accepted.session;
@@ -4362,8 +4318,7 @@ test "admission holds the next app wait until a valid claim and never rewinds on
             clock.now = appTime(10_000);
             try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("pair-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var create = try sessionConfiguration("pair-root", "", "model-a");
             create.configuration.tools = .{};
             try create.configuration.permission_mode.value.set("ask");
             declareAppTools(&create.configuration, safe_ask_tool);
@@ -4555,8 +4510,7 @@ test "bypass app waits all start together and 32 independent claims neither rest
             clock.now = appTime(10_000);
             try store_testing.testingStore(case, &storage, &tmp, .{ .userdata = std.testing.io.userdata, .vtable = &clock });
             defer storage.close() catch unreachable;
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("app-bypass", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var create = try sessionConfiguration("app-bypass", "", "model-a");
             create.configuration.tools = .{};
             try create.configuration.permission_mode.value.set("bypass");
             declareAppTools(&create.configuration, safe_ask_tool);
