@@ -6,7 +6,7 @@ The frame states and the journey below own each sub-feature.
 
 ## How to get to it (user POV)
 
-- Run `rui session resume --store "$STORE" -- "$SESSION_ID"` with the six-character ID from `rui session list --store "$STORE" --all`. Type a message and press Enter.
+- Run `rui session resume --store "$STORE" -- "$SESSION_ID"` with the six-character ID from `rui session list --store "$STORE"`. Type a message and press Enter.
 - For a verification run, get the ID with `SESSION_ID=$(jq -er '.sessions.demo' "$RUN/run.json")`. The helper resolves `--session demo` for you.
 - Retry an uncertain submission with Ctrl-R, which reuses the same key.
 

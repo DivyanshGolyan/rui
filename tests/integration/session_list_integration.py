@@ -107,28 +107,27 @@ def main():
             assert [item["reference"] for item in listing(str(other))[1]["sessions"]] == [names[3]]
             assert listing(str(root) + "-alias")[1]["sessions"] == []
             assert [item["reference"] for item in listing()[1]["sessions"]] == [later] + names[:2:-1]
-            current = subprocess.run([binary, "session", "list", "--store", store],
-                cwd=root, capture_output=True, text=True, timeout=10)
-            assert current.returncode == 0, current.stderr
-            current_list = json.loads(current.stdout)
-            assert current_list["version"] == host_process.WIRE_VERSION and current_list["type"] == "session_list" and current_list["next"] is None, current_list
-            assert [row["reference"] for row in current_list["sessions"]] == [
-                later] + [names[i] for i in (9, 8, 7, 6, 5, 4, 2, 1, 0)]
-            all_workspaces = subprocess.run([binary, "session", "list", "--store", store, "--all"],
-                cwd=root, capture_output=True, text=True, timeout=10)
-            assert all_workspaces.returncode == 0, all_workspaces.stderr
-            all_list = json.loads(all_workspaces.stdout)
-            assert all_list["next"] is None and len(all_list["sessions"]) == 11, all_list
-            assert "Bash runs without approval" not in all_workspaces.stdout
-            assert [row["permission_mode"] for row in all_list["sessions"]] == ["bypass"] * 11, all_list
-            assert sorted(row["reference"] for row in all_list["sessions"]) == sorted(names + [later]), all_list
-            assert current_list["delta"] == "full" and all_list["delta"] == "full", all_list
-            def since_listing(token):
-                result = subprocess.run([binary, "session", "list", "--store", store, "--all", "--since", token],
-                    cwd=root, capture_output=True, text=True, timeout=10)
+            def cli_listing(directory, *options):
+                result = subprocess.run([binary, "session", "list", "--store", store, *options],
+                    cwd=directory, capture_output=True, text=True, timeout=10)
                 assert result.returncode == 0, result.stderr
+                assert "Bash runs without approval" not in result.stdout
                 return json.loads(result.stdout)
-            token = all_list["since"]
+
+            current = cli_listing(root)
+            assert current["version"] == host_process.WIRE_VERSION and current["type"] == "session_list", current
+            assert current["next"] is None and current["delta"] == "full", current
+            assert [row["reference"] for row in current["sessions"]] == [later] + names[::-1], current
+            assert [row["permission_mode"] for row in current["sessions"]] == ["bypass"] * 11, current
+            assert cli_listing(other) == current
+            removed = subprocess.run([binary, "session", "list", "--store", store, "--all"],
+                cwd=root, capture_output=True, text=True, timeout=10)
+            assert removed.returncode == 2 and not removed.stdout and "--all" in removed.stderr, removed
+
+            def since_listing(token):
+                return cli_listing(other, "--since", token)
+
+            token = current["since"]
             assert since_listing(token) == {"version": host_process.WIRE_VERSION, "type": "session_list", "sessions": [],
                 "delta": "not_modified", "since": token, "next": None}
             assert configure("since-label", later, str(root), label="Watched")[1]["answer"]["status"] == "accepted"
@@ -165,7 +164,7 @@ def main():
                                for row in after_growth[1]["sessions"] for name in rollup_names)
             workspace_bytes = sum(len(json.dumps(row["workspace"]).encode()) for row in after_growth[1]["sessions"])
             assert len(json.dumps(after_growth[1]).encode()) < 4096 + 8 * (archive_field_bytes + pin_field_bytes + creator_field_bytes) + read_version_bytes + derived_work_bytes + rollup_bytes + workspace_bytes
-            safe = subprocess.run([binary, "session", "list", "--store", store, "--all"],
+            safe = subprocess.run([binary, "session", "list", "--store", store],
                 cwd=root, capture_output=True, text=True, timeout=10)
             assert safe.returncode == 0 and "\\u0000" in safe.stdout and "\x00" not in safe.stdout, safe
             assert [row["model"] for row in json.loads(safe.stdout)["sessions"] if row["reference"] == escaped] == [long_model], safe

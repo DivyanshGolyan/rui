@@ -55,7 +55,8 @@ Selective archive filters may scan the whole scope before finding eligible rows.
 Like the [history memo](model-io.md#history-memo), the change hint is derived, never durable and never read by recovery.
 A Workspace's key is the `created_seq` of its first Session, which never changes.
 Concurrent captures follow the live-exchange resource contract.
-`rui session list` prints one JSON value only after the last page; a failed page prints nothing and exits nonzero, and a `full` restart drops collected rows.
+`rui session list` requests all projects in the selected Store, without a Workspace filter.
+It prints one JSON value only after the last page; a failed page prints nothing and exits nonzero, and a `full` restart drops collected rows.
 This read never starts a Host, imports local records or selects a Session for resume.
 Exhausting the fixed scratch fails explicitly, without truncation.
 There is no resident population cache, new transport exchange or successful partial page; Current/attention and Full remain separate report families.

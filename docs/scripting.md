@@ -207,12 +207,12 @@ Ordinary Bash stdout and stderr are captured for the final result.
 
 `rui session list` reports each unarchived Session's Label, archive state, work state and when that began, who sent its first Message, and when a person or script last wrote to it.
 Use `--archived` for archived Sessions or `--include-archived` for both.
-`--all` still selects every Workspace.
+The list covers the selected Store regardless of the current directory. Remove `--all` from old `session list` commands. If your script acted only on Sessions from one project, filter the rows before acting on them.
 
 To find Sessions created by the current Session, including standalone Sessions and archived Sessions:
 
 ```sh
-rui session list --store "$RUI_STORE" --all --include-archived |
+rui session list --store "$RUI_STORE" --include-archived |
   jq --arg creator "$RUI_ADDRESS" '.sessions[] | select(.creator == $creator) | {reference, creator, parent, archive_state, work}'
 ```
 
@@ -227,8 +227,8 @@ To watch many Sessions:
    `delta` says `not_modified` (keep your rows), `changed` (replace the rows returned and remove any whose `archive_state` no longer matches your filter) or `full` (a complete listing).
    Every reply carries the next `since`.
 
-Keep the same Workspace and archive filters when you reuse the token.
-When you change either filter, discard the old rows and token and start a fresh listing.
+Reuse a token only with the same Store and archive filter.
+If you change either, or your previous listing filtered by Workspace, discard the old rows and token and start a fresh listing.
 The token is opaque and does not survive a Host restart.
 A retry falling due changes no row, so compare `due_at_ms` with the clock yourself.
 To watch one Session, use `rui session inspect --session ID` rather than a listing.

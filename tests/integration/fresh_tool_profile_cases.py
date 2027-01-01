@@ -64,7 +64,7 @@ def first_request(w, session, loaded):
 
 
 def references(w):
-    return {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]}
+    return {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store))["sessions"]}
 
 
 def fresh_callers(world, engine):
@@ -347,7 +347,7 @@ def child_choice_preserves_ambiguity():
                        for item in request["input"] if item.get("type") == "function_call_output"}
             assert "Multiple connections" in outputs["ambiguous"] and "ask the user" in outputs["ambiguous"], outputs
             assert "web_search" in outputs["widening"] and "Nothing was started" in outputs["widening"], outputs
-            listing = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
+            listing = json.loads(w.run("session", "list", "--store", w.store))["sessions"]
             children = [row["reference"] for row in listing if row["creator"] == parent]
             if not preset:
                 assert "spec.model is required" in outputs["choice"], outputs

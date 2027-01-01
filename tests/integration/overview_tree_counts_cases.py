@@ -51,7 +51,7 @@ def cases():
         wait_state(w, root, "finished")
 
         def listing(*args):
-            return json.loads(w.run("session", "list", "--store", w.store, "--all", *args))
+            return json.loads(w.run("session", "list", "--store", w.store, *args))
 
         def tree():
             return listing()["sessions"]

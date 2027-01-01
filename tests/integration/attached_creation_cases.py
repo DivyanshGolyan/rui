@@ -117,7 +117,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert actual == expected, (statement, expected, actual)
 
     def session_refs():
-        return {row["reference"] for row in value("session", "list", "--store", directory, "--all")["sessions"]}
+        return {row["reference"] for row in value("session", "list", "--store", directory)["sessions"]}
 
     def creation_options(*, connection="codex", tools="bash", permission="ask"):
         options = ["--model", "gpt-6-sol", "--tools", tools, "--loaded-tools", "bash",

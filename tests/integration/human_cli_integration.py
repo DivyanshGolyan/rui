@@ -768,7 +768,7 @@ def persistent_copy_case():
 def check_overview_launch(home, store, workspace):
     records = home / ".config/rui/requests"
     before_records = set(records.glob("*.json"))
-    sessions_before = run(home, "session", "list", "--store", store, "--all")
+    sessions_before = run(home, "session", "list", "--store", store)
     with terminal_process([str(fixture.RUI)], cwd=workspace,
             env={**os.environ, "HOME": str(home)}) as (caller, master):
         welcome = overview_frame(master, overview_title)
@@ -777,7 +777,7 @@ def check_overview_launch(home, store, workspace):
         assert overview_store(leave_overview(master)) == str(store.resolve())
         assert caller.wait(timeout=5) == 0
     assert set(records.glob("*.json")) == before_records, "the overview captured a request"
-    sessions_after = run(home, "session", "list", "--store", store, "--all")
+    sessions_after = run(home, "session", "list", "--store", store)
     assert sessions_after == sessions_before, (sessions_before, sessions_after)
 
 
@@ -930,7 +930,7 @@ def saved_capture_cases(state, store, workspace):
     assert json.loads(run(home, "request", "recover", handle))["answer"]["replayed"] is True
     preferences.write_bytes(saved_preferences)
 
-    sessions_before = run(home, "session", "list", "--store", store, "--all")
+    sessions_before = run(home, "session", "list", "--store", store)
     rejected_handles = []
     for operation, kind in (("configure", "configure"), ("start", "message")):
         rejected = admit(home, "session", operation, "--store", store,
@@ -951,7 +951,7 @@ def saved_capture_cases(state, store, workspace):
         recovered = json.loads(run(home, "request", "recover", rejected_handle, success=False))
         assert recovered["answer"] == {**rejected_answer, "replayed": True}, recovered
         assert rejected_record.read_bytes() == rejected_bytes
-        after = json.loads(run(home, "session", "list", "--store", store, "--all"))
+        after = json.loads(run(home, "session", "list", "--store", store))
         assert session_values(after) == session_values(json.loads(sessions_before))
 
     args += ["--session", session]
@@ -1970,7 +1970,7 @@ def main(selected="all"):
             warning_ref = create_session(preferences_home, "--store", store,
                   "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
                   "--tools", tools, "--permission-mode", mode)
-            listing = json.loads(run(preferences_home, "session", "list", "--store", store, "--all"))
+            listing = json.loads(run(preferences_home, "session", "list", "--store", store))
             selected, = [row for row in listing["sessions"] if row["reference"] == warning_ref]
             assert selected["permission_mode"] == mode and selected["tools"] == ([] if tools == "none" else tools.split(",")), selected
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), "--", warning_ref],
@@ -1995,7 +1995,7 @@ def main(selected="all"):
         (blocked_config / "preferences").chmod(0o600)
         (blocked_config / "requests").write_text("not a directory")
         codex_fixture.credentials(blocked_config / "codex.json")
-        sessions_before = run(preferences_home, "session", "list", "--store", store, "--all")
+        sessions_before = run(preferences_home, "session", "list", "--store", store)
         master, slave = open_pty()
         original_mode = termios.tcgetattr(slave)
         blocked = None
@@ -2012,7 +2012,7 @@ def main(selected="all"):
             assert b"request: " not in output + errors, (output, errors)
             assert os_semantics.user_termios(termios.tcgetattr(slave)) == os_semantics.user_termios(original_mode)
             assert (blocked_config / "requests").read_text() == "not a directory"
-            assert (sessions_after := run(preferences_home, "session", "list", "--store", store, "--all")) == sessions_before, (sessions_before, sessions_after)
+            assert (sessions_after := run(preferences_home, "session", "list", "--store", store)) == sessions_before, (sessions_before, sessions_after)
         finally:
             dispose_all(lambda: stop_process(blocked, timeout=5) if blocked is not None else None,
                         lambda: close_pty(master), lambda: close_pty(slave))
@@ -2356,7 +2356,7 @@ def main(selected="all"):
         assert cancelled["status"] == "cancelled", cancelled
         assert fixture.observe(store, excluded_key)["result"] == {"status": "cancelled", "code": "session_stopped"}
 
-        known_sessions = {row["reference"] for row in json.loads(run(home, "session", "list", "--store", store, "--all"))["sessions"]}
+        known_sessions = {row["reference"] for row in json.loads(run(home, "session", "list", "--store", store))["sessions"]}
         absent = next(candidate for candidate in ("000000", "111111", "222222") if candidate not in known_sessions)
         rejected = admit(home, "session", "send", "--session", absent,
             input="unknown session", expect=3)
@@ -2501,7 +2501,7 @@ def main(selected="all"):
             "--workspace", control_workspace, "--connection", "codex", "--model", "gpt-6-sol")
         current = terminal_safe_json(run(home, "session", "inspect", "--store", store, "--session", control_session))
         assert str(control_workspace) in json_strings(current), current
-        listed = terminal_safe_json(run(home, "session", "list", "--store", store, "--all"))
+        listed = terminal_safe_json(run(home, "session", "list", "--store", store))
         assert control_session in [entry["reference"] for entry in listed["sessions"]], listed
         assert str(control_workspace) in json_strings(listed), listed
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),

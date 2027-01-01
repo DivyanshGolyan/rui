@@ -311,7 +311,7 @@ def exercise(binary, root, host_env, mode):
     def read(i):
         session = sessions[HELD + i % WORKERS]
         assert json.loads(cli("session", "inspect", "--session", session))["session"]
-        assert len(json.loads(cli("session", "list", "--all"))["sessions"]) == SESSIONS + WORKERS
+        assert len(json.loads(cli("session", "list"))["sessions"]) == SESSIONS + WORKERS
 
     def clients():
         with ThreadPoolExecutor(3) as pool:

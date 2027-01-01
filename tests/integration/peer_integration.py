@@ -206,7 +206,7 @@ def main():
             env={"PATH": os.environ["PATH"], "HOME": str(home)}, required_fields={"execution": "unavailable"})
         external_session = allocated(run(installed, "session", "configure", "--store", foreign_store,
             "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol", home=home))
-        foreign_listing = run(installed, "session", "list", "--store", foreign_store, "--all", home=home)
+        foreign_listing = run(installed, "session", "list", "--store", foreign_store, home=home)
         invalid_selectors = [("--session", value, (b"[invalid_session_reference]",)) for value in
                              ('peer/a "quoted" \\ 雪', 'ABC123', 'k7m2qi', 'rui/k7m2qx')]
         invalid_selectors.append(("--session-hex", 'peer/nul\x00雪'.encode().hex(),
@@ -218,7 +218,7 @@ def main():
                 env={"PATH": os.environ["PATH"], "HOME": str(home)}, capture_output=True, timeout=15)
             assert rejected.returncode == 2 and all(part in rejected.stderr for part in diagnostic), rejected
             assert rejected.stdout == b"" and not refused_record.exists(), rejected
-            assert run(installed, "session", "list", "--store", foreign_store, "--all", home=home) == foreign_listing
+            assert run(installed, "session", "list", "--store", foreign_store, home=home) == foreign_listing
         external = run(installed, "session", "send", "--store", foreign_store, "--session", external_session,
             input="genuine external send", home=home)
         assert external["answer"]["status"] == "accepted" and external["context"]["session"] == external_session, external
@@ -338,7 +338,7 @@ def main():
         b_receipts = [item for request in b_requests for item in request["input"]
                       if item.get("type") == "function_call_output" and item.get("call_id") == "b-reply-call"]
         assert b_receipts, b_requests
-        rows = {row["reference"]: row for row in run(installed, "session", "list", "--store", store, "--all", home=home)["sessions"]}
+        rows = {row["reference"]: row for row in run(installed, "session", "list", "--store", store, home=home)["sessions"]}
         assert (rows[session_a]["label"], rows[session_b]["label"]) == (A_LABEL, B_LABEL), rows
         assert rows[session_b]["first_message"]["sender"] is None, rows[session_b]
         assert rows[session_a]["first_message"]["sender"] is None, rows[session_a]
@@ -486,7 +486,7 @@ def stdin_start_contract():
             os.close(directory)
         failed(invoke("session", "configure", "--store", store,
             "--output-schema", state / "missing-schema"), "internal_unexpected")
-        assert fixture.command("session", "list", "--store", store, "--all")["sessions"] == []
+        assert fixture.command("session", "list", "--store", store)["sessions"] == []
 
         text = "initial\x00雪\n`literal` $(data)\r\n\n".encode()
         record = state / "start.json"
@@ -510,7 +510,7 @@ def stdin_start_contract():
             "sha256": hashlib.sha256(len(domain).to_bytes(8, "big") + domain + text).hexdigest()}, receipt
         observed = fixture.observe(store, "first")
         assert observed["target"] == session and "result" not in observed and observed["state"] == "queued", observed
-        listing = fixture.command("session", "list", "--store", store, "--all")["sessions"]
+        listing = fixture.command("session", "list", "--store", store)["sessions"]
         assert [row["reference"] for row in listing] == [session], listing
         snapshot = fixture.command("session", "inspect", "--store", store, "--session", session)
         assert snapshot["pending_messages"] == "1", snapshot
@@ -567,7 +567,7 @@ def stdin_start_contract():
         destinations = {value["context"]["session"] for value in first_admissions}
         assert len(destinations) == 1 and session not in destinations, first_admissions
         second = destinations.pop()
-        assert [row["reference"] for row in fixture.command("session", "list", "--store", store, "--all")["sessions"]] == [second, session]
+        assert [row["reference"] for row in fixture.command("session", "list", "--store", store)["sessions"]] == [second, session]
         assert fixture.command("session", "inspect", "--store", store, "--session", second)["pending_messages"] == "1"
         reasoning = chat_model(listed=("high", "xhigh"))
         defaults_reply = invoke("defaults", "configure", "--connection", "codex", "--model", reasoning,
@@ -675,7 +675,7 @@ def concurrent_peers():
         assert len(parent_snapshot["full"]["messages"]) == 11, parent_snapshot
         assert len(parent_snapshot["full"]["actions"]) == 1, parent_snapshot
 
-        listing = run(installed, "session", "list", "--store", store, "--all", home=home)
+        listing = run(installed, "session", "list", "--store", store, home=home)
         known = {row["reference"] for row in listing["sessions"]}
         assert known == {parent, *peers}, listing
         unknown = next(f"{index:06}" for index in range(12) if f"{index:06}" not in known)
@@ -688,14 +688,14 @@ def concurrent_peers():
             refused = run(installed, *args, home=home, expect=3, input="must not run" if kind == "send" else None)
             assert refused["answer"]["status"] == "rejected" and refused["answer"]["code"] == "unknown_session", refused
             assert run(installed, "session", "inspect", "--store", store, "--session", unknown, home=home) == missing_before
-            after = run(installed, "session", "list", "--store", store, "--all", home=home)
+            after = run(installed, "session", "list", "--store", store, home=home)
             assert session_values(after) == session_values(listing)
         updated = run(installed, "session", "configure", "--store", store, "--session", parent,
                       "--permission-mode", "bypass", home=home)
         assert allocated(updated) == parent, updated
         expected = [{**row, "revision": str(int(row["revision"]) + 1)} if row["reference"] == parent else row
                     for row in session_values(listing)]
-        assert session_values(run(installed, "session", "list", "--store", store, "--all", home=home)) == expected
+        assert session_values(run(installed, "session", "list", "--store", store, home=home)) == expected
         assert all(address_of(request) != unknown for request in endpoint.requests), endpoint.requests
         print("ten concurrent allocated peers passed: each started through Rui Bash and reported through message_agent; "
               "all senders, Action outcomes and original results checked; guessed send/configure fail without creation or work")

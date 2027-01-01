@@ -205,7 +205,7 @@ def main():
         host = start()
 
         def creation_refusal_case(label, rejected_workspace, code, repair):
-            sessions_before = invoke("session", "list", "--store", store, "--all")["sessions"]
+            sessions_before = invoke("session", "list", "--store", store)["sessions"]
             request_count = len(endpoint.decoded())
             refused = []
             for operation, kind in (("configure", "configure"), ("start", "message")):
@@ -230,7 +230,7 @@ def main():
                 observation = invoke("request", "inspect", "--store", store, "--key", key)["observation"]
                 assert observation["code"] == code and observation["target"] == "", observation
                 assert record.read_bytes() == captured
-            assert invoke("session", "list", "--store", store, "--all")["sessions"] == sessions_before
+            assert invoke("session", "list", "--store", store)["sessions"] == sessions_before
             assert len(endpoint.decoded()) == request_count, "refused creation admitted model work"
 
         missing_workspace = state / "missing-workspace"

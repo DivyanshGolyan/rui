@@ -7,7 +7,7 @@ from human_cli_fixture import open_new_chat
 
 def first_chat_message(master, invoke, store, records):
     def sessions():
-        return {row["reference"] for row in invoke("session", "list", "--store", store, "--all")["sessions"]}
+        return {row["reference"] for row in invoke("session", "list", "--store", store)["sessions"]}
 
     before = set(records.glob("*.json"))
     existing = sessions()

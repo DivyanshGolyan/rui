@@ -77,7 +77,7 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         return cli
 
     def sessions():
-        return {row["reference"] for row in value("session", "list", "--store", store, "--all")["sessions"]}
+        return {row["reference"] for row in value("session", "list", "--store", store)["sessions"]}
 
     def capture(*args, input=None, expect=4, unlisted=None):
         result = invoke("session", "configure", "--store", store, *args, input=input, expect=expect)
