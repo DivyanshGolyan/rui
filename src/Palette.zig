@@ -509,7 +509,7 @@ test "Palette description fitting keeps whole wide and combining clusters" {
             var list = sampleList(&.{"/orchard"});
             const entry = &list.entries[0];
             entry.description = case.text;
-            if (case.query) |query| entry.matches = @import("skill_completion.zig").match(query, entry.word, case.text).?.spans;
+            if (case.query) |query| entry.matches = commands.match(query, entry.word, case.text).?.spans;
             const column = RowInset.left + entry.shown.len + 2;
             const width: u16 = @intCast(column + case.room + RowInset.right);
             var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, list) };

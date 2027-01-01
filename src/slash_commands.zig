@@ -327,6 +327,27 @@ pub fn Commands(comptime N: type, comptime commands: std.enums.EnumFieldStruct(N
     };
 }
 
+pub const Rank = enum { exact, prefix, inside, description };
+
+pub const Match = struct { rank: Rank, score: i32 = 0, spans: MatchSpans };
+
+pub fn match(typed: []const u8, name: []const u8, description: []const u8) ?Match {
+    const by_name = fuzzy.match(typed, name);
+    const description_at = std.ascii.findIgnoreCase(description, typed);
+    const rank: Rank = if (by_name != null)
+        (if (std.ascii.eqlIgnoreCase(name, typed)) .exact else if (std.ascii.startsWithIgnoreCase(name, typed)) .prefix else .inside)
+    else if (description_at != null) .description else return null;
+    var marked: fuzzy.Marked = .empty;
+    if (by_name) |hit| {
+        var spans = hit.spans();
+        while (spans.next()) |span| marked.setRangeValue(.{ .start = 1 + span.start, .end = 1 + span.start + span.len }, true);
+    }
+    return .{ .rank = rank, .score = if (by_name) |hit| hit.score else 0, .spans = .{
+        .name = marked,
+        .description = if (description_at) |at| .{ .start = at, .len = typed.len } else null,
+    } };
+}
+
 pub const Entry = struct {
     word: []const u8,
     shown: []const u8,
@@ -606,6 +627,36 @@ test "a /requests list takes only keys the parser reads back as one word the lis
     const shown = requests.list(null).?;
     try std.testing.expectEqual(@as(usize, 3), shown.count);
     for (shown.shown()) |entry| try std.testing.expectEqualStrings(entry.word["/result ".len..], conversation.parse(entry.word).command.argument);
+}
+
+test "a name matches by its letters in order, with marks after the slash and separate description spans" {
+    const Case = struct {
+        typed: []const u8,
+        name: []const u8,
+        description: []const u8 = "",
+        rank: ?Rank,
+        marks: []const usize = &.{},
+        description_at: ?usize = null,
+    };
+    for ([_]Case{
+        .{ .typed = "rt", .name = "reload-tools", .rank = .inside, .marks = &.{ 1, 8 } },
+        .{ .typed = "RelT", .name = "reload-tools", .rank = .inside, .marks = &.{ 1, 2, 3, 8 } },
+        .{ .typed = "rel", .name = "reload-tools", .rank = .prefix, .marks = &.{ 1, 2, 3 } },
+        .{ .typed = "Help", .name = "help", .description = "Ask for help", .rank = .exact, .marks = &.{ 1, 2, 3, 4 }, .description_at = 8 },
+        .{ .typed = "rt", .name = "result", .rank = null },
+        .{ .typed = "rt", .name = "result", .description = "Show a part", .rank = .description, .description_at = 9 },
+        .{ .typed = "-", .name = "reload-tools", .rank = null },
+        .{ .typed = "-", .name = "help", .description = "a-b", .rank = .description, .description_at = 1 },
+    }) |case| {
+        errdefer std.debug.print("typed={s} name={s}\n", .{ case.typed, case.name });
+        const found = match(case.typed, case.name, case.description);
+        try std.testing.expectEqual(case.rank, if (found) |hit| hit.rank else null);
+        const hit = found orelse continue;
+        try std.testing.expectEqual(case.marks.len, hit.spans.name.count());
+        for (case.marks) |at| try std.testing.expect(hit.spans.name.isSet(at));
+        const expected: ?Span = if (case.description_at) |at| .{ .start = at, .len = case.typed.len } else null;
+        try std.testing.expectEqualDeep(expected, hit.spans.description);
+    }
 }
 
 test "a draft is a command line, one unfinished slash word, or a Message, by the whole grammar" {
