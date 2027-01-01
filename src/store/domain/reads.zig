@@ -686,7 +686,8 @@ const instruction_entry_consistent = "(e.entry_kind=2 AND ((e.catalog_content_id
 
 pub const skill_entry_consistent = "(e.entry_kind=4 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM context_capture skill " ++
     "JOIN admission owner ON owner.admission_id=skill.admission_id WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position " ++
-    "AND skill.content_id=e.content_id AND owner.session_ref=e.session_ref AND owner.turn_id=e.turn_id)) OR ";
+    "AND skill.content_id=e.content_id AND owner.session_ref=e.session_ref AND owner.turn_id=e.turn_id AND " ++
+    rules.render(@import("../rules/capture.zig").skill("skill")) ++ ")) OR ";
 
 fn entryRead(comptime hide_values: bool) type {
     return rsql.Read(.{

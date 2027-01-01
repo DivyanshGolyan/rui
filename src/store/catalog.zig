@@ -11,6 +11,7 @@ const turn_policy = @import("../turn_policy.zig");
 const history_import = @import("../history_import_limits.zig");
 const session_state = @import("../session_state.zig");
 const r = @import("rules/rule.zig");
+const capture = @import("rules/capture.zig");
 
 pub const Dialect = enum { sqlite, mysql };
 
@@ -912,7 +913,7 @@ const written_tables = blk: {
                 references("content_id", "content", content_reference),
             },
             .checks = &.{
-                r.of("(kind='skill' AND admission_id IS NOT NULL AND position IS NOT NULL AND name IS NOT NULL AND directory IS NULL AND directory_digest IS NULL) OR (kind='agents_md' AND admission_id IS NULL AND position IS NULL AND name IS NULL AND directory IS NOT NULL AND directory_digest IS NOT NULL)", .{}),
+                r.of("({skill}) OR ({guidance})", .{ .skill = capture.skill(""), .guidance = capture.guidance("") }),
             },
             .without_rowid = true,
         },

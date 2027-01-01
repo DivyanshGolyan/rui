@@ -3132,6 +3132,53 @@ test "Activity reports missing publication payloads in a migrated Store" {
     }.run);
 }
 
+test "a malformed capture damages only reads that include it in a migrated Store" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try old_store.openBeforeMail(case, &storage, &tmp);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "capture-config");
+            try store_testing.submitTestMessageBound(&storage, &tmp, "capture-input", "capture-input", session.slice(), "propose", .{
+                .skills = &.{.{ .name = "audit", .bytes = "skill" }},
+                .agents_md = &.{.{ .directory = "/project", .text = "# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\nRead this\n</INSTRUCTIONS>" }},
+            });
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "capture-answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+            const captures: protocol.ActivityPage = .{ .session = session, .view = .raw, .kinds = .initMany(&.{ .agents_md, .skill }) };
+            try std.testing.expectEqual(2, (try store_core.activityPageForTesting(&storage, captures)).count);
+            inline for (.{
+                .{ .skill, "directory='/unexpected'" },
+                .{ .skill, "kind='agents_md'" },
+                .{ .skill, "name=NULL" },
+                .{ .agents_md, "directory=NULL" },
+                .{ .agents_md, "directory_digest=NULL" },
+                .{ .agents_md, "name='unexpected'" },
+                .{ .agents_md, "position=1" },
+            }) |change| {
+                const kind, const damage = change;
+                try store_testing.exec(&storage, "UPDATE context_capture SET " ++ damage ++ " WHERE kind='" ++ @tagName(kind) ++ "'", .{});
+                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, captures));
+                try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                try std.testing.expect(!storage.isFenced());
+                const other: protocol.ActivityItem.Kind = if (kind == .skill) .agents_md else .skill;
+                const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .view = .raw, .kinds = .initOne(other) });
+                try std.testing.expectEqual(1, page.count);
+                try std.testing.expect(page.items[0].value == other);
+                if (kind == .skill) {
+                    try store_testing.exec(&storage, "UPDATE context_capture SET kind='skill',name='audit',directory=NULL WHERE admission_id IS NOT NULL", .{});
+                } else {
+                    try store_testing.exec(&storage, "UPDATE context_capture SET position=NULL,name=NULL,directory='/project',directory_digest=?1 WHERE admission_id IS NULL", .{store_testing.Blob{ .bytes = &protocol.contentDigest("/project") }});
+                }
+            }
+            try std.testing.expectEqual(2, (try store_core.activityPageForTesting(&storage, captures)).count);
+            std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+        }
+    }.run);
+}
+
 test "grouped Activity batch work stays bounded when one publication has many ordinals" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
