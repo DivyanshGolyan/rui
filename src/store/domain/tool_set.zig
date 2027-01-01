@@ -79,7 +79,7 @@ pub fn currentNamesSql(comptime session: []const u8, comptime head: []const u8, 
     const mode = modeSql(session);
     const saved = head ++ ".tool_set_id";
     const filter = if (loaded) " AND (" ++ loadedSql(head ++ ".loaded_tool_set_id", "tool") ++ " OR " ++ missingDiscoverySql(head ++ ".loaded_tool_set_id", host) ++ ")" else "";
-    return "(WITH tool_sources(id) AS (SELECT " ++ saved ++ " UNION SELECT host_tool_set_id FROM store WHERE slot=1 AND " ++ mode ++ "=1) " ++
+    return "(WITH tool_sources(id) AS (SELECT " ++ saved ++ " UNION ALL SELECT host_tool_set_id FROM store WHERE slot=1 AND " ++ mode ++ "=1 AND host_tool_set_id<>" ++ saved ++ ") " ++
         "SELECT @ordered @list(tool.name) FROM tool_sources CROSS JOIN tool_set_member member ON member.tool_set_id=tool_sources.id " ++
         "CROSS JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE " ++ effectiveSql("tool", saved, host, mode) ++ filter ++
         " AND NOT " ++ uninstalledSql("tool", host) ++ " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
