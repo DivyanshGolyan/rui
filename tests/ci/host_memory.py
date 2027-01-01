@@ -37,11 +37,12 @@ RAMP_FROM, RAMP_TO = 100, GATE_AGENTS
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
-MIXED_ROW = f"{GATE_AGENTS:,} agents on the mixed workload, peak"
+MIXED_WORKLOAD = "mixed workload with model listings"
+MIXED_ROW = f"{GATE_AGENTS:,} agents on the {MIXED_WORKLOAD}, peak"
 STEADY_READS = 3
 FIXTURE_DESCRIPTORS = RAMP_TO + 64
-COMPARABLE = ("Numbers are comparable only release to release on the same runner type; "
-              "another machine, kernel or glibc reads other values.")
+COMPARABLE = ("Compare releases only for the same workload and runner type. "
+              "A different machine, kernel or glibc can change the readings.")
 
 
 class Scenario(NamedTuple):
@@ -93,12 +94,12 @@ def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAIT
     if isinstance(mixed, str):
         mixed_kib = None
         mixed_ok = False
-        cost += f" The peak private memory on the mixed workload was not measured: {mixed}."
+        cost += f" The peak private memory on the {MIXED_WORKLOAD} was not measured: {mixed}."
     else:
         mixed_kib = statistics.median_high(mixed)
         mixed_total = mixed_kib * 1024
         mixed_ok = mixed_total <= mixed_budget
-        cost += (f" At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
+        cost += (f" At {GATE_AGENTS:,} agents on the {MIXED_WORKLOAD}, the Host's peak private memory is "
                  f"{mixed_total:,} bytes, {'within' if mixed_ok else 'past'} the {mixed_budget:,}-byte mixed-workload budget.")
     within = per_agent_ok and waiting_ok and mixed_ok
     return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}", waiting_kib, mixed_kib)

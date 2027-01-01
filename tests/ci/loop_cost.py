@@ -7,6 +7,8 @@
 
 With --profile isolated-trace --agents 1, a single Session alternates a no-delay Bash call and an answer.
 With --profile mixed, agents continuously submit seeded turns for a timed diagnostic.
+The tool mix weights Bash, read_transcript and list_models at 8:1:1. Compare timed runs only with matching
+plan and harness digests. Earlier runs used a different tool mix.
 For the fixed profiles every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
 Bash tool that sleeps TOOL_SLEEP seconds. The provider is the Go load generator in harness-bench/loadgen (built from
 ./cmd/loadgen, or RUI_LOADGEN names a built binary). It streams each reply at 34 tokens/s after a first token
@@ -243,7 +245,8 @@ def digest_totals(text: str) -> dict:
 
 
 def workload(run: dict) -> tuple:
-    return run["engine"], run.get("profile", "bench"), run["agents"], run["turns"], "mysql_cost" in run, run.get("added_rtt_ms")
+    return (run["engine"], run.get("profile", "bench"), run["agents"], run["turns"], "mysql_cost" in run,
+            run.get("added_rtt_ms"), run.get("plan_digest"), run.get("harness_digest"))
 
 
 class Comparison(NamedTuple):
@@ -679,7 +682,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 configuration = {**codex_wait_configuration(root), "permissionMode": "bypass"}
                 if timed:
                     (root / '.git').mkdir()
-                    configuration['tools'] = ['bash', 'skill', 'read_transcript']
+                    configuration['tools'] = mixed_workload.TOOLS
                     demo = root / '.agents/skills/demo'
                     demo.mkdir(parents=True)
                     (demo / 'SKILL.md').write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
@@ -751,6 +754,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             run["host_private_dirty_kib"] = memory.result()
             if timed:
                 run['turns'] = None
+                run['plan_digest'] = plan_digest
+                run['harness_digest'] = listening['harness_digest']
                 run['window'] = mixed_workload.reduce(run_json, calls)
                 run['drain_s'] = round((drained["at_ns"] - begun["end_ns"]) / NS, 3)
             if mysql:

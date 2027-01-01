@@ -2,6 +2,7 @@ import hashlib
 import json
 import tempfile
 import unittest
+from collections import Counter
 from itertools import islice
 from pathlib import Path
 
@@ -83,7 +84,12 @@ class PlanTest(unittest.TestCase):
             ends_turn = nxt is None or (nxt['agent'], nxt['turn']) != (r['agent'], r['turn'])
             self.assertEqual(r['action'] is None, ends_turn, r)
             if r['action'] is not None:
-                self.assertIn(r['action']['kind'], ('shell', 'skill', 'read_transcript'))
+                self.assertIn(r['action']['kind'], ('shell', 'list_models', 'read_transcript'))
+
+    def test_seeded_mix_preserves_bash_and_transcript_slots(self):
+        _, rows = rows_of(10, 'mixed')
+        counts = Counter(row['action']['kind'] for row in rows if row['action'])
+        self.assertEqual(counts, {'shell': 162, 'read_transcript': 16, 'list_models': 21})
 
     def test_only_turns_that_can_start_before_the_horizon_are_planned(self):
         offset = 2
@@ -186,16 +192,16 @@ class ReduceTest(unittest.TestCase):
     def test_full_report_for_one_agent_chain(self):
         calls = [
             window_row(0, 0, 0, 'r1', 'bash', 20),
-            window_row(0, 0, 1, 'r2', 'skill', 20.5),
+            window_row(0, 0, 1, 'r2', 'list_models', 20.5),
             window_row(0, 0, 2, 'r3', 'shell', 21.5, sleep=5),
             window_row(0, 0, 3, 'r4', None, 28),
         ]
         self.assertEqual(reduce(self.span(), calls), {
             'flush_overlaps': {}, 'seconds': 90, 'agents': 1, 'calls': 4, 'calls_per_s': 4 / 90,
-            'responses': {'bash': 1, 'skill': 1, 'bash_wait': 1, 'answer': 1},
+            'responses': {'bash': 1, 'list_models': 1, 'bash_wait': 1, 'answer': 1},
             'provider_late_ms': {'n': 4, 'p50': 0, 'p95': 0, 'p99': 0},
             'turnaround_ms': {'bash': {'n': 1, 'p50': 500, 'p95': 500, 'p99': 500},
-                              'skill': {'n': 1, 'p50': 1000, 'p95': 1000, 'p99': 1000},
+                              'list_models': {'n': 1, 'p50': 1000, 'p95': 1000, 'p99': 1000},
                               'bash_wait': {'n': 1, 'p50': 6500, 'p95': 6500, 'p99': 6500}},
             'bash_overhead_ms': {'n': 2, 'p50': 1000, 'p95': 1500, 'p99': 1500},
         })
@@ -215,7 +221,7 @@ class ReduceTest(unittest.TestCase):
         self.assertEqual(report['turnaround_ms']['bash']['p50'], 3000)
 
     def test_missing_follow_ups_are_listed_in_request_order(self):
-        calls = [window_row(0, 0, 0, 'r10', 'bash', 20, 20.5), window_row(1, 0, 0, 'r2', 'skill', 30, 31)]
+        calls = [window_row(0, 0, 0, 'r10', 'bash', 20, 20.5), window_row(1, 0, 0, 'r2', 'list_models', 30, 31)]
         with self.assertRaises(ValueError) as caught:
             reduce(self.span(), calls)
         self.assertIn("{'follow_ups': ['r2', 'r10']}", str(caught.exception))
@@ -225,7 +231,7 @@ class ReduceTest(unittest.TestCase):
             reduce(self.span(), [window_row(0, 0, 0, 'r1', None, 5)])
 
     def test_outcomes_map_each_response_to_its_proposal_or_answer(self):
-        calls = [window_row(0, 0, 0, 'r1', 'bash', 1, 1.5), window_row(0, 0, 1, 'r2', 'skill', 1.5, 2),
+        calls = [window_row(0, 0, 0, 'r1', 'bash', 1, 1.5), window_row(0, 0, 1, 'r2', 'list_models', 1.5, 2),
                  window_row(0, 0, 2, 'r3', None, 2)]
         self.assertEqual(outcomes(calls), {'r1': 'tool_proposals\tsucceeded', 'r2': 'tool_proposals\tsucceeded',
                                            'r3': 'answer\t-'})
@@ -253,10 +259,10 @@ class TraceViewTest(unittest.TestCase):
         self.assertEqual(view.followups, {'r1': ('r2', 100), 'r2': ('r3', 100.5)})
 
     def test_other_tools_are_flushed_but_are_not_bash(self):
-        calls = [window_row(0, 0, 0, 'r1', 'skill', 20), window_row(0, 0, 1, 'r2', None, 21)]
+        calls = [window_row(0, 0, 0, 'r1', 'list_models', 20), window_row(0, 0, 1, 'r2', None, 21)]
         view = trace_view(self.span(), calls)
         self.assertEqual(view.all_bash, set())
-        self.assertEqual(view.flushed, {'r1': ('skill', 20, 0)})
+        self.assertEqual(view.flushed, {'r1': ('list_models', 20, 0)})
 
     def test_follow_up_is_the_next_call_of_the_same_turn_only(self):
         calls = [window_row(0, 0, 0, 'r1', 'shell', 20), window_row(0, 1, 0, 'r2', None, 21),

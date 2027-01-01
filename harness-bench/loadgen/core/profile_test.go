@@ -49,7 +49,7 @@ func TestLoadProfileRui(t *testing.T) {
 				Arguments:      `{"cmd":${command},"timeout_ms":null,"description":${description}}`,
 				ResultContains: "Bash succeeded. Exit code: 0.",
 			},
-			"skill":           {Name: "skill", Arguments: `{"operation":"invoke","name":"demo"}`},
+			"list_models":     {Name: "list_models", Arguments: `{}`, ResultContains: `"connection":"codex"`},
 			"read_transcript": {Name: "read_transcript", Arguments: `{"kinds":["received"],"limit":2}`},
 		},
 		Digest: digestOf(string(data)),
@@ -88,12 +88,12 @@ func TestRenderShell(t *testing.T) {
 
 func TestRenderLiteralAndNumber(t *testing.T) {
 	p := loadRuiProfile(t)
-	got, err := p.Tools["skill"].Render(mustAction(t, `{"kind":"skill","sleep_ns":0,"output_bytes":0}`), "")
+	got, err := p.Tools["list_models"].Render(mustAction(t, `{"kind":"list_models","sleep_ns":0,"output_bytes":0}`), "")
 	if err != nil {
-		t.Fatalf("Render skill: %v", err)
+		t.Fatalf("Render list_models: %v", err)
 	}
-	if want := `{"operation":"invoke","name":"demo"}`; got != want {
-		t.Errorf("skill Render = %s, want %s", got, want)
+	if want := `{}`; got != want {
+		t.Errorf("list_models Render = %s, want %s", got, want)
 	}
 	number := Tool{Name: "n", Arguments: `{"n":${n}}`}
 	got, err = number.Render(mustAction(t, `{"kind":"n","n":12345678901234567890,"sleep_ns":0,"output_bytes":0}`), "")
@@ -246,7 +246,7 @@ func TestPlanPrepare(t *testing.T) {
 	full := `{"kind":"shell","command":"true","description":"d","sleep_ns":0,"output_bytes":0}`
 	noDescription := `{"kind":"shell","command":"true","sleep_ns":0,"output_bytes":0}`
 	web := `{"kind":"web","sleep_ns":0,"output_bytes":0}`
-	skill := `{"kind":"skill","sleep_ns":0,"output_bytes":0}`
+	models := `{"kind":"list_models","sleep_ns":0,"output_bytes":0}`
 	tests := []struct {
 		name    string
 		plan    *Plan
@@ -256,7 +256,7 @@ func TestPlanPrepare(t *testing.T) {
 		{"no profile", planWith(t, full), nil, "no harness profile"},
 		{"unmapped kind", planWith(t, full, web), profile, `agent 0 turn 0 call 1: action kind "web" has no mapping in profile "rui"`},
 		{"missing placeholder", planWith(t, full, noDescription), profile, `agent 0 turn 0 call 1: action has no key "description"`},
-		{"all mapped and complete", planWith(t, full, skill, ""), profile, ""},
+		{"all mapped and complete", planWith(t, full, models, ""), profile, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -21,9 +21,9 @@ from host_history import FAMILIES, HELD, VERSIONS, Checkpoints, plateau, transfe
 WORKERS = 4
 SENDERS = 60
 SESSIONS = HELD + WORKERS + SENDERS + WORKERS
-TOOLS = (
+WARM = (
     "bash",
-    "skill",
+    "list_models",
     "find_tools",
     "read_transcript",
     "list_models",
@@ -31,6 +31,7 @@ TOOLS = (
     "start_agent",
     "message_agent",
 )
+TOOLS = tuple(dict.fromkeys(WARM))
 PIXEL = Path(__file__).resolve().parents[2] / "src/codecs/fixtures/image-input/pixel.png"
 STATE = "state".ljust(512, "h")
 
@@ -392,7 +393,7 @@ def exercise(binary, root, host_env, mode):
             endpoint.catalog = initial
             endpoint.catalog_etag = '"version-1"'
         refresh(True)
-        turns.batch(TOOLS)
+        turns.batch(WARM)
         clients()
         rows["warm"] = steady()
         updated = catalog(1)
@@ -401,7 +402,7 @@ def exercise(binary, root, host_env, mode):
             endpoint.catalog_etag = '"version-2"'
         rows["transfer"] = transfer(host.pid, lambda: refresh(True))
         rows["refreshed"] = steady()
-        repeat = ("bash", "skill", "read_transcript", "list_models", "search_sessions")
+        repeat = ("bash", "list_models", "read_transcript", "list_models", "search_sessions")
         for first in range(HELD + WORKERS, HELD + WORKERS + SENDERS, WORKERS * len(repeat)):
             turns.batch(repeat, first=first)
         rows["rotated"] = steady()
@@ -420,7 +421,7 @@ def exercise(binary, root, host_env, mode):
         rows["drain"] = steady(0)
         check_validations()
         echoed = [h[b"x-codex-turn-state"] for h in endpoint.request_headers if b"x-codex-turn-state" in h]
-        assert turns.count == WORKERS * len(TOOLS) + 2 * SENDERS + 2 * len(families)
+        assert turns.count == WORKERS * len(WARM) + 2 * SENDERS + 2 * len(families)
         assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
         assert len(endpoint.streams) == HELD + 2 * turns.count + 2 * WORKERS
     if pressure() != start_pressure:
@@ -476,7 +477,6 @@ class Turns:
             ),
             "bash": ({"cmd": "printf '%032768d' 0"}, "0" * 32),
             "read_transcript": ({"kinds": ["user"], "limit": 2}, key),
-            "skill": ({"operation": "invoke", "name": "demo-0"}, "A small reply"),
             "list_models": ({}, "codex"),
             "find_tools": ({"words": "transcript"}, "read_transcript"),
             "search_sessions": ({"query": "synthetic", "limit": 3}, "synthetic"),
@@ -484,7 +484,7 @@ class Turns:
                 {
                     "task": "childtask-" + key,
                     "attached": False,
-                    "spec": {"tools": ["skill"]},
+                    "spec": {"connection": "codex", "model": "gpt-6-sol", "tools": ["list_models"]},
                 },
                 "started ",
             ),
