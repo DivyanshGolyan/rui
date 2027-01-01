@@ -743,6 +743,14 @@ class MixedWorkloadTest(unittest.TestCase):
         self.assertEqual(row['window_calls_per_s'], 15)
         self.assertFalse(loop_cost.compare([sample], [sample | {'calls': 12}]).regressed)
 
+    def test_timed_comparison_requires_matching_plan_and_tool_mappings(self):
+        older = run(profile='mixed', turns=None)
+        current = older | {'plan_digest': 'plan', 'harness_digest': 'profile'}
+        for other in (older, current | {'plan_digest': 'other'}, current | {'harness_digest': 'other'}):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, 'workload'):
+                loop_cost.compare([other], [current])
+        self.assertFalse(loop_cost.compare([current], [current]).regressed)
+
     def test_accelerated_schedule_offers_enough_work_for_a_hundred_calls_per_second(self):
         mixed = loop_cost.mixed_workload
         for speed in (1, 2):

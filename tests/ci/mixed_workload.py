@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'harness-bench'))
 from bench.ledger import NS, distribution, reduce, report_kind  # noqa: E402
 from bench.plan import json_line, write_plan  # noqa: E402
 
+TOOLS = ('bash', 'read_transcript', 'list_models')
 WARMUP = 60
 SECONDS = 90
 PACE = {'mixed': 1, 'mixed-2x': 2}
@@ -44,8 +45,8 @@ class Call(NamedTuple):
     def arguments(self):
         if self.tool == 'read_transcript':
             return {'kinds': ['received'], 'limit': 2}
-        if self.tool == 'skill':
-            return {'operation': 'invoke', 'name': 'demo'}
+        if self.tool == 'list_models':
+            return {}
         pause = f'sleep {self.delay} && ' if self.delay else ''
         return {'cmd': pause + f"printf '%0{self.output_bytes}d' 0", 'timeout_ms': None, 'description': 'Generate test output'}
 
@@ -58,7 +59,7 @@ def turn(rng):
         size = rng.choice([256, 512, 1024, 2048]) if length >= 8 else rng.choice([128, 256, 512])
         tool = None
         if index + 1 < length:
-            tool = rng.choices(['bash', 'read_transcript', 'skill'], weights=[8, 1, 1])[0]
+            tool = rng.choices(TOOLS, weights=[8, 1, 1])[0]
         delay = rng.choices([0, 1, 5, 25], weights=[5, 2, 2, 1])[0] if tool == 'bash' else 0
         yield Call(first, duration, size, tool, delay, rng.choice([256, 1024, 2048, 8192, 16384]))
 
