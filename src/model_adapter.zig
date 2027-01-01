@@ -7213,7 +7213,7 @@ test "CM-66 request preparation streams one neutral frame across models, provide
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.bytes, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(model, parsed.value.object.get("model").?.string);
-        const expected = try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
         defer std.testing.allocator.free(expected);
         const instructions = requestSystemPrompt(parsed.value);
         try std.testing.expectEqualStrings(expected, instructions);

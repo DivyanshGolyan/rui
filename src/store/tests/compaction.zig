@@ -1143,7 +1143,7 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
 test "the neutral frame counts once without eligible usage across model switches" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const frame = "You are Rui.\nThis Session's ID is 000000.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n";
+            const frame = "You are Rui.\nThis Session's ID is 000000.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n";
             const unanchored = ("seed".len + frame.len) / 4;
             const cases = .{
                 .{ "model-a", "model-a" },
@@ -1164,7 +1164,7 @@ test "the neutral frame counts once without eligible usage across model switches
                     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                     const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                     var initial = try completeConfiguration("config", "", workspace, models[0]);
-                    try initial.configuration.compaction_trigger.value.set("1000");
+                    try initial.configuration.compaction_trigger.value.set(std.fmt.comptimePrint("{d}", .{unanchored}));
                     const created = try storage.configure(&initial, .{});
                     try std.testing.expect(created == .accepted);
                     const session = created.accepted.session;
@@ -1186,7 +1186,7 @@ test "the neutral frame counts once without eligible usage across model switches
                     const expected: u64 = if (anchored) 0 else unanchored;
                     try std.testing.expectEqual(@as(?u64, expected), try testingContextEstimate(&storage, &tmp, session.slice()));
                     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    try std.testing.expectEqual(if (expected >= 1000) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(next));
+                    try std.testing.expectEqual(if (anchored) ModelOperationKind.assistant_response else ModelOperationKind.compaction, try storage.modelOperationKind(next));
                 }
             }
         }
