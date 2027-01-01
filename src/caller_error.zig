@@ -517,7 +517,7 @@ pub fn facts(code: Code) Facts {
         .invalid_output_reservation => .{ .act = .fix, .input = .output_reservation, .accepted = .{ .grammar = "default or a decimal from 0 to " ++ std.fmt.comptimePrint("{d}", .{std.math.maxInt(i64)}) }, .says = "The output reservation is not a nonnegative token count.", .next = "Use --output-reservation default or a nonnegative decimal in the accepted range." },
         .unsupported_reasoning_effort => .{ .act = .fix, .input = .reasoning_effort, .accepted = .{ .closed = names(cli_value.ReasoningChoice) }, .says = "The effort word is invalid, unsupported by the listed model, or clears an assigned effort.", .next = "Use --reasoning-effort default or a supported effort word; unlisted models pass effort words to the provider." },
         .effort_requires_new_session => .{ .act = .fix, .input = .reasoning_effort, .accepted = .{ .grammar = "the effort already saved for this Session" }, .says = "This effort change requires a new Session.", .next = "Keep the current effort or start a new Session with the other effort." },
-        .unknown_tool => .{ .act = .fix, .input = .tools, .accepted = .{ .grammar = "built-in tools listed by rui session configure --help, or tools offered by this Host" }, .says = "A requested tool is not offered by this Host.", .next = "Check --tools against the Host's offered tools, or use --tools none." },
+        .unknown_tool => .{ .act = .fix, .input = .tools, .accepted = .{ .grammar = "tools offered by this Host" }, .says = "A requested tool is not offered by this Host.", .next = "Check --tools against the Host's offered tools, or use --tools none." },
         .mcp_server_unavailable => .{ .act = .fix, .input = .tools, .accepted = .{ .grammar = "tools offered by this Host" }, .says = "A requested tool is unknown and a configured MCP server has no tools; it may provide the name.", .next = "Restore the unavailable MCP servers and restart the Host, or remove the unknown tool from --tools." },
         .provider_tool_missing => .{ .act = .fix, .input = .tools, .accepted = .{ .grammar = "tools offered by this Host and supported by the selected provider" }, .says = "The selected provider cannot run a requested tool.", .next = "Remove the unsupported tool from --tools, or create a Session with a provider that supports it." },
         .loaded_tools_not_in_tools => .{ .act = .fix, .input = .loaded_tools, .accepted = .{ .grammar = "a subset of the Session's --tools, or none" }, .says = "A loaded tool is not one of the Session's tools.", .next = "Remove it from --loaded-tools, or add it to --tools first." },
@@ -868,6 +868,14 @@ test "fresh CLI argument errors are distinct from saved tool refusals" {
     var out = std.Io.Writer.fixed(&bytes);
     try writeSavedLine(&out, .invalid_arguments, .{ .resource = "session", .operation = "send" });
     try std.testing.expectEqualStrings("rui session send: arguments: The tool arguments are invalid. Accepted: arguments satisfying the selected tool schema. Next: Correct the arguments to match the selected tool schema. This rejection was saved and replays as saved; a resend needs a new key. [invalid_arguments]\n", out.buffered());
+}
+
+test "unknown tool guidance points to Host offerings" {
+    var bytes: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try writeSavedLine(&out, .unknown_tool, .{ .resource = "session", .operation = "start" });
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Accepted: tools offered by this Host.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "--tools none") != null);
 }
 
 test "inline skills invalid suggestion prefix has a mapped caller repair" {
