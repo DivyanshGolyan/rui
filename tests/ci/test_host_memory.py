@@ -154,7 +154,7 @@ class MixedVerdictTest(unittest.TestCase):
         failure.add_note("Host stderr flush failed")
         judged = verdict(runs(3000, 3000, 3000), reason(failure))
         self.assertFalse(judged.within)
-        self.assertIn("mixed workload was not measured: missing Private_Dirty", judged.line)
+        self.assertIn("mixed workload with model listings was not measured: missing Private_Dirty", judged.line)
         self.assertIn("Host stderr flush failed", judged.line)
         failure.add_note("x" * 300)
         self.assertEqual(len(reason(failure)), 300)
@@ -187,7 +187,7 @@ class MixedVerdictTest(unittest.TestCase):
 
     def test_ci_95_mixed_budget_verdict_over_its_whole_domain(self):
         good = [ramp_of(SMALL_DELTA)] * RAMP_RUNS
-        peak = f"At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
+        peak = f"At {GATE_AGENTS:,} agents on the mixed workload with model listings, the Host's peak private memory is "
         cases = (
             ("peak well within budget", good, [10_000] * RUNS, True,
              f"{peak}10,240,000 bytes, within the {TEST_MIXED_BUDGET:,}-byte mixed-workload budget."),
@@ -196,9 +196,9 @@ class MixedVerdictTest(unittest.TestCase):
             ("one low peak cannot pass an over-budget median", good, [12_000] * 4 + [1_000] * 3, False,
              f"{peak}12,288,000 bytes, past"),
             ("mixed run not measured fails and is quoted", good, "the descriptor limit is 64", False,
-             "The peak private memory on the mixed workload was not measured: the descriptor limit is 64."),
+             "The peak private memory on the mixed workload with model listings was not measured: the descriptor limit is 64."),
             ("mixed row absent fails", good, "not run", False,
-             "The peak private memory on the mixed workload was not measured: not run."),
+             "The peak private memory on the mixed workload with model listings was not measured: not run."),
             ("failed per-agent measure fails whatever the mixed workload reads", "the model listing never held", [10_000] * RUNS,
              False, "per-agent cost not measured: the model listing never held"),
             ("too few ramp runs fails whatever the mixed workload reads", runs(3000), [10_000] * RUNS, False,
@@ -392,7 +392,8 @@ class MemoryTableTest(unittest.TestCase):
             self.assertIn("| Empty Host | Private_Dirty | 3 | 2188 | 2184-2192 |", text)
             self.assertIn(f"| {RAMP_FROM:,} agents waiting on the model | Private_Dirty | {RAMP_RUNS} |", text)
             self.assertIn(f"| {RAMP_TO:,} agents waiting on the model | Private_Dirty | {RAMP_RUNS} |", text)
-            self.assertIn(f"| {MIXED_ROW} | Private_Dirty | 1 | {peak} | {peak}-{peak} |", text)
+            self.assertIn(f"| {GATE_AGENTS:,} agents on the mixed workload with model listings, peak "
+                          f"| Private_Dirty | 1 | {peak} | {peak}-{peak} |", text)
             self.assertIn("| Model listing held at start | Anonymous | 2 | 15 | 10-20 |", text)
             self.assertIn(f"Per agent ({RAMP_FROM:,} -> {RAMP_TO:,} waiting agents, same Host): {judged.per_agent:,} bytes "
                           f"median of {RAMP_RUNS}", text)

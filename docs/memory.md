@@ -35,7 +35,8 @@ With four complete runs, the gate takes the higher of the two middle values for 
   The median of those increases divided by the 900 added agents must be less than 4,096 bytes per agent.
   The gate checks the exact value and rounds down to whole bytes for display.
 
-On the [mixed workload](../tests/ci/mixed_workload.py), 1,000 agents do the work described above.
+On the [mixed workload with model listings](../tests/ci/mixed_workload.py), 1,000 agents stream answers from a fake model.
+The model chooses Bash commands, transcript reads and model listings with weights of 8:1:1.
 The Host's peak must be at most 13,000,000 bytes.
 The gate samples once a second through warmup, the 90-second work window and the time it takes to finish outstanding work.
 It takes a final reading when sampling ends.
@@ -43,12 +44,13 @@ A missing peak or failed sample blocks publication.
 
 Release notes include the **Host memory** table. The other rows are diagnostic.
 
-For comparison, Rui 0.177.8 peaked at 11.2 MB on the mixed workload.
+Rui 0.177.8 peaked at 11.2 MB on the earlier mixed workload, which invoked skills instead of listing models.
 It used 8.3 MB for 1,000 waiting agents, 5.9 MB for 100 and 2.7 MB with none.
+Compare the 11.2 MB peak only with runs of that earlier workload.
 
 ## Fewer agents, and MySQL
 
-On 20 December 2026 one desktop machine (Ryzen 9950X) ran the same workload on `main` at a776720.
+On 20 December 2026 one desktop machine (Ryzen 9950X) ran the earlier mixed workload with skill calls on `main` at a776720.
 
 | Store | Agents | Peak Host memory | Tool overhead, p99 |
 | --- | ---: | ---: | ---: |
