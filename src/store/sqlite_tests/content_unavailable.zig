@@ -47,7 +47,7 @@ fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptim
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const arguments, const encoded = switch (runner) {
         .bash => .{ "{\"cmd\":\"true\",\"description\":\"Run no-op command\",\"timeout_ms\":null}", "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}" },
-        .read_image => .{ "{\"path\":\"./image.png\"}", "{\\\"path\\\":\\\"./image.png\\\"}" },
+        .read_image => .{ "{\"path\":\"/repo/image.png\"}", "{\\\"path\\\":\\\"/repo/image.png\\\"}" },
         .github_pr_watch => .{ "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
         else => .{ "{}", "{}" },
     };

@@ -1463,7 +1463,7 @@ def read_image_cases(state, processes, endpoints):
         call_id = 'read-image-"' + label
         endpoint = SuccessEndpoint([
             sse_tool_calls("read-image-" + label, [
-                ("read_image", call_id, json.dumps({"path": image.name}, ensure_ascii=False)),
+                ("read_image", call_id, json.dumps({"path": str(image)}, ensure_ascii=False)),
             ]),
             sse_answer("image-answer", "image-reasoning", "image-message", "Image received")[0],
             sse_answer("replay-answer", "replay-reasoning", "replay-message", "Image replayed")[0],

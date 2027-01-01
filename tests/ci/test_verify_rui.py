@@ -191,7 +191,7 @@ class VerifyRuiTest(unittest.TestCase):
                              and event.get("item", {}).get("type") == "function_call"]
                     self.assertEqual(len(calls), 1, events)
                     self.assertEqual(calls[0]["name"], "read_image")
-                    self.assertEqual(json.loads(calls[0]["arguments"]), {"path": "design/checkout.png"})
+                    self.assertEqual(json.loads(calls[0]["arguments"]), {"path": str(scratch / "design/checkout.png")})
                     request([user, {"type": "function_call_output", "call_id": calls[0]["call_id"],
                                     "output": "Image read denied."}])
                     records = [json.loads(line) for line in (root / "evidence/provider.jsonl").read_text().splitlines()]
@@ -238,6 +238,8 @@ class VerifyRuiTest(unittest.TestCase):
         started = []
 
         def rui_cmd(_run, *args, **_kwargs):
+            if args[:2] == ("defaults", "configure"):
+                return types.SimpleNamespace(returncode=0)
             if args[:2] == ("session", "start"):
                 started.append(args)
                 return types.SimpleNamespace(returncode=0, stdout=json.dumps({
@@ -253,13 +255,15 @@ class VerifyRuiTest(unittest.TestCase):
             kwargs["stdout"].close()
             saved = json.loads(Path(_args[-1], "run.json").read_text())
             self.assertIs(saved.get("no_sessions"), args.no_sessions)
+            provider_projects.append(Path(saved["project"]))
             (Path(kwargs["env"]["TMPDIR"]).parent / "fixture.port").write_text("1234")
             return types.SimpleNamespace(pid=123)
 
-        for no_sessions in (False, True):
+        for no_sessions, frames in ((False, False), (True, False), (True, True)):
+            provider_projects = []
             sent_to.clear()
             started.clear()
-            with self.subTest(no_sessions=no_sessions), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(no_sessions=no_sessions, frames=frames), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 build = {"tree": "tree", "binary": "/unused/rui", "files_sha256": {"rui": "hash"}, "source": temp}
                 args = types.SimpleNamespace(sha="a" * 40, label="test", active_capacity=2, host_setenv=[], no_sessions=no_sessions, seed=0 if no_sessions else 1)
@@ -271,7 +275,19 @@ class VerifyRuiTest(unittest.TestCase):
                         patch.dict(sys.modules, {"codex_integration": types.SimpleNamespace(credentials=lambda _path, id_token=None: None, EMAIL_ID="email-id-token")}), \
                         patch.object(sys, "argv", sys.argv[:]), patch.object(sys, "path", sys.path[:]), \
                         contextlib.redirect_stdout(io.StringIO()):
-                    new(args)
+                    if frames:
+                        args.keep = True
+                        with module["frame_run"](args, {}, []) as (run, _):
+                            scenario = module["load_scenario"](SCRIPT.with_name("frames.json"))
+                            state = next(item for item in scenario["states"] if item["name"] == "chat-tool-image")
+                            module["seed_cast"](run, [{**state["cast"][0], "messages": []}])
+                            project, = provider_projects
+                            self.assertEqual(project, run.home / "code/rui")
+                            picture = project / "design/checkout.png"
+                            pixel = SCRIPT.parents[4] / "src/codecs/fixtures/image-input/pixel.png"
+                            self.assertEqual(picture.read_bytes(), pixel.read_bytes())
+                    else:
+                        new(args)
                     self.assertEqual(sys.path[0], str(SCRIPT.parents[4] / "tests/integration"))
                 self.assertEqual(sent_to, [] if no_sessions else ["fybw8c"])
                 self.assertEqual(len(started), 0 if no_sessions else 2)

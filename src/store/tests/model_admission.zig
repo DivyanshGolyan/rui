@@ -966,7 +966,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
                 .{ .item_id = "stop", .name = "stop_action", .encoded_call_id = "stop", .decoded_call_id = "stop", .encoded_arguments = "{\\\"action\\\":\\\"1\\\"}", .decoded_arguments = "{\"action\":\"1\"}" },
                 .{ .item_id = "core", .name = "read_transcript", .encoded_call_id = "core", .decoded_call_id = "core", .encoded_arguments = "{\\\"gone\\\":true}", .decoded_arguments = "{\"gone\":true}" },
                 .{ .item_id = "mcp", .name = "fetch_page", .encoded_call_id = "mcp", .decoded_call_id = "mcp", .encoded_arguments = "{}", .decoded_arguments = "{}" },
-                .{ .item_id = "local", .name = "read_image", .encoded_call_id = "local", .decoded_call_id = "local", .encoded_arguments = "{\\\"path\\\":\\\"./image.png\\\"}", .decoded_arguments = "{\"path\":\"./image.png\"}" },
+                .{ .item_id = "local", .name = "read_image", .encoded_call_id = "local", .decoded_call_id = "local", .encoded_arguments = "{\\\"path\\\":\\\"/repo/image.png\\\"}", .decoded_arguments = "{\"path\":\"/repo/image.png\"}" },
                 .{ .item_id = "bash", .name = "bash", .encoded_call_id = "bash", .decoded_call_id = "bash", .encoded_arguments = "{\\\"description\\\":\\\"Lane\\\",\\\"cmd\\\":\\\"three\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Lane\",\"cmd\":\"three\",\"timeout_ms\":null}" },
             });
             const target = (try storage.admitActionAttempt((try storage.nextAction(.mcp, without_bash)).?, 300_000, .{})).?.permit.binding;

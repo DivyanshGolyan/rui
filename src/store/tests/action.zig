@@ -738,7 +738,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const arguments = switch (tool) {
                     .bash => "{\"cmd\":\"true\",\"description\":\"Run table check\"}",
-                    .read_image => "{\"path\":\"image.png\"}",
+                    .read_image => "{\"path\":\"/repo/image.png\"}",
                     .watch_github => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                     .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                     .message_agent => "{\"id\":\"zzzzzz\",\"text\":\"hi\"}",
@@ -1105,7 +1105,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
             };
             const arguments_text = switch (runner) {
                 .bash => "{\"cmd\":\"printf gone\",\"description\":\"Print gone\",\"timeout_ms\":5678}",
-                .read_image => "{\"path\":\"./image.png\"}",
+                .read_image => "{\"path\":\"/repo/image.png\"}",
                 .github_pr_watch => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                 .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                 else => "{\"gone\":true}",
@@ -1196,7 +1196,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     };
                     const arguments = switch (runner) {
                         .bash => "{\"cmd\":\"printf seam\",\"description\":\"Print seam\",\"timeout_ms\":5678}",
-                        .read_image => "{\"path\":\"./image.png\"}",
+                        .read_image => "{\"path\":\"/repo/image.png\"}",
                         .github_pr_watch => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                         .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                         else => "{}",
@@ -1415,7 +1415,7 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 try submitTestMessage(&storage, &tmp, "image-input", "image-message", session.slice(), "inspect");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleCallsForTesting(&storage, &tmp, model, "image-calls", &.{
-                    .{ .item_id = "image-item", .name = "read_image", .encoded_call_id = "image-call", .decoded_call_id = "image-call", .encoded_arguments = "{\\\"path\\\":\\\"missing.png\\\"}", .decoded_arguments = "{\"path\":\"missing.png\"}" },
+                    .{ .item_id = "image-item", .name = "read_image", .encoded_call_id = "image-call", .decoded_call_id = "image-call", .encoded_arguments = "{\\\"path\\\":\\\"/repo/missing.png\\\"}", .decoded_arguments = "{\"path\":\"/repo/missing.png\"}" },
                 });
                 const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
                 const forged: action_domain.ReadyAction = .{ .session = model.session, .action_id = action_id, .runner = .read_image };

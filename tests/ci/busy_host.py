@@ -373,7 +373,7 @@ def exercise(binary, root, host_env, mode):
             "mode": mode,
             "version": VERSIONS[mode],
         }
-        turns = Turns(endpoint, sessions, send, result)
+        turns = Turns(endpoint, sessions, send, result, work)
 
         def local_tools():
             for tool in FAMILIES:
@@ -442,7 +442,8 @@ def exercise(binary, root, host_env, mode):
 
 
 class Turns:
-    def __init__(self, endpoint, sessions, send, result):
+    def __init__(self, endpoint, sessions, send, result, work):
+        self.work = work
         self.endpoint = endpoint
         endpoint.script = self.script
         self.sessions = sessions
@@ -464,7 +465,7 @@ class Turns:
         assert text == (key + " ").ljust(2048, "u") and key in self.answers
         tag = "job-" + key
         options, indicator = {
-            "read_image": ({"path": "pixel.png"}, None),
+            "read_image": ({"path": str(self.work / "pixel.png")}, None),
             "watch_github": (
                 {"describe": {"target": "pull_request", "event": "check_run"}},
                 None,

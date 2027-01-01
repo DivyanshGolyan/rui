@@ -6008,7 +6008,8 @@
       ],
       "expect": [
         "Tool: read_image",
-        "{\"path\": \"design/checkout.png\"}",
+        "{\"path\": \"/",
+        "design/checkout.png\"}",
         "Allow once",
         "Deny"
       ],

@@ -266,7 +266,7 @@ pub const testing = if (@import("builtin").is_test) struct {
                     const session = (try database.configure(&configure, .{})).accepted.session;
                     try storage.testingSubmitMessage(&database, &tmp, "typed-task", "typed-task", session.slice(), "inspect");
                     const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-                    try queueCallsForTesting(&database, &tmp, arena, first, "typed-target", "read_image", &.{"{\"path\":\"image.png\"}"});
+                    try queueCallsForTesting(&database, &tmp, arena, first, "typed-target", "read_image", &.{"{\"path\":\"/image.png\"}"});
                     const selected = (try database.nextAction(.read_image, .fromFree(1, false))).?;
                     const effect = (try database.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                     try storage.testing.settleTestActionParts(&database, &tmp, effect, &.{
@@ -339,7 +339,7 @@ test "client stop replays an existing compound Resolution after reopen" {
             const session = (try database.configure(&configure, .{})).accepted.session;
             try storage.testingSubmitMessage(&database, &tmp, "compound-task", "compound-task", session.slice(), "inspect");
             const first = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-            try queueCallsForTesting(&database, &tmp, arena, first, "compound-target", "read_image", &.{"{\"path\":\"image.png\"}"});
+            try queueCallsForTesting(&database, &tmp, arena, first, "compound-target", "read_image", &.{"{\"path\":\"/image.png\"}"});
             const selected = (try database.nextAction(.read_image, .fromFree(1, false))).?;
             const effect = (try database.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
             try storage.testing.settleTestActionParts(&database, &tmp, effect, &.{
