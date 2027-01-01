@@ -14,6 +14,8 @@ from fresh_tool_profile_cases import ChoiceEndpoint, answer, declarations, start
 from tool_profile_fixture import profile_worlds
 
 
+FORMER_TEMPLATE_MODELS = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
+                          "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
 ANCHOR = {"type": "compaction", "id": "empty-anchor", "encrypted_content": "compact-fixture-context"}
 
 
@@ -91,12 +93,13 @@ def conversation(w, engine, bare):
     assert messages(resumed, "user")[-1] == "resume-user-text"
 
 
-def templates(w):
+def former_templates(w):
     text = "Literal /project-probe and /home-probe"
-    for model in fixture._INSTRUCTION_PATHS:
+    for model in FORMER_TEMPLATE_MODELS:
         session = configure(w, "--tools", "none", model=model)
         request, = ask(w, session, text)
         assert request["model"] == model, request["model"]
+        assert fixture.request_system_prompt(request) == fixture.model_instructions(session), model
         check_requests(w, [request])
         assert messages(request, "user") == [text], messages(request, "user")
 
@@ -199,7 +202,7 @@ def main():
                 conversation(w, engine, bare)
                 if not bare:
                     continue
-                templates(w)
+                former_templates(w)
                 invented_call(w)
                 external_only(w)
                 provider_search(w)
