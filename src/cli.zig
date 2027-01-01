@@ -5001,7 +5001,9 @@ fn reportUnconfirmed(context: protocol_reply.MutationIdentity, replay: client.Re
 }
 
 fn writeUnconfirmed(notice: *std.Io.Writer, context: protocol_reply.MutationIdentity, replay: client.Replay, err: anyerror) !void {
-    try notice.print("rui: admission not confirmed ({s}); do not replace uncertain work. Recover it with rui request recover ", .{@tagName(caller_error.of(err))});
+    const code = caller_error.of(err);
+    if (code == .host_incompatible) try caller_error.writeLine(notice, code, .{ .not_sent = false });
+    try notice.print("rui: admission not confirmed ({s}); do not replace uncertain work. Recover it with rui request recover ", .{@tagName(code)});
     switch (replay) {
         .generated => try notice.writeAll(context.key.slice()),
         .explicit => |record| {
@@ -5401,6 +5403,12 @@ test "unconfirmed guidance names the generated handle or the quoted explicit rec
     explicit = std.Io.Writer.fixed(&buffer);
     try writeUnconfirmed(&explicit, context, replay, error.TruncatedResponse);
     try std.testing.expectEqualStrings(prefix ++ "--store $'/selected-host' --record $'stop.json' --kind session-stop" ++ suffix, explicit.buffered());
+    generated = std.Io.Writer.fixed(&buffer);
+    try writeUnconfirmed(&generated, context, .generated, error.WrongWireVersion);
+    try std.testing.expect(std.mem.indexOf(u8, generated.buffered(), "different Rui version") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.buffered(), "Nothing was captured or sent") == null);
+    try std.testing.expect(std.mem.indexOf(u8, generated.buffered(), "admission not confirmed (host_incompatible)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, generated.buffered(), "0f8fad5b-d9cb-469f-a165-70867728950e" ++ suffix));
 }
 
 const SavedRequest = protocol_reply.MutationIdentity;
@@ -6439,6 +6447,7 @@ test "CLI boundary classifies local failures with repair lines and exits" {
         .{ .err = error.HostNotServing, .code = .host_not_serving, .exit = 6, .phrase = "No Host serves this Store." },
         .{ .err = error.HostStopping, .code = .host_stopping, .exit = 5, .phrase = "The Host for this Store is shutting down and no longer accepts requests." },
         .{ .err = error.IncompatibleHost, .code = .host_incompatible, .exit = 6, .phrase = "Run rui host restart --all" },
+        .{ .err = error.WrongWireVersion, .code = .host_incompatible, .exit = 6, .phrase = "different Rui version" },
         .{ .err = error.InvalidStorePath, .code = .store_path_malformed, .exit = 2, .phrase = "Supply --store PATH" },
         .{ .err = error.InvalidStore, .code = .store_path_malformed, .exit = 2, .phrase = "canonical form is at most 492 bytes" },
         .{ .err = error.StoreUnavailable, .code = .store_unavailable, .exit = 6, .phrase = "permissions to 0700" },
