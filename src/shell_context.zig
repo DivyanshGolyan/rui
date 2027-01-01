@@ -272,7 +272,7 @@ pub const Owner = struct {
         errdefer self.remove(ticket.id, context, 0);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        var plan = try prepared.planShell(arena.allocator(), .{ .directory = context.directory.?, .facts = self.facts, .runtime_dir = self.runtime_dir });
+        var plan = try prepared.planSpawn(arena.allocator(), .{ .directory = context.directory.?, .base = null, .facts = self.facts, .runtime_dir = self.runtime_dir });
         execution.* = try plan.spawn(refused, pad);
         entry.work = .{ .running = execution };
     }
