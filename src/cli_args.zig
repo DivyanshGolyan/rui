@@ -93,7 +93,7 @@ pub const Command = enum {
 
     fn definitionValue(self: Command) Definition {
         return switch (self) {
-            .session_start => .{ .resource = .session, .name = "start", .description = "Compose the first Message from stdin and ordered --text, --text-file and --image operands, atomically create a Session and admit that Message. Print a JSON mutation receipt with the new ID in .context.session, the request handle in .context.key and the resolved configuration, not a completed answer. Fresh Sessions allow and load every built-in tool; set instructions separately with session configure --instructions -. Recover the original request as kind message after lost output.", .details = label_help ++ parent_help ++ message_help, .options = destination ++ capture ++ parent ++ binding ++ start_settings ++ message_operands, .mutation = true },
+            .session_start => .{ .resource = .session, .name = "start", .description = "Compose the first Message from stdin and ordered --text, --text-file and --image operands, atomically create a Session and admit that Message. Print a JSON mutation receipt with the new ID in .context.session, the request handle in .context.key and the resolved configuration, not a completed answer. Set instructions separately with session configure --instructions -. Recover the original request as kind message after lost output.", .details = label_help ++ parent_help ++ tools_help ++ message_help, .options = destination ++ capture ++ parent ++ binding ++ start_settings ++ message_operands, .mutation = true },
             .session_configure => .{ .resource = .session, .name = "configure", .description = "Capture settings, including the Session's Label (its name or title), then admit configuration only. Omit the Session selector to create a fresh address with concrete defaults or a named preset; addressed changes preserve omitted settings. --reload-skills only rescans this Session catalog, appends changed catalog instructions, and acknowledges without starting model work. Do not combine it with settings.", .details = compaction_help, .options = destination ++ session ++ capture ++ parent ++ preset ++ binding ++ settings ++ &[_]Option{flag("reload-skills")}, .conflicts = settings_conflicts, .mutation = true },
             .session_send => .{ .resource = .session, .name = "send", .description = "Compose a Message from stdin and ordered --text, --text-file and --image operands and admit it to --session ID, exactly six lowercase Crockford characters (for example k7m2qx). Peers use their sender's Store and reject a conflicting --store. Without a sender, --store or saved Store defaults apply. Returns an admission receipt, before the recipient completes. Each /name word in the text that names one of the recipient's advertised skills appends that skill's complete SKILL.md and absolute path to what the model reads; the text itself is saved as written. An empty composition sends nothing.", .details = message_help, .options = destination ++ session ++ capture ++ message_operands, .mutation = true, .requires = need_session },
             .session_inspect => .{ .resource = .session, .name = "inspect", .description = "Read saved Session settings and work as JSON, or export exact retained failed-response bytes. Inspection never admits work.", .details = "--failed-response body|metadata requires --operation ID and --attempt N, excludes --profile, and writes only that stored byte stream to stdout. Redirect body output to a file; it can contain binary or private data. Missing records or omitted bodies fail on stderr. Partial bodies export their retained prefix; inspect metadata for status. No Host is started and no provider is contacted.\n", .options = destination ++ session ++ &[_]Option{ choice("profile", cli_value.ReportProfile), choice("failed-response", cli_value.FailedResponsePart), value("operation", "ID"), value("attempt", "N") }, .conflicts = &.{.{ .code = .profile_excludes_failed_response, .a = "profile", .b = "failed-response" }}, .requires = need_session },
@@ -232,8 +232,14 @@ const parent_help =
     \\--parent ID creates an attached Session. Choose its model and connection independently.
     \\Omit --workspace. The child uses the parent's Workspace and saved Bash environment.
     \\Tools must be within the parent's configured set. If the parent asks, the child must ask.
-    \\The start receipt names the parent and shows a null connection. Inspect the child for the actual connection.
+    \\The start receipt names the parent and the child's connection.
     \\Existing Sessions cannot change parent.
+    \\
+;
+
+const tools_help =
+    \\--tools takes a comma-separated list of tools offered by the Host. Use --tools none to disable tools.
+    \\--loaded-tools selects which of those tools to load initially. For a smaller subset, include find_tools.
     \\
 ;
 
@@ -244,7 +250,7 @@ const preset_help =
     \\
 ;
 
-const compaction_help = label_help ++ parent_help ++ preset_help ++ reasoning_help ++ compaction_policy ++
+const compaction_help = label_help ++ parent_help ++ tools_help ++ preset_help ++ reasoning_help ++ compaction_policy ++
     \\ Inspect settings with rui session inspect.
     \\Omit --session to allocate a new six-character ID. --session ID updates only an existing Session; unknown IDs never create one.
     \\
@@ -304,7 +310,6 @@ const saved_identity = &[_]PositionalConflict{
     .{ .code = .handle_names_store_and_key, .option = "key" },
     .{ .code = .handle_names_store_and_key, .option = "key-hex" },
 };
-const tool_choices = product_defaults.tools ++ "|none";
 const settings = settingOptions(.settings, false);
 const start_settings = settingOptions(.settings, true);
 
@@ -326,7 +331,7 @@ fn settingOption(comptime field: []const u8) Option {
         return switch (entry.kind) {
             .text => value(cli.name, if (std.mem.eql(u8, field, "workspace")) "PATH" else if (std.mem.eql(u8, field, "model")) "MODEL" else "TEXT"),
             .content => value(cli.name, if (entry.nullable) "FILE|-" else "-"),
-            .tools => value(cli.name, if (std.mem.eql(u8, field, "tools")) tool_choices else "a,b|none"),
+            .tools => value(cli.name, "a,b|none"),
             .decimal_policy => value(cli.name, "TOKENS|default"),
             .app_tools => @compileError("app_tools has no CLI option"),
             .choice => if (std.mem.eql(u8, field, "provider")) value(cli.name, "NAME") else if (std.mem.eql(u8, field, "permission_mode")) choice(cli.name, cli_value.PermissionMode) else if (std.mem.eql(u8, field, "reasoning_effort")) choice(cli.name, cli_value.ReasoningChoice) else @compileError("choose CLI values for " ++ field),
@@ -913,12 +918,14 @@ test "Session settings CLI membership and order preserve configure and start" {
     }
 }
 
-test "tool help lists every built-in including skill in name order" {
+test "tool help describes Host selections and the initially loaded subset" {
     for ([_]Command{ .session_configure, .session_start }) |command| {
         var help: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer help.deinit();
         try command.definition().help(&help.writer);
-        try std.testing.expect(std.mem.indexOf(u8, help.written(), "--tools " ++ product_defaults.tools ++ "|none") != null);
+        for ([_][]const u8{ "--tools a,b|none", "--loaded-tools a,b|none", "--tools none", "include find_tools" }) |phrase| {
+            try std.testing.expect(std.mem.indexOf(u8, help.written(), phrase) != null);
+        }
     }
 }
 

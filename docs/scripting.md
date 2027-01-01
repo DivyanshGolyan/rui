@@ -61,8 +61,7 @@ A parent in `ask` mode cannot create a child with `bypass`.
 Later edits cannot exceed the child's initial grant.
 
 `session start` admits the first Message in the same transaction.
-The receipt includes `configuration.parent` and reports `configuration.connection` as null for an attached Session.
-Use `rui session inspect` to read the child's connection.
+For an attached Session, the receipt reports the child's connection in `configuration.connection` and the parent ID in `configuration.parent`.
 `session configure --parent` creates the child without a Message.
 You cannot add a parent to an existing Session.
 
