@@ -1091,13 +1091,6 @@ pub const Preparation = struct {
         self.source.reader.openStream(arguments);
         self.source.seed(head) catch |err| return self.fail(err);
         if (faults.preparation) return self.fail(error.BashPreparationFailed);
-        for ([_]struct { *?OwnedFile, named_scratch.NumericName }{
-            .{ &self.cleanup.stdout_capture, .@"bash-stdout" },
-            .{ &self.cleanup.stderr_capture, .@"bash-stderr" },
-        }) |capture| {
-            capture[0].* = createOwnedFile(scratch, capture[1], action_id, attempt.action_attempt_ordinal, cleanupFault(faults)) catch |err| return self.fail(err);
-        }
-        if (faults.preparation_after_captures) return self.fail(error.BashPreparationFailed);
         return null;
     }
 
@@ -1133,6 +1126,7 @@ pub const Preparation = struct {
             .complete => {},
         }
         if (self.parser.result.stdin_present) self.ensureInput() catch |err| return .{ .failed = self.fail(err) };
+        self.openCaptures() catch |err| return .{ .failed = self.fail(err) };
         const command = self.command.toOwnedSliceSentinel(self.allocator, 0) catch |err| return .{ .failed = self.fail(err) };
         self.source.reader.close();
         const cleanup = self.takeCleanup();
@@ -1171,6 +1165,13 @@ pub const Preparation = struct {
         const cleanup = self.cleanup;
         self.cleanup = .{};
         return cleanup;
+    }
+
+    fn openCaptures(self: *Preparation) !void {
+        const fault = cleanupFault(self.faults);
+        self.cleanup.stdout_capture = try createOwnedFile(self.scratch, .@"bash-stdout", self.action_id, attempt.action_attempt_ordinal, fault);
+        self.cleanup.stderr_capture = try createOwnedFile(self.scratch, .@"bash-stderr", self.action_id, attempt.action_attempt_ordinal, fault);
+        if (self.faults.preparation_after_captures) return error.BashPreparationFailed;
     }
 
     fn ensureInput(self: *Preparation) !void {
@@ -2736,6 +2737,17 @@ test "Host facts carry this executable's directory, the system PATH and an absol
     try std.testing.expectEqual(null, relative.home);
 }
 
+fn expectBashCaptures(scratch: Scratch, action_id: u64, present: bool) !void {
+    var directory = try std.Io.Dir.cwd().openDir(scratch.io, scratch.path, .{});
+    defer directory.close(scratch.io);
+    for ([_]named_scratch.NumericName{ .@"bash-stdout", .@"bash-stderr" }) |kind| {
+        var buffer: [96]u8 = undefined;
+        const name = try kind.format(&buffer, action_id, attempt.action_attempt_ordinal);
+        const access = directory.access(scratch.io, name, .{});
+        if (present) try access else try std.testing.expectError(error.FileNotFound, access);
+    }
+}
+
 test "yielded Bash preparation leaves checkpoints free while retaining its descriptor, and kept leading bytes join the content's digest check" {
     const Store = store.Store;
     const testingStore = store.testing.testingSqliteStore;
@@ -2793,6 +2805,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
         };
         var prepared: bash.Prepared = undefined;
         try std.testing.expect(preparation.advance(&prepared, &window) == .pending);
+        try expectBashCaptures(scratch, 11, false);
         _ = try configureTestSession(&database, "bash-checkpoint");
         try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_wal_checkpoint_v2(database.sqliteDatabase(), null, c.SQLITE_CHECKPOINT_TRUNCATE, null, null));
         while (true) {
@@ -2802,6 +2815,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
                 .prepared => {
                     owned = false;
                     defer prepared.cleanup() catch unreachable;
+                    try expectBashCaptures(scratch, 11, true);
                     try std.testing.expect(head_shape != .altered);
                     try std.testing.expectEqual(input.binding, prepared.binding.?);
                     try std.testing.expectEqualStrings(command, prepared.command.?);
@@ -2809,13 +2823,15 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
                 },
                 .failed => |*failure| {
                     owned = false;
-                    try failure.cleanup.cleanup(scratch);
+                    defer failure.cleanup.cleanup(scratch) catch unreachable;
+                    try expectBashCaptures(scratch, 11, false);
                     if (head_shape != .altered) return failure.cause;
                     try std.testing.expectEqual(error.CorruptStore, failure.cause);
                     break;
                 },
             }
         }
+        try expectBashCaptures(scratch, 11, false);
         try std.testing.expectEqual(@as(u64, 0), used.load(.monotonic));
     };
 }
