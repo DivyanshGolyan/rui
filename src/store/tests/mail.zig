@@ -328,7 +328,7 @@ const Idle = struct {
     fn open(idle: *Idle, storage: *Store) !void {
         idle.unit = .{ .lane = idle.lane };
         idle.unit.attach(idle.wake.sender());
-        idle.loop.init(storage, idle.lane, .{}, null);
+        idle.loop.init(storage, idle.lane, .{}, NamedSkills.fail);
         errdefer idle.close();
         try idle.settle();
     }
@@ -672,11 +672,15 @@ test "Session mail claimed Message reply completes archive while the child endin
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
-            const parent = try fixtures.configurePeerSender(&storage, "claim");
+            var workspace: [wire_protocol.max_workspace_bytes]u8 = undefined;
+            var create = try testing.completeConfiguration("claim", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            create.configuration.tools = try .of(&.{ "bash", "message_agent" });
+            const parent = (try storage.configureWithInitialSkills(&create, null, &NamedSkills.initial, .{})).accepted.session;
             const child = try testing.configureTestSession(&storage, "answer");
             try testing.attach(&storage, parent.slice(), child.slice());
             var tree: Tree = .{};
-            try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            const answer = "answer /demo";
+            try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = answer, .decoded = answer }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             _ = try fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "work");
             const claim = try sendNext(&storage);
@@ -738,6 +742,8 @@ test "Session mail claimed Message reply completes archive while the child endin
             try std.testing.expectEqual(.active, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent.slice()}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{parent.slice()}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest(answer) } }));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
         }
     }.run);
 }
