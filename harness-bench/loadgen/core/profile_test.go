@@ -10,16 +10,7 @@ import (
 	"testing"
 )
 
-const ruiProfile = `{"version": 1, "name": "rui", "wire": "openai-responses",
- "transport": {"tls": true, "http2": true, "max_streams": 100},
- "route": "/responses",
- "tools": {
-  "shell": {"name": "bash", "arguments": "{\"cmd\":${command},\"timeout_ms\":null,\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
-  "skill": {"name": "skill", "arguments": "{\"operation\":\"invoke\",\"name\":\"demo\"}"},
-  "read_transcript": {"name": "read_transcript", "arguments": "{\"kinds\":[\"received\"],\"limit\":2}"}},
- "aux": [],
- "users": "rui"}
-`
+const ruiProfilePath = "../harness/rui.json"
 
 const shellTool = `"shell":{"name":"bash","arguments":"{\"cmd\":${command}}","result_contains":"Exit code: 0."}`
 
@@ -36,11 +27,7 @@ func mustAction(t *testing.T, obj string) *Action {
 
 func loadRuiProfile(t *testing.T) *Profile {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "rui.json")
-	if err := os.WriteFile(path, []byte(ruiProfile), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	p, err := LoadProfile(path)
+	p, err := LoadProfile(ruiProfilePath)
 	if err != nil {
 		t.Fatalf("LoadProfile: %v", err)
 	}
@@ -49,6 +36,10 @@ func loadRuiProfile(t *testing.T) *Profile {
 
 func TestLoadProfileRui(t *testing.T) {
 	p := loadRuiProfile(t)
+	data, err := os.ReadFile(ruiProfilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := &Profile{
 		Name: "rui", Wire: "openai-responses", Route: url.URL{Path: "/responses"}, Users: "rui",
 		TLS: true, HTTP2: true, MaxStreams: 100,
@@ -61,7 +52,7 @@ func TestLoadProfileRui(t *testing.T) {
 			"skill":           {Name: "skill", Arguments: `{"operation":"invoke","name":"demo"}`},
 			"read_transcript": {Name: "read_transcript", Arguments: `{"kinds":["received"],"limit":2}`},
 		},
-		Digest: digestOf(ruiProfile),
+		Digest: digestOf(string(data)),
 	}
 	if !reflect.DeepEqual(p, want) {
 		t.Errorf("profile = %+v, want %+v", p, want)
