@@ -70,15 +70,15 @@ pub fn checkNewlyLoadedTool(comptime runCoreAction: fn (*Store, []const u8) anye
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const alloc = arena.allocator();
-            const session = try configure(&storage, "find-matches", &.{ "bash", "find_tools", "message_agent", "read_transcript" }, &.{"find_tools"});
-            const donor = try configure(&storage, "find-donor", &.{ "bash", "find_tools", "message_agent", "read_transcript" }, &.{ "bash", "find_tools", "read_transcript" });
+            const session = try configure(&storage, "find-matches", &.{ "find_tools", "message_agent", "read_transcript", "timer" }, &.{"find_tools"});
+            const donor = try configure(&storage, "find-donor", &.{ "find_tools", "message_agent", "read_transcript", "timer" }, &.{ "find_tools", "read_transcript", "timer" });
             try testing.submitTestMessage(&storage, &tmp, "find-message", "find-message", session.slice(), "find tools");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const args = "{\"words\":\"  BASH  PUBLIC \"}";
+            const args = "{\"words\":\"  TIMER  PUBLIC \"}";
             const encoded = try std.json.Stringify.valueAlloc(alloc, args, .{});
             const calls = [_]store.TestingCall{
                 .{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = args },
-                .{ .item_id = "hidden", .name = "bash", .encoded_call_id = "hidden", .decoded_call_id = "hidden", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run\\\"}", .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Run\"}" },
+                .{ .item_id = "hidden", .name = "timer", .encoded_call_id = "hidden", .decoded_call_id = "hidden", .encoded_arguments = "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"Check\\\"}", .decoded_arguments = "{\"interval_minutes\":1,\"message\":\"Check\"}" },
             };
             try store.settleCallsForTesting(&storage, &tmp, model, "find-first", &calls);
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{model.operation_id}));
@@ -87,7 +87,7 @@ pub fn checkNewlyLoadedTool(comptime runCoreAction: fn (*Store, []const u8) anye
             const revisions = try count(&storage, session.slice(), "session_revision");
             const changes = try count(&storage, session.slice(), "session_change");
             try settleSearch(&storage, alloc, &input, .{});
-            try std.testing.expect(try loaded(&storage, session.slice(), "bash"));
+            try std.testing.expect(try loaded(&storage, session.slice(), "timer"));
             try std.testing.expect(try loaded(&storage, session.slice(), "read_transcript"));
             try std.testing.expect(!try loaded(&storage, session.slice(), "message_agent"));
             try std.testing.expectEqual(revisions + 1, try count(&storage, session.slice(), "session_revision"));
@@ -95,7 +95,7 @@ pub fn checkNewlyLoadedTool(comptime runCoreAction: fn (*Store, []const u8) anye
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=2 AND field='loaded_tools'", .{session.slice()}));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(DISTINCT loaded_tool_set_id) FROM head_settings session WHERE session_ref=?1 OR session_ref=?2", .{ session.slice(), donor.slice() }));
             const names = try result(&storage, session, alloc);
-            try std.testing.expect(std.mem.indexOf(u8, names, "bash") != null and std.mem.indexOf(u8, names, "read_transcript") != null);
+            try std.testing.expect(std.mem.indexOf(u8, names, "timer") != null and std.mem.indexOf(u8, names, "read_transcript") != null);
             const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleSearch(&storage, alloc, &input, .{});
             try std.testing.expectEqual(revisions + 1, try count(&storage, session.slice(), "session_revision"));
@@ -138,9 +138,9 @@ test "find_tools no match and bad words resolve without revisions then equality 
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const alloc = arena.allocator();
-            const session = try configure(&storage, "find-empty", &.{ "bash", "find_tools" }, &.{"find_tools"});
+            const session = try configure(&storage, "find-empty", &.{ "find_tools", "timer" }, &.{"find_tools"});
             try testing.submitTestMessage(&storage, &tmp, "find-empty-input", "find-empty-input", session.slice(), "find tools");
-            const cases = [_][]const u8{ "{\"words\":\"no-match-at-all\"}", "{}", "[]", "{", "{\"words\":null}", "{\"words\":\"  \"}", "{\"words\":\"1 2 3 4 5 6 7 8 9\"}", "{\"words\":\"bash\",\"extra\":1}", "{\"words\":\"" ++ @as([65]u8, @splat('x')) ++ "\"}" };
+            const cases = [_][]const u8{ "{\"words\":\"no-match-at-all\"}", "{}", "[]", "{", "{\"words\":null}", "{\"words\":\"  \"}", "{\"words\":\"1 2 3 4 5 6 7 8 9\"}", "{\"words\":\"timer\",\"extra\":1}", "{\"words\":\"" ++ @as([65]u8, @splat('x')) ++ "\"}" };
             for (cases, 0..) |args, index| {
                 const id = try std.fmt.allocPrint(alloc, "find-empty-{d}", .{index});
                 const input = try call(&storage, &tmp, session.slice(), args, id, alloc);
@@ -163,7 +163,7 @@ test "find_tools no match and bad words resolve without revisions then equality 
             try settleSearch(&storage, small.allocator(), &huge_input, .{});
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{huge_input.binding.action_id}));
             try std.testing.expect(std.mem.indexOf(u8, try result(&storage, session, alloc), "words") != null);
-            const input = try call(&storage, &tmp, session.slice(), "{\"words\":\"bash\"}", "find-equality", alloc);
+            const input = try call(&storage, &tmp, session.slice(), "{\"words\":\"timer\"}", "find-equality", alloc);
             try settleSearch(&storage, alloc, &input, .{});
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.head_settings ++ "SELECT count(*) FROM head_settings session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL AND revision=2", .{session.slice()}));
             try std.testing.expect(!storage.isFenced());
