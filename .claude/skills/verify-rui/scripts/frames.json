@@ -7539,12 +7539,13 @@
         {
           "wait": "Usage: /effort"
         },
+        {"keys": ["Esc"]},
+        {"gone": "Usage: /effort"},
         {"text": "/reload-skills extra"},
         {"keys": ["Enter"]},
         {"wait": "/reload-skills was removed."},
         {"text": "/effort low --reload-skills"},
         {"keys": ["Enter"]},
-        {"wait": "[option_unknown]"},
         {"wait": "Usage: /effort"},
         {
           "text": "/requests extra"
@@ -7558,6 +7559,8 @@
           "wait": "Usage: /requests"
         }
       ],
+      "expect": ["Rui: Usage: /effort LEVEL"],
+      "absent": ["rui /configure", "[option_unknown]"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
