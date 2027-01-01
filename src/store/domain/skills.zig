@@ -286,7 +286,7 @@ pub const Reloading = struct {
                 return reloading.advance(a, .{ .settled = .{ .bytes = "Skills catalog reloaded.", .succeeded = true, .reload_status = .reloaded } });
             },
             .capture => {
-                if (!try reloading.phase.capturing.saving.saveBounded(a, faults, null)) return .{ .round = .capture };
+                if (!try reloading.phase.capturing.saving.saveReload(a, faults)) return .{ .round = .capture };
                 return reloading.nextCapture(a);
             },
         } else null;

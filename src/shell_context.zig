@@ -273,7 +273,6 @@ pub const Owner = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         var plan = try prepared.planShell(arena.allocator(), .{ .directory = context.directory.?, .facts = self.facts, .runtime_dir = self.runtime_dir });
-        defer plan.deinit();
         execution.* = try plan.spawn(refused, pad);
         entry.work = .{ .running = execution };
     }
@@ -540,17 +539,9 @@ test "explicit shell gets bounded guidance only at setup and ignores command sta
     try std.testing.expect(std.mem.indexOf(u8, shell.guidance, "alpha-guidance") != null);
     try std.testing.expect(std.mem.indexOf(u8, shell.guidance, "inner-guidance") == null);
     const command = "cd ./inner && export LOCAL=set && printf '%s' \"${PWD##*/}\"";
-    const paths = @import("bash_paths.zig");
-    const legacy = try arena.create(paths.Places);
-    legacy.scan(command, shell.directory, null);
-    var named: [paths.max_paths][]const u8 = undefined;
-    const places = legacy.list(&named);
-    try std.testing.expectEqual(1, places.len);
-    try std.testing.expectEqualStrings(try fixture.path("alpha/inner"), places[0]);
     const run = try fixture.accept(.{ .run = shell.id });
     var execution: bash.Execution = undefined;
     try fixture.start(run, command, &execution);
-    try std.testing.expectEqual(0, execution.named.list(&named).len);
     const done = try fixture.finish(run, &execution);
     try std.testing.expectEqualStrings("Bash succeeded. Exit code: 0.\nstdout:\ninner", done.text());
     try fixture.run(shell.id, "printf '%s' \"${PWD##*/} ${LOCAL-none} ${SENDER_ONLY-none} $PATH\"", "alpha none none " ++ bash.default_facts.system_path);

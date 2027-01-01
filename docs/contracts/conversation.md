@@ -67,6 +67,7 @@ Catalog suggestions are never a frontend filesystem reader or persistent active-
 ## AGENTS.md
 
 Rui shows the model the AGENTS.md files that govern where it works, best effort, never by rewriting earlier history ([#2668](https://github.com/DivyanshGolyan/rui/issues/2668)).
+A path in a Bash command is not a request for guidance. Completing a command does not discover or add instructions from that path.
 History floors never drop an `agents_md` entry, so a captured file stays shown for the Session's life.
 
 ## Recording and rendering instruction updates

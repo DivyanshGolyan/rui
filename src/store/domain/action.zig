@@ -1351,23 +1351,20 @@ pub const SettleAttempt = struct {
     pub fn fromClient(t: *const SettleAttempt) bool {
         return t.input.claimant != null;
     }
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .expired = .{.branch}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .expired = .{.branch}, .content = .{.branch}, .parts = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SettleAttempt) transition.Owner {
         return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
+    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = Ordinary || error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
-    reached: ?*agents_md.Reached = null,
-    checked: usize = 0,
-    unshown_bytes: ?usize = null,
     final_input: sourced_input.Final = .{},
     facts: held_facts.Result = undefined,
     code: ActionResolutionCode = undefined,
@@ -1386,8 +1383,7 @@ pub const SettleAttempt = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.parent_operation_id.get() != binding.parent_operation_id) return error.StaleActionAttemptBinding;
         switch (at) {
-            .facts, .directories => {
-                if (!t.input.captures.begin(r, &found.session, t.reached, &t.checked)) return .{ .round = .directories };
+            .facts => {
                 const facts: attempt_settlement.Facts = .{
                     .turn_id = found.turn_id.get(),
                     .runner = found.runner,
@@ -1411,20 +1407,15 @@ pub const SettleAttempt = struct {
                 }
                 if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);
                 if (replaced or found.stopped) return .{ .round = .content };
-                if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
             .expired => {
                 try t.expiry.finishHeld(r, &t.final_input, binding.action_id, found, t.completion);
                 t.kept = false;
                 return .commit;
             },
-            .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => {
-                const budget = if (t.unshown_bytes) |*bytes| bytes else null;
-                if (!try t.input.captures.saveBounded(r, r.faults(), budget)) return .{ .round = .capture };
-            },
+            .content, .parts => {},
         }
-        if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
+        if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }

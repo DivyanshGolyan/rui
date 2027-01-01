@@ -246,7 +246,7 @@ fn heldCall(self: *Self, handle: *const [app.handle_bytes]u8) !void {
 
 fn settleCall(self: *Self, item: core.Store.ActionSettleItem) !void {
     const alloc = self.arena();
-    const input = try self.store.prepareActionSettlement(item, try alloc.create(parts.Saving), try alloc.create(parts.Saving), try alloc.create(agents.Saving));
+    const input = try self.store.prepareActionSettlement(item, try alloc.create(parts.Saving), try alloc.create(parts.Saving));
     _ = try self.submitAction(.app_settle, input, &item.binding.session, item.faults);
 }
 

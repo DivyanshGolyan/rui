@@ -56,14 +56,6 @@ pub const Reached = union(enum) {
         }
     };
 
-    fn lookup(reached: *Reached, r: anytype, session: []const u8, offset: *usize) bool {
-        if (reached.* == .selected) return false;
-        const checks = reached.pending.checks.batch(offset.*, @import("../pass_plan.zig").capacity(.write)) orelse return false;
-        for (checks.directories, checks.shown) |digest, *shown| r.read(captured, .{ .session = session, .directory_digest = digest }, shown);
-        offset.* += checks.directories.len;
-        return true;
-    }
-
     pub fn files(reached: *Reached) std.mem.Allocator.Error![]const Candidate {
         if (reached.* == .pending) {
             const selected = reached.pending.read(reached) catch |err| {
@@ -163,12 +155,6 @@ pub const Saving = struct {
         return .{ .candidates = candidates, .session = session.* };
     }
 
-    pub fn begin(saving: *Saving, a: anytype, session: *const rsql.SessionHead, reached: ?*Reached, checked: *usize) bool {
-        if (reached) |source| if (source.lookup(a, &session.ref, checked)) return false;
-        saving.* = .of(session, if (reached) |source| source.files() catch &.{} else saving.candidates);
-        return true;
-    }
-
     pub fn lookupNext(saving: *Saving, a: anytype) bool {
         if (saving.next == saving.candidates.len) return false;
         const candidate = &saving.candidates[saving.next];
@@ -205,23 +191,11 @@ pub const Saving = struct {
         return .{ .kind = .agents_md, .name_or_directory = candidate.directory, .content_id = id, .bytes = saving.body.length };
     }
 
-    fn skipUnshown(saving: *Saving, used: usize) bool {
-        if (saving.found != null) {
-            saving.next += 1;
-            return true;
-        }
-        if (used == 0 or saving.body.length <= Candidate.door_bytes -| used) return false;
-        saving.next = @intCast(saving.candidates.len);
-        return true;
-    }
-
-    pub fn saveBounded(saving: *Saving, a: anytype, faults: store_core.Faults, unshown_bytes: ?*usize) !bool {
-        if (unshown_bytes) |bytes| if (saving.skipUnshown(bytes.*)) return true;
+    pub fn saveReload(saving: *Saving, a: anytype, faults: store_core.Faults) !bool {
         const capture = switch (try saving.importNext(a, faults)) {
             .more => return false,
             .done => |result| result orelse return true,
         };
-        if (unshown_bytes) |bytes| bytes.* += @intCast(capture.bytes);
         try capture.append(a, saving.session.?, null);
         return true;
     }

@@ -2253,7 +2253,6 @@ pub const Store = struct {
     pub const AttemptResult = struct {
         evidence: ?@import("../diagnostic.zig").Evidence = null,
         value: ActionValue,
-        agents_md: []const agents_md_domain.Candidate = &.{},
         claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
     };
 
@@ -2275,22 +2274,19 @@ pub const Store = struct {
         const saving: *content_parts.Saving = @ptrCast(@alignCast(lane.scratch(.action)));
         defer lane.releaseScratch();
         var stopped: content_parts.Saving = undefined;
-        var captures: agents_md_domain.Saving = undefined;
         const item: ActionSettleItem = .{ .binding = binding, .code = code, .result = result, .faults = faults };
-        return transition.apply(lane, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped, &captures), faults);
+        return transition.apply(lane, action_domain.SettleAttempt, try self.prepareActionSettlement(item, saving, &stopped), faults);
     }
 
     pub const ActionSettleItem = struct {
-        reached: ?*agents_md_domain.Reached = null,
         binding: ActionAttemptBinding,
         code: ActionResolutionCode,
         result: AttemptResult,
         faults: Faults,
     };
 
-    pub fn prepareActionSettlement(self: *Store, item: ActionSettleItem, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md_domain.Saving) !action_domain.SettleAttempt.Input {
+    pub fn prepareActionSettlement(self: *Store, item: ActionSettleItem, saving: *content_parts.Saving, stopped: *content_parts.Saving) !action_domain.SettleAttempt.Input {
         try item.result.value.save(saving);
-        captures.* = .{ .candidates = item.result.agents_md };
         return .{
             .binding = item.binding,
             .code = item.code,
@@ -2301,7 +2297,6 @@ pub const Store = struct {
             },
             .saving = saving,
             .stopped = stopped,
-            .captures = captures,
             .io = self.io,
             .claimant = item.result.claimant,
         };
@@ -2313,9 +2308,8 @@ pub const Store = struct {
         t: Settle,
         saving: content_parts.Saving,
         stopped: content_parts.Saving,
-        captures: agents_md_domain.Saving,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
-            slot.t = .{ .unshown_bytes = 0, .reached = item.reached, .input = try self.prepareActionSettlement(item, &slot.saving, &slot.stopped, &slot.captures) };
+            slot.t = .{ .input = try self.prepareActionSettlement(item, &slot.saving, &slot.stopped) };
         }
     };
 
