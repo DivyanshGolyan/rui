@@ -984,12 +984,12 @@ pub fn hostStatus(io: std.Io, route: Route, deadline: ?i128) protocol_reply.Host
             break :selected &resolved;
         },
     };
-    if (paths.kind == .mysql) return readHostInfo(io, paths, deadline);
+    if (paths.kind == .mysql) return readHostInfo(io, paths, deadline) catch |err| hostInfoFailure(err);
     return switch (lockState(io, paths)) {
         .free => .unavailable,
         .held => held: {
             const selected = upgradePaths(io, paths);
-            break :held readHostInfo(io, &selected, deadline);
+            break :held readHostInfo(io, &selected, deadline) catch |err| hostInfoFailure(err);
         },
         .failure => .access_failure,
     };
@@ -1507,6 +1507,8 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
         current,
         strict,
         strict_503,
+        mysql_invalid,
+        mysql_foreign,
         body_mismatch,
         malformed_header,
         unavailable,
@@ -1534,7 +1536,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
     const responseWire = struct {
         fn of(mode: Mode) []const u8 {
             return switch (mode) {
-                .current, .unavailable, .activation_current, .activation_legacy, .activation_legacy_shadow => protocol.wire_version,
+                .current, .unavailable, .mysql_invalid, .activation_current, .activation_legacy, .activation_legacy_shadow => protocol.wire_version,
                 else => released_wire,
             };
         }
@@ -1591,7 +1593,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
             var error_buffer: [256]u8 = undefined;
             const body: []const u8 = switch (self.mode) {
                 .activation_400, .activation_bad_rejection, .activation_500, .activation_503, .strict_503 => try std.fmt.bufPrint(&error_buffer, "{{\"version\":\"{s}\",\"type\":\"invocation_error\",\"code\":\"{s}\"}}", .{ response_wire, if (self.mode == .activation_bad_rejection) "SomeOtherFailure" else "WrongWireVersion" }),
-                .activation_bad_body => "{",
+                .mysql_invalid, .activation_bad_body => "{",
                 else => host_body,
             };
             const status: []const u8 = switch (self.mode) {
@@ -1672,6 +1674,13 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                     .compatible => |observed| .{ .current = localHostControl(observed) },
                     .incompatible => |peer| .{ .incompatible = peer.pid },
                 },
+                .mysql_invalid, .mysql_foreign => {
+                    var paths = try resolveClientPaths(io, root);
+                    paths.kind = .mysql;
+                    paths.store_identity.len = 0;
+                    try resolveMysqlIdentity(io, &paths);
+                    return error.TestUnexpectedResult;
+                },
                 .strict, .strict_503 => if (observeHostProcess(io, .{ .selected = root }, null)) |_| return error.TestUnexpectedResult else |err| return err,
                 else => return .{ .current = try observeHostForUpgrade(std.testing.allocator, io, root, null) },
             }
@@ -1706,7 +1715,8 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                 var listener = if (mode == .activation_legacy) try (try std.Io.net.UnixAddress.init(legacy)).listen(io, .{}) else try endpoint.listen(.{});
                 defer if (mode == .activation_legacy) std.Io.Dir.cwd().deleteFile(io, legacy) catch @panic("unable to remove legacy fixture socket");
                 defer listener.deinit(io);
-                var peer: Peer = .{ .listener = &listener, .store = paths.store_identity.slice(), .mode = mode };
+                const requested_store = if (mode == .mysql_invalid or mode == .mysql_foreign) "" else paths.store_identity.slice();
+                var peer: Peer = .{ .listener = &listener, .store = requested_store, .mode = mode };
                 phase.* = .peer_spawn;
                 const thread = try std.Thread.spawn(.{}, Peer.run, .{&peer});
                 var joined = false;
@@ -1724,7 +1734,8 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                     }
                 }
                 switch (mode) {
-                    .strict, .strict_503 => try std.testing.expectError(error.WrongWireVersion, result),
+                    .strict, .strict_503, .mysql_foreign => try std.testing.expectError(error.WrongWireVersion, result),
+                    .mysql_invalid,
                     .body_mismatch,
                     .unavailable,
                     .activation_bad_rejection,
@@ -1910,15 +1921,15 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
     try std.testing.expect(hostStatus(io, .{ .selected = root }, null) == .access_failure);
 }
 
-fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
+fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) !protocol_reply.HostStatus {
     const unknown = paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice());
     const store: ?[]const u8 = if (unknown) null else paths.store_identity.slice();
     const requests: Requests = .{ .io = io };
     const until = hostObservationDeadline(io, deadline);
-    const address = std.Io.net.UnixAddress.init(paths.socket.slice()) catch |err| return hostInfoFailure(err);
+    const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
     const probe: HostProbe = .{ .address = address, .store = store orelse "", .mode = .strict, .until = until };
     var reply_buffer: ReplyBuffer = .{};
-    const result = requests.probeHost(probe, &reply_buffer, connectRequest) catch |err| return hostInfoFailure(err);
+    const result = try requests.probeHost(probe, &reply_buffer, connectRequest);
     return hostInfoStatus(result.current.status, result.current.body, store);
 }
 
@@ -2013,11 +2024,15 @@ test "a host-info reply is ready only on 200 for the Store asked about, or for a
 }
 
 pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
-    switch (hostStatus(io, .{ .bound = paths }, null)) {
+    const status = readHostInfo(io, paths, null) catch |err| switch (err) {
+        error.WrongWireVersion => return error.WrongWireVersion,
+        else => hostInfoFailure(err),
+    };
+    switch (status) {
         .ready => |ready| paths.store_identity = ready.store,
         .fenced => |fence| paths.store_identity = fence.store,
         .unavailable, .owned_unavailable => return error.FileNotFound,
-        .incompatible => return error.WrongWireVersion,
+        .incompatible => return error.InvalidHostInfo,
         .access_failure => return error.AccessDenied,
     }
 }
