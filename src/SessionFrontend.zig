@@ -2024,6 +2024,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     self.reconcileThumbnails(self.wantedThumbnails());
     self.viewer.settle(self.input.images().len);
     self.tiles.settle(self.app_input.composer.tilesDrawn());
+    const empty_chat = self.isDraft() or self.line.empty();
     self.app_input.composer.present(.{
         .caps = caps,
         .images = self.input.images().len,
@@ -2032,7 +2033,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .selected = self.tiles.selected(self.app_input.composer.tilesDrawn()),
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
-        .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
+        .placeholder = if (empty_chat) "What shall we work on?" else "",
         .editor = self.input.editor(),
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.listed()),
     });
@@ -2059,7 +2060,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .caps = caps,
         .thumbnails = .{ .userdata = self, .at = thumbnailAt },
         .diagrams = self.app_hooks.diagrams,
-        .welcome = !unavailable and (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.message() == null,
+        .welcome = !unavailable and empty_chat and self.submission.message() == null,
         .message_note = if (message_note) |note| .{ .key = submitted.message_key.?, .say = note } else null,
         .tail = chrome.activityWidget(),
         .retry = self.composeFacts().view().retry,
@@ -14888,19 +14889,16 @@ test "empty chat composer placeholder follows current no-message facts" {
     try fixture.init();
     defer fixture.deinit();
     fixture.self.line.read = .{ .revision = 1, .end = 0 };
-    fixture.self.line.folder = .{};
-    try fixture.self.line.folder.?.set("/work");
     for ([_]u16{ 46, 140 }) |width| {
         const ctx: vxfw.DrawContext = .{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} };
         _ = try fixture.widget.draw(ctx);
         const shown = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
         try std.testing.expect(std.mem.indexOf(u8, shown, "What shall we work on?") != null);
-        fixture.self.line.folder = null;
+        fixture.self.line.first = .{ .position = 1, .content = .unavailable };
         _ = try fixture.widget.draw(ctx);
         const hidden = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
         try std.testing.expect(std.mem.indexOf(u8, hidden, "What shall we work on?") == null);
-        fixture.self.line.folder = .{};
-        try fixture.self.line.folder.?.set("/work");
+        fixture.self.line.first = null;
     }
     fixture.self.line.read = null;
     _ = try fixture.draw();
