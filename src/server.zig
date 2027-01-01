@@ -2102,7 +2102,8 @@ fn expectWireFields(route: Route, comptime head: []const u8) !void {
         const header = try HeaderReader.parseFields(head ++ fields ++ "\r\n", route);
         try std.testing.expectEqual(route, header.route);
     }
-    inline for (.{ "", foreign, current ++ foreign, foreign ++ current, malformed ++ current }) |fields| {
+    const invalid_transfer = "Transfer-Encoding: chunked\r\n";
+    inline for (.{ "", foreign, current ++ foreign, foreign ++ current, malformed ++ current, foreign ++ invalid_transfer }) |fields| {
         try std.testing.expectError(error.WrongWireVersion, HeaderReader.parseFields(head ++ fields ++ "\r\n", route));
     }
 }
