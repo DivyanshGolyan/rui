@@ -145,7 +145,6 @@ const cores = .{
     .{ "background_list.zig", @import("background_list.zig") },
     .{ "bash_action_text.zig", @import("bash_action_text.zig") },
     .{ "bash_display.zig", @import("bash_display.zig") },
-    .{ "bash_paths.zig", @import("bash_paths.zig") },
     .{ "BashLifecycle.zig", @import("BashLifecycle.zig") },
     .{ "bounded.zig", @import("bounded.zig") },
     .{ "built_in_tool.zig", @import("built_in_tool.zig") },
