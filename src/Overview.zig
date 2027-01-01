@@ -1137,12 +1137,12 @@ fn dropFailedOpen(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
-    try self.attachSession(ctx, self.opened, null);
+    try self.attachSession(ctx, null);
 }
 
 fn openComposer(self: *Self, ctx: *vxfw.EventContext, composer: Composer) !void {
     const binding = switch (composer) {
-        .kept => return self.attachSession(ctx, null, self.prospect.?.creation),
+        .kept => return self.attachSession(ctx, self.prospect.?.creation),
         .fresh => |chosen| chosen,
     };
     const served = servedConnections(self);
@@ -1150,7 +1150,7 @@ fn openComposer(self: *Self, ctx: *vxfw.EventContext, composer: Composer) !void 
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
     const paths = client.resolveClientPaths(self.init.io, self.options.store) catch null;
     const store: ?[]const u8 = if (paths) |*found| found.store_identity.slice() else null;
-    try self.attachSession(ctx, null, try selected.firstCreation(&saved, store, self.options.workspace));
+    try self.attachSession(ctx, try selected.firstCreation(&saved, store, self.options.workspace));
 }
 
 fn servedConnections(raw: *anyopaque) connection_names.NameSet {
@@ -1276,7 +1276,8 @@ fn closeImageStore(self: *Self) void {
     self.images.close(self.init.io);
 }
 
-fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
+fn attachSession(self: *Self, ctx: *vxfw.EventContext, creation: ?SessionFrontend.FirstCreation) !void {
+    const reference: ?view.Reference = if (creation == null) self.opened else null;
     const screen = self.session_screen;
     try screen.lend(self.init.io, self.init.environ_map);
     var opened: [8]std.Io.File = undefined;
@@ -1303,7 +1304,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         .ask_models = askModels,
         .read_started = readStarted,
     };
-    frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
+    frontend.begin(self.init, self.options.store, if (reference) |*ref| ref else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
         frontend.openDraft(draft, if (self.prospect) |retained| retained.input else null);
@@ -12424,6 +12425,7 @@ test "search opens a chat name or exact Activity and preserves a prospective com
         try std.testing.expect(try rig.settle() == null);
         const draft = fixture.frontend();
         try std.testing.expect(draft.isDraft());
+        try std.testing.expectEqualStrings("", draft.session);
         _ = draft.input.append("unsent draft");
         draft.input.editor().setCursor(4);
         {
@@ -12477,6 +12479,7 @@ test "search opens a chat name or exact Activity and preserves a prospective com
         try std.testing.expect(try rig.clickNewSession(width, 30) == null);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(fixture.frontend().isDraft());
+        try std.testing.expectEqualStrings("", fixture.frontend().session);
         try std.testing.expectEqualStrings("unsent draft", fixture.frontend().input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), fixture.frontend().input.composition().cursor);
         try std.testing.expect(overview.prospect == null and !overview.state.prospect_kept);
@@ -12533,7 +12536,7 @@ test "navigation returns to the committed composer or chat on Escape and Search 
         try std.testing.expect(overview.app_session != null);
         const restored = fixture.frontend();
         try std.testing.expectEqual(draft, restored.isDraft());
-        if (!draft) try std.testing.expectEqualStrings(&source, restored.session);
+        try std.testing.expectEqualStrings(if (draft) "" else &source, restored.session);
         try std.testing.expectEqualStrings("unsent draft", restored.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), restored.input.composition().cursor);
     };

@@ -1286,13 +1286,15 @@ test "session_reads the Session line takes archive and other facts from Current 
             const facts = line.?.facts("/home/u").?;
             try std.testing.expectEqualStrings(case.name, line.?.title(null, "k7m2qx"));
             try std.testing.expectEqualStrings("/home/u", facts.home);
-            if (std.mem.eql(u8, case.first, "null")) {
+            const empty = std.mem.eql(u8, case.first, "null");
+            try std.testing.expectEqual(empty, line.?.empty());
+            if (empty) {
                 try std.testing.expectEqualStrings("/w", facts.folder.?);
             } else try std.testing.expect(facts.folder == null);
             try std.testing.expectEqualStrings("gpt\\x01x", facts.model);
             try std.testing.expectEqual(case.left, if (facts.context) |context| context.left() else null);
             try std.testing.expectEqual(!std.mem.eql(u8, case.effort, "null"), facts.effort != null);
-            try std.testing.expectEqual(!std.mem.eql(u8, case.first, "null"), line.?.first != null);
+            try std.testing.expectEqual(!empty, line.?.first != null);
         }
     }
     const hint = plain(session_line.max_line_bytes, session_line.firstLine("  Summarize\tCI\r\nand more"));

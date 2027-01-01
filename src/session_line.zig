@@ -187,7 +187,7 @@ pub const Line = struct {
     }
 
     pub fn empty(self: *const Line) bool {
-        return self.read != null and self.folder != null;
+        return self.read != null and self.first == null;
     }
 
     pub fn archive(self: *const Line) protocol.SessionArchiveState {
@@ -251,11 +251,9 @@ test "a chat's line takes a created route, then each read whole, and says what i
     try model.set("gpt");
     const provider = connection.Name.parse("codex").?;
     const created: Line.Event = .{ .created = .{ .connection = provider, .model = model, .effort = .high } };
-    var folder: Bounded(protocol.max_workspace_bytes) = .{};
-    try folder.set("/w");
     var label: Bounded(protocol.max_label_bytes) = .{};
     try label.set("Fix CI");
-    const empty_read: Line = .{ .read = .{ .revision = 1, .end = 2 }, .folder = folder, .archive_state = .archived };
+    const empty_read: Line = .{ .read = .{ .revision = 1, .end = 2 }, .archive_state = .archived };
     const labelled_read: Line = .{ .read = .{ .revision = 2, .end = 3 }, .label = label, .first = .{ .position = 1, .content = .unavailable } };
     const Case = struct { events: []const Line.Event, moment: ?Moment, empty: bool, labelled: bool, first: bool, model: []const u8, provider: bool, archive: protocol.SessionArchiveState, title: []const u8 };
     const cases = [_]Case{
