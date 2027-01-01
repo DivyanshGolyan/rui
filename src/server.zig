@@ -1714,12 +1714,25 @@ const ReadinessPath = struct {
     bytes: []const u8,
 
     pub fn format(self: ReadinessPath, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (std.mem.findAny(u8, self.bytes, "\r\n") == null) return writer.writeAll(self.bytes);
+        for (self.bytes) |byte| {
+            if (!std.ascii.isGraphical(byte)) break;
+        } else return writer.writeAll(self.bytes);
         try writer.writeAll("file:");
         const path: std.Uri.Component = .{ .raw = self.bytes };
         try path.formatPath(writer);
     }
 };
+
+test "readiness paths keep whitespace and literal percent sequences in one field" {
+    var buffer: [256]u8 = undefined;
+    const fields = try std.fmt.bufPrint(&buffer, "store={f} socket={f}", .{
+        ReadinessPath{ .bytes = "/script/fresh path%20%" },
+        ReadinessPath{ .bytes = "/tmp/socket%20%/rui.sock" },
+    });
+    try std.testing.expectEqualStrings("store=file:/script/fresh%20path%2520%25 socket=/tmp/socket%20%/rui.sock", fields);
+    const encoded = try std.fmt.bufPrint(&buffer, "{f}", .{ReadinessPath{ .bytes = "/a\tb\r\n\u{a0}%" }});
+    try std.testing.expectEqualStrings("file:/a%09b%0D%0A%C2%A0%25", encoded);
+}
 
 noinline fn writeReadiness(
     paths: *const platform.Paths,
