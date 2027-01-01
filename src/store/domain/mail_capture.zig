@@ -123,7 +123,7 @@ pub const Prepare = struct {
             if (!payload.wakes) return .{ .done = {} };
             if (payload.answer) |answer| {
                 p.text = .{ .length = answer.length, .digest = answer.digest, .private = false };
-                content.lookupAnyLane(r, &p.text.?);
+                content.lookupRetained(r, &p.text.?, payload.content_id.?);
                 return .{ .round = .lookup };
             }
         }

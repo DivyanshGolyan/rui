@@ -2018,6 +2018,35 @@ fn peerReceipt(drop: MailDrop) !void {
     try expectUndelivered(&db, 0);
 }
 
+test "store.mysql cross home result checks the child's retained answer even when another lane has identical text" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const parent = try testing.configureTestSessionHomedOn(&db, 0, 2, "parent");
+    const child = try testing.configureTestSessionHomedOn(&db, 1, 2, "child");
+    const other = try testing.configureTestSessionHomedOn(&db, 0, 2, "other");
+    const text = "answer /demo";
+    const digest: testing.Blob = .{ .bytes = &content_string.digest(text) };
+    try testing.attach(&db, parent.slice(), child.slice());
+    try testing.answerTestTurn(&db, &tmp, child.slice(), "answer-task", &.{.{ .encoded = text, .decoded = text }});
+    const answer = try count(&db, "SELECT outcome_content_id FROM turn WHERE session_ref=?1", .{child.slice()});
+    try testing.submitTestMessage(&db, &tmp, "other-input", "other-key", other.slice(), text);
+    try std.testing.expectEqual(2, try count(&db, "SELECT count(*) FROM content WHERE digest=?1 AND private=0", .{digest}));
+    const change = "UPDATE content SET head=?2 WHERE content_id=?1";
+    try testing.handDelete(&db, change, .{ answer, testing.Blob{ .bytes = "broken /demo" } });
+    try testing.drainPeerMail(&db);
+    try std.testing.expect(!db.isFenced());
+    try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM session_mail WHERE target_ref=?1 AND kind='ending' AND delivered IS NULL", .{parent.slice()}));
+    try testing.handDelete(&db, change, .{ answer, testing.Blob{ .bytes = text } });
+    try testing.drainPeerMail(&db);
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+    try expectUndelivered(&db, 0);
+}
+
 test "store.mysql cross home child result wakes its parent while another home is parked" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]u8{ 1, 0 }) |source| {
