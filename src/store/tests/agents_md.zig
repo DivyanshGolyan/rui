@@ -116,7 +116,7 @@ test "agents md a capture made after a request starts waits for the next request
     }.run);
 }
 
-test "agents md files read beside a skill that failed are saved only where the Message cannot be refused" {
+test "agents md files are not saved on failed skill submission or a child reply" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -139,8 +139,8 @@ test "agents md files read beside a skill that failed are saved only where the M
             try store_testing.submitTestMessage(&storage, &tmp, "agents-failed-task", "agents-failed-task", child.slice(), "answer");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try store_testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"use /demo\"}]}"}, "use /demo");
-            try std.testing.expect(try store_testing.deliverChildEndingBound(&storage, model.turn_id, &failed, .{}));
-            try std.testing.expectEqual(@as(u64, 1), try captures(&storage, parent.slice()));
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
+            try std.testing.expectEqual(@as(u64, 0), try captures(&storage, parent.slice()));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture s JOIN admission m ON m.admission_id=s.admission_id WHERE m.session_ref=?1", .{parent.slice()}));
         }
     }.run);

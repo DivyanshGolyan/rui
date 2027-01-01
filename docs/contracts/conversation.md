@@ -63,6 +63,7 @@ This boundary does not define when action permission policy changes take effect;
 Normal defaults load `skill` even with no skills.
 There is no `--skill` option or `/skill` command; there is no active-skill state, body pinning, retention exception, reinjection or baseline rewriting.
 Catalog suggestions are never a frontend filesystem reader or persistent active-skill registry.
+Child answers and failure reports are text. Names such as `/demo` in a result do not load a skill from the parent’s catalog.
 
 ## AGENTS.md
 

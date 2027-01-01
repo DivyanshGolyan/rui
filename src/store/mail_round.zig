@@ -135,7 +135,7 @@ pub const Hop = struct {
                 hook.peer = .{ .served = hook.served, .captured = bound };
                 hop.begin(.receive, .{ .keys = pair.key[0..1], .hook = hook, .scratch = pair.scratch });
             },
-            .held => |target| hop.begin(.drain, .{ .target = target, .captured = bound }),
+            .held => |target| hop.begin(.drain, target),
         }
         return true;
     }

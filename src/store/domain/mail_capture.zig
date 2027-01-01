@@ -45,7 +45,7 @@ pub const Input = struct {
     offset: usize = 0,
     window: *Window,
     hash: @TypeOf(strings.hasher()) = strings.hasher(),
-    scanner: @import("../../skill_reference.zig").References = .{},
+    scanner: ?@import("../../skill_reference.zig").References = null,
     selection: catalog.Selection = undefined,
     captured: ?skills.MessageCapture = null,
 
@@ -89,6 +89,7 @@ pub const Prepare = struct {
                     switch (item.kind) {
                         .message => {
                             const req = try message(arena, item);
+                            if (p.files != null) p.scanner = .{};
                             p.text = .{ .length = req.length, .digest = req.digest, .private = false };
                             content.lookupRetained(r, &p.text.?, req.content_id);
                             return .{ .round = .lookup };
@@ -120,7 +121,7 @@ pub const Prepare = struct {
                 return .{ .round = .lookup };
             }
         }
-        if (p.files != null and at != .text) {
+        if (p.scanner != null and at != .text) {
             if (at == .latest and !p.reading.found.get()) return .{ .done = {} };
             switch (try p.reading.step(r, switch (at) {
                 .latest => .latest,
@@ -135,7 +136,7 @@ pub const Prepare = struct {
             if (at == .text) {
                 const size = @min(p.window.len, text.length - p.offset);
                 p.hash.update(p.window[0..size]);
-                if (p.files != null) for (p.window[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
+                if (p.scanner) |*scanner| for (p.window[0..size]) |byte| if (scanner.feed(byte)) |name| {
                     _ = try p.selection.visit(name);
                 };
                 p.offset += size;
@@ -146,9 +147,10 @@ pub const Prepare = struct {
             }
             if (!std.mem.eql(u8, &p.hash.finalResult(), &text.digest)) return error.CorruptStore;
         };
-        const files = p.files orelse return .{ .done = {} };
-        if (p.scanner.finish()) |name| _ = try p.selection.visit(name);
-        p.captured = try files(arena, p.io, p.selection.selected.items);
+        if (p.scanner) |*scanner| {
+            if (scanner.finish()) |name| _ = try p.selection.visit(name);
+            p.captured = try p.files.?(arena, p.io, p.selection.selected.items);
+        }
         return .{ .done = {} };
     }
 };

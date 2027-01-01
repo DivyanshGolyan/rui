@@ -1431,7 +1431,6 @@ pub fn endingPayload(row: *const OutcomeFacts) !Ending {
 
 const ResultAdmission = struct {
     message: content_domain.Import = undefined,
-    skills: skills_domain.SavingBound = .{},
 
     fn prepare(self: *ResultAdmission, r: anytype, payload: *const Ending) void {
         if (payload.answer) |answer| {
@@ -1443,11 +1442,11 @@ const ResultAdmission = struct {
         }
     }
 
-    fn admit(t: *ResultAdmission, r: anytype, payload: *const Ending, parent: *const target_session.Row, sender: []const u8, key: []const u8, captured: ?*const skills_domain.MessageCapture) !void {
+    fn admit(t: *ResultAdmission, r: anytype, payload: *const Ending, parent: *const target_session.Row, sender: []const u8, key: []const u8) !void {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
         const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
-        t.skills = try admitAgentMessage(r, sender, &parent.session, key, content_id, &digest, captured, t.message.sized());
+        _ = try admitFromSession(r, &parent.session, .{ .sender = sender, .key = key, .skills = skillTotals(null) }, content_id, &digest, null, &.{ .accepted = true }, t.message.sized());
     }
 };
 
@@ -1483,9 +1482,8 @@ pub const ReceiveResult = struct {
     admission: ResultAdmission = .{},
     key_buf: [idempotency_key.max_bytes]u8 = undefined,
     key: []const u8 = undefined,
-    admitting: bool = false,
 
-    pub fn stage(self: *ReceiveResult, r: anytype, address: *const protocol.Address, kind: protocol.Kind, handle: content_domain.Field.Present, ran: ?transport.Stage, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+    pub fn stage(self: *ReceiveResult, r: anytype, address: *const protocol.Address, kind: protocol.Kind, handle: content_domain.Field.Present, ran: ?transport.Stage) !transport.Stage {
         const meta = handle.metadata;
         if (!meta.private or meta.form != 0 or meta.byte_length == 0 or meta.byte_length > self.bytes.len) return error.CorruptStore;
         const bytes = self.bytes[0..meta.byte_length];
@@ -1512,43 +1510,36 @@ pub const ReceiveResult = struct {
             }
             return .effects;
         }
-        if (self.admitting) {
-            if (!try self.admission.skills.save(r, r.faults())) return .effects;
-        } else {
-            const parent = if (self.receiver) |*row| row else return error.CorruptStore;
-            const wakes = self.payload.wakes and kind != .event;
-            if (wakes and self.payload.answer != null and self.admission.message.found == null) {
-                self.payload = .{ .wakes = true };
-                try self.payload.text.set(unavailable_answer_text);
-                self.admission.prepare(r, &self.payload);
-                return .effects;
-            }
-            if (wakes and (self.blocked_by.earlier or (parent.archive_state == .archiving and self.blocked_by.claimed))) {
-                r.write(retain_result, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id, .turn = self.saved.turn, .id = address.id, .kind = kind, .content = handle.content_id, .since = self.saved.since });
-                r.obligationsChanged(parent.session);
-                return .done;
-            }
-            if (wakes) switch (reachTarget(&target.ref, self.key, parent)) {
-                .refuse => |code| return switch (code) {
-                    .session_archiving, .session_importing => .blocked,
-                    .invalid_session_reference, .unknown_session => error.CorruptStore,
-                },
-                .restore_and_admit => archive_membership.restore(r, parent.session),
-                .admit => {},
-            };
-            const origin = &self.saved.origin.ref;
-            if (kind == .input) {
-                if (!self.input.positioned) return error.CorruptStore;
-            } else {
-                const position = try (try r.positions(parent.session)).take(1);
-                try @import("mail_activity.zig").positionMail(r, &target.ref, position, .ending, origin, self.saved.turn, handle.content_id);
-            }
-            if (wakes) {
-                try self.admission.admit(r, &self.payload, parent, origin, self.key, captured);
-                self.admitting = true;
-            }
+        const parent = if (self.receiver) |*row| row else return error.CorruptStore;
+        const wakes = self.payload.wakes and kind != .event;
+        if (wakes and self.payload.answer != null and self.admission.message.found == null) {
+            self.payload = .{ .wakes = true };
+            try self.payload.text.set(unavailable_answer_text);
+            self.admission.prepare(r, &self.payload);
+            return .effects;
         }
-        return if (self.admission.skills.lookupNext(r)) .effects else .done;
+        if (wakes and (self.blocked_by.earlier or (parent.archive_state == .archiving and self.blocked_by.claimed))) {
+            r.write(retain_result, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id, .turn = self.saved.turn, .id = address.id, .kind = kind, .content = handle.content_id, .since = self.saved.since });
+            r.obligationsChanged(parent.session);
+            return .done;
+        }
+        if (wakes) switch (reachTarget(&target.ref, self.key, parent)) {
+            .refuse => |code| return switch (code) {
+                .session_archiving, .session_importing => .blocked,
+                .invalid_session_reference, .unknown_session => error.CorruptStore,
+            },
+            .restore_and_admit => archive_membership.restore(r, parent.session),
+            .admit => {},
+        };
+        const origin = &self.saved.origin.ref;
+        if (kind == .input) {
+            if (!self.input.positioned) return error.CorruptStore;
+        } else {
+            const position = try (try r.positions(parent.session)).take(1);
+            try @import("mail_activity.zig").positionMail(r, &target.ref, position, .ending, origin, self.saved.turn, handle.content_id);
+        }
+        if (wakes) try self.admission.admit(r, &self.payload, parent, origin, self.key);
+        return .done;
     }
 };
 

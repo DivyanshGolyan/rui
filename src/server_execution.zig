@@ -5661,7 +5661,7 @@ fn configureSkillTarget(storage: *store_module.Store, tmp: *std.testing.TmpDir) 
     return (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
 }
 
-test "Host mail binds the named skill without discovering project instructions" {
+test "Host mail delivers a child answer as text without binding the parent's skill" {
     const testing = store_module.testing;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5675,8 +5675,7 @@ test "Host mail binds the named skill without discovering project instructions" 
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "return", &.{.{ .encoded = "reply /demo", .decoded = "reply /demo" }});
     try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-    const expected: u64 = @intFromBool(@import("build_options").bundled_tools);
-    try std.testing.expectEqual(expected, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
 }
 

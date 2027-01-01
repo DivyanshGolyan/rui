@@ -53,7 +53,7 @@ pub const Hook = struct {
                 self.result.* = .{};
             }
             if (first.value != .retained) return error.CorruptStore;
-            return self.result.stage(r, &first.address, first.kind, first.value.retained, ran, self.captured);
+            return self.result.stage(r, &first.address, first.kind, first.value.retained, ran);
         }
         if (first.kind == .stop) {
             if (batch.items().len != 1) return error.TooManyLookupKeys;
@@ -198,7 +198,7 @@ pub const Drain = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .head;
-    pub const Input = struct { target: protocol.Birth, captured: ?*const @import("skills.zig").MessageCapture = null };
+    pub const Input = protocol.Birth;
     pub const Result = enum { empty, blocked, admitted };
     pub const Ordinary = error{};
     pub const Guards = error{SetCountMiss};
@@ -210,11 +210,11 @@ pub const Drain = struct {
     result: *commands.ReceiveResult = undefined,
 
     pub fn owner(self: *const Drain) transition.Owner {
-        return transition.ownerOf(&self.input.target.ref);
+        return transition.ownerOf(&self.input.ref);
     }
 
     pub fn step(self: *Drain, r: *transition.Round(Drain), ran: ?rounds.At) !transition.Next(Drain) {
-        const target = &self.input.target;
+        const target = &self.input;
         const at = ran orelse {
             r.read(held_head, .{ .target = &target.ref, .birth = target.id }, &self.row);
             return .{ .round = .head };
@@ -234,7 +234,7 @@ pub const Drain = struct {
             .payload => .payload,
             .effects => .effects,
         };
-        switch (try self.result.stage(r, &self.address, row.kind, value.present, prior, self.input.captured)) {
+        switch (try self.result.stage(r, &self.address, row.kind, value.present, prior)) {
             .metadata => unreachable,
             .payload => return .{ .round = .payload },
             .effects => return .{ .round = .effects },
