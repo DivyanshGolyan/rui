@@ -24,6 +24,7 @@ from case_deadline import kill_group
 import model_fixture as fixture
 import host_process
 import os_semantics
+import settings_fixture
 from host_serve_dialect import HostServeDialect, help_text
 from host_process import canonical_fixture_root, dispose_all, start_ready_process, stop_process, wait_for, wait_for_execution_release
 
@@ -141,32 +142,72 @@ def plain_start(binary, store, seed, root):
     print(f"Killed the plain host start process group after the previous Host stopped; log {log}", flush=True)
 
 
-def assert_running_upgrade(dialect, binary, store, seed, ready, previous, version, output):
+def read_host_status(binary, store, timeout=5):
+    return subprocess.run([binary, "host", "status", "--store", store],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def assert_peer_status(result, wire, store, host):
+    status = json.loads(result.stdout)
+    assert status["version"] == wire and status["type"] == "host_status", result
+    if wire == host["version"]:
+        assert result.returncode == 0 and status["status"] == "ready", result
+        assert status["instance"] == host["instance"] and status["store"] == str(store), result
+    else:
+        assert result.returncode == 6 and status["status"] == "incompatible", result
+
+
+def assert_mutation_refused(dialect, store, session, wire):
+    assert wire != host_process.WIRE_VERSION
+    command = {"version": wire, "kind": "configure", "store": str(store), "key": "wrong-wire",
+               "session": session, "configuration": {"label": "wrong wire"}}
+    reply = settings_fixture.post(str(host_process.store_endpoint(store)), "configure", command, expected_status=400)
+    assert reply == {"version": host_process.WIRE_VERSION, "type": "invocation_error", "code": "WrongWireVersion"}, reply
+    assert dialect.observe(store, command["key"]) == {"status": "absent"}
+
+
+def assert_tool_history(report, saved, fresh):
+    revision, = report["full"]["session_revisions"]
+    assert revision["command_key"] == "upgrade-configure", revision
+    assert revision["tools"] == revision["loaded_tools"] == saved, revision
+    assert report["session"]["tools"] == report["session"]["loaded_tools"] == fresh, report["session"]
+    offers = [operation["offered_tools"] for operation in report["full"]["model_operations"]]
+    assert offers == [saved, fresh], offers
+
+
+def assert_running_upgrade(dialect, binary, store, seed, previous, version, output, *, reused=None):
     state, shown = dialect.host_status(binary, store, 5)
     assert state == "ready", shown
     current = json.loads(shown)
     assert current["store"] == previous["store"] == str(store), shown
-    assert current["instance"] != previous["instance"], "installer left the old Host running"
     assert int(current["active_capacity"]) >= 1, (previous, current)
     assert current["paused"] == previous["paused"], (previous, current)
     assert current["capabilities"]["bash"] == previous["capabilities"]["bash"], (previous, current)
-    served = {entry["name"]: entry["route"] for entry in current["capabilities"]["connections"]}
-    before = previous["capabilities"]["providers"]
+    served = host_process.connection_routes(current["capabilities"])
+    prior = previous["capabilities"]
+    before = prior["providers"] if "providers" in prior else host_process.connection_routes(prior)
     for name in set(before) | set(served):
         assert served.get(name, "unserved") == before.get(name, "unserved"), (previous, current)
     with os_semantics.unix_stream() as connection:
         connection.settimeout(5)
         connection.connect(str(host_process.store_endpoint(store)))
         pid = os_semantics.socket_peer_pid(connection)
-    assert pid != seed.pid, "installer kept the previous-release process"
     executable = os_semantics.process_executable(pid)
-    assert executable == binary.resolve(), (executable, binary.resolve())
     assert release_version(binary) == version, "installer did not select the candidate version"
+    if reused is not None:
+        assert output is None and current["version"] == previous["version"] == host_process.WIRE_VERSION
+        assert current["instance"] == previous["instance"] and seed.poll() is None, shown
+        assert pid == seed.pid and executable == reused, (pid, executable, reused)
+        return current
+    assert current["instance"] != previous["instance"], "installer left the old Host running"
+    assert pid != seed.pid, "installer kept the previous-release process"
+    assert executable == binary.resolve(), (executable, binary.resolve())
     assert release_version(executable) == version, "serving Host is not the candidate version"
     if output is not None:
         assert f"{store}: restarted on {version}" in output, output
     wait_for(lambda: seed.poll() is not None, "previous-release Host retirement", timeout=10)
     print(f"Running Host upgraded to {version}, instance {previous['instance']} → {current['instance']}", flush=True)
+    return current
 
 
 def supported_range(checkout):
@@ -218,8 +259,8 @@ class Dialect(HostServeDialect):
             "pinned release, and update Dialect.NEWEST.")
 
     def host_status(self, binary, store, timeout):
-        status = subprocess.run([binary, "host", "status", "--store", store],
-                                capture_output=True, text=True, check=True, timeout=timeout)
+        status = read_host_status(binary, store, timeout)
+        status.check_returncode()
         if self.resource_first:
             return json.loads(status.stdout)["status"], status.stdout
         for state in ("ready", "unavailable"):
@@ -357,7 +398,7 @@ def main():
     parser.add_argument("--running-host", action="store_true",
                         help="previous is an unpacked release; leave its Host running during release/install.sh")
     parser.add_argument("--plain-start", action="store_true",
-                        help="with --running-host: install without the installer's restart, then start the candidate with rui host start in a process group that is killed when the previous Host stops")
+                        help="with --running-host, install without a restart and check that host start reuses a compatible Host or replaces an incompatible one")
     parser.add_argument("--candidate-release", type=pathlib.Path,
                         help="install this release executable instead of building the candidate")
     parser.add_argument("--previous-source-build", type=pathlib.Path,
@@ -443,7 +484,7 @@ def main():
             host_released = False
             seed, ready = start_ready_process(
                 dialect.host_arguments(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
-                                       retry_waits=not args.running_host),
+                                       restartable=args.running_host),
                 required_fields={"execution": "enabled"}, isolate_settings=False,
             )
             session = dialect.configure(root, store, "upgrade-configure", "upgrade/session", "gpt-6-sol")
@@ -465,6 +506,7 @@ def main():
                 state, shown = dialect.host_status(previous_artifact, store, 5)
                 assert state == "ready" and seed.poll() is None, shown
                 previous_status = json.loads(shown)
+                assert_peer_status(read_host_status(publisher, store), host_process.WIRE_VERSION, store, previous_status)
                 print(f"Leaving previous release {release_version(previous_artifact)} running: {shown}", flush=True)
                 binary, installer_output = install_candidate_release(
                     candidate, publisher, root, restart=not args.plain_start)
@@ -496,7 +538,12 @@ def main():
             fixture.RUI = binary
             dialect = candidate_cli = Dialect(binary, newest=True)
             phase = "startup"
-            if args.running_host and args.plain_start:
+            reuse = args.plain_start and previous_status["version"] == host_process.WIRE_VERSION
+            if reuse:
+                started = subprocess.run([binary, "host", "start", "--store", store],
+                                         capture_output=True, text=True, timeout=20)
+                assert_peer_status(started, host_process.WIRE_VERSION, store, previous_status)
+            elif args.plain_start:
                 plain_start(binary, store, seed, root)
                 def candidate_ready():
                     try:
@@ -505,12 +552,20 @@ def main():
                         return False
                 wait_for(candidate_ready,
                          "candidate Host to serve the Store after the plain start", timeout=30, interval=0.1)
-                assert_running_upgrade(dialect, binary, store, seed, ready, previous_status,
-                                       release_version(publisher), None)
-                commands = ()
-            elif args.running_host:
-                assert_running_upgrade(dialect, binary, store, seed, ready, previous_status,
-                                       release_version(publisher), installer_output)
+            if args.running_host:
+                current = assert_running_upgrade(dialect, binary, store, seed, previous_status,
+                                                 release_version(publisher), None if args.plain_start else installer_output,
+                                                 reused=previous_artifact if reuse else None)
+                assert current["version"] == host_process.WIRE_VERSION, current
+                previous_socket = pathlib.Path(ready["socket"])
+                if previous_socket.resolve() == host_process.store_endpoint(store).resolve():
+                    assert_peer_status(read_host_status(previous_artifact, store), previous_status["version"], store, current)
+                else:
+                    assert not os.path.lexists(previous_socket), previous_socket
+                    state, shown = previous_cli.host_status(previous_artifact, store, 5)
+                    assert state == "owned_unavailable", shown
+                if previous_status["version"] != current["version"]:
+                    assert_mutation_refused(dialect, store, session, previous_status["version"])
                 commands = ()
             else:
                 commands = ((("host", "start"),) if supported
@@ -574,6 +629,8 @@ def main():
                     store, "fresh-upgrade-message", session, time.monotonic() + 15)
                 assert observed["result"]["status"] == "completed" and answer == fresh, observed
                 assert len(endpoint.requests) == 2, "new work did not use the retained provider exactly once"
+                report = fixture.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+                assert_tool_history(report, before["tools"], after["tools"])
                 assert dialect.read_result(store, "upgrade-message") == expected, "new work changed the saved answer"
                 print("Running-release semantics passed: providers, active capacity, Bash, pause and fresh work at the retained endpoint", flush=True)
         finally:
@@ -604,7 +661,9 @@ def main():
         raise
     else:
         shutil.rmtree(directory)
-        print(("Running-release plain start passed: candidate host start survived its old Host's process group; candidate Host version/new instance; "
+        print(("Running-release plain start passed: installed CLI reused the compatible Host and instance; "
+               if reuse else
+               "Running-release plain start passed: candidate host start survived its old Host's process group; candidate Host version/new instance; "
                if args.running_host and args.plain_start else
                "Running-release install passed: installer exited 0 and named the restart; candidate Host version/new instance; "
                if args.running_host else
