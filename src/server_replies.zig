@@ -138,12 +138,10 @@ pub const Client = struct {
     configuration: *const wire_request.ConfigureCommand = undefined,
     preset: ?*store_module.PresetDecision = null,
     reload: ?*store_module.CapturedSkill = null,
-    preparation: skill_owner.MessagePreparation,
 
     pub fn init(replies: *Replies, wake: store_module.ClientRequest.Wake) Client {
         return .{
             .request = .{ .store = replies.store, .wake = wake, .memory = .init(replies.allocator) },
-            .preparation = .init(replies.allocator),
         };
     }
 
@@ -152,7 +150,6 @@ pub const Client = struct {
         if (client.capture) |capture| capture.deinit();
         if (client.report) |state| state.capture.deinit();
         client.inheritance.deinit(client.request.memory.child_allocator);
-        client.preparation.deinit();
         client.request.deinit();
     }
 
@@ -277,7 +274,7 @@ pub const Client = struct {
             },
             .message => |*command| {
                 if (result != .message) {
-                    const input = try client.preparation.advance(request, replies.allocator, replies.io, replies.bash_home, command, prepared.parts, result) orelse return;
+                    const input = try skill_owner.messageStep(request, replies.allocator, replies.io, replies.bash_home, command, prepared.parts, result) orelse return;
                     return client.saveMessage(replies, command, prepared, input);
                 }
                 _ = try replies.answerMutation(reply, prepared.drop, .message, command.session.slice(), result.message);
@@ -2499,7 +2496,7 @@ fn orderedMessage(case: *const store_module.testing.Case) !void {
         const created, const answer = try testing_parts.mutation(&replies, &create, null, .{ .message = .{ .bytes = text.len, .digest = digest, .creates_session = true } });
         try std.testing.expect(answer.result == .accepted);
         try std.testing.expectEqual(replayed, answer.replayed);
-        try std.testing.expectEqual(expected, try store_module.testing.queryU64(&storage, captures, .{created.slice()}));
+        try std.testing.expectEqual(0, try store_module.testing.queryU64(&storage, captures, .{created.slice()}));
     }
     try tmp.dir.deleteFile(std.testing.io, file);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "edited" });
@@ -2509,7 +2506,7 @@ fn orderedMessage(case: *const store_module.testing.Case) !void {
     try std.testing.expect(replay.replayed);
     try std.testing.expectEqual(accepted.result.accepted.message.admission, replay.result.accepted.message.admission);
     try std.testing.expectEqual(expected, try store_module.testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{session.slice()}));
-    try std.testing.expectEqual(expected, try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+    try std.testing.expectEqual(0, try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
     var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
     try reload.key.set("parts-host-reload");
     for ([_]bool{ false, true }) |replayed| {
@@ -2520,7 +2517,7 @@ fn orderedMessage(case: *const store_module.testing.Case) !void {
             continue;
         }
         try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, answer.result.accepted.configure.skills.?);
-        try std.testing.expectEqual(@as(u64, 2), try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
+        try std.testing.expectEqual(0, try store_module.testing.queryU64(&storage, captures, .{session.slice()}));
     }
     try std.testing.expectEqual(bundled, Probe.accessed);
 }

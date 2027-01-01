@@ -328,7 +328,7 @@ const Idle = struct {
     fn open(idle: *Idle, storage: *Store) !void {
         idle.unit = .{ .lane = idle.lane };
         idle.unit.attach(idle.wake.sender());
-        idle.loop.init(storage, idle.lane, .{}, Independent.files);
+        idle.loop.init(storage, idle.lane, .{}, null);
         errdefer idle.close();
         try idle.settle();
     }
@@ -1193,11 +1193,11 @@ const NamedSkills = struct {
         .instruction = "Available skills: demo at /skills/demo/SKILL.md",
     } };
 
-    fn fail(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+    fn fail(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
         return error.OutOfMemory;
     }
 
-    fn capture(arena: std.mem.Allocator, _: std.Io, named: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+    fn capture(arena: std.mem.Allocator, _: std.Io, named: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
         if (named.len == 0) return null;
         const skills = try arena.alloc(skills_domain.BoundSkill, named.len);
         for (skills, named) |*skill, entry| skill.* = .{ .name = entry.name, .bytes = entry.name };
@@ -1222,8 +1222,8 @@ fn answerBindings(case: *testing.Case, cross: bool, text: []const u8, named: u64
     const child = try testing.configureTestSessionHomedOn(&storage, if (cross and width > 1) 1 else 0, width, "child");
     try testing.attach(&storage, parent.slice(), child.slice());
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = text, .decoded = text }});
-    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, .{ .directories = Independent.directories, .capture = NamedSkills.fail }, .{}));
-    try testing.deliverMailReading(&storage, .{ .directories = Independent.directories, .capture = NamedSkills.capture }, .{});
+    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, NamedSkills.fail, .{}));
+    try testing.deliverMailReading(&storage, NamedSkills.capture, .{});
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest(text) } }));
     try std.testing.expectEqual(named, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
 }
@@ -1676,17 +1676,6 @@ const MailDrop = @TypeOf(@as(@import("../engine/Mysql.zig").State, undefined).te
 const commit_losses = [_]MailDrop{ .before_commit, .after_commit };
 
 const Independent = struct {
-    const files: @import("../domain/mail_capture.zig").Files = .{ .directories = directories, .capture = capture };
-
-    fn directories(_: std.mem.Allocator, _: std.Io, _: []const u8) ![]const []const u8 {
-        return &.{};
-    }
-
-    fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, unseen: []const []const u8) !?skills_domain.MessageCapture {
-        try std.testing.expectEqual(0, unseen.len);
-        return null;
-    }
-
     const Unit = @import("../lane_unit.zig").Unit;
     units: [2]Unit = undefined,
     loops: [2]mail_round.MailLoop = undefined,
@@ -1698,7 +1687,7 @@ const Independent = struct {
             unit.attach(wake.sender());
         }
         for (&self.loops, db.lanes()) |*loop, *lane| {
-            loop.init(db, lane, .{}, files);
+            loop.init(db, lane, .{}, null);
         }
     }
 
@@ -1896,9 +1885,9 @@ pub fn drainPeerWithReceiver(receiver: *Independent.Unit, wake: @import("../../D
     var other: Independent.Unit = .{ .lane = &db.lanes()[1 - receiver.lane.index] };
     other.attach(wake);
     var sender_loop: mail_round.MailLoop = undefined;
-    sender_loop.init(db, other.lane, .{}, Independent.files);
+    sender_loop.init(db, other.lane, .{}, null);
     var receiver_loop: mail_round.MailLoop = undefined;
-    receiver_loop.init(db, receiver.lane, .{}, Independent.files);
+    receiver_loop.init(db, receiver.lane, .{}, null);
     defer {
         other.stop();
         std.debug.assert(sender_loop.drain());
@@ -2109,7 +2098,7 @@ test "store.mysql cross home relay reaches its leaf once after losing receipt no
 test "store.mysql cross home guarded peer delivery refuses a replaced birth or failed capture" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     const Failure = struct {
-        fn bind(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+        fn bind(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
             return .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = "capture unavailable" } } };
         }
     };
@@ -2128,7 +2117,7 @@ test "store.mysql cross home guarded peer delivery refuses a replaced birth or f
         homes.attach(&db);
         {
             defer homes.detach();
-            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files.?.capture = Failure.bind;
+            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files = Failure.bind;
             while (try homes.sweep()) {}
         }
         try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{two.slice()}));

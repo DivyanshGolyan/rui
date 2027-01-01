@@ -6,7 +6,6 @@ const commands = @import("command.zig");
 const codec = @import("frozen_creation.zig");
 const content = @import("content.zig");
 const skills = @import("skills.zig");
-const agents = @import("agents_md.zig");
 const catalog = @import("../../skills.zig");
 const protocol = @import("../session_mail.zig");
 const strings = @import("../../content_string.zig");
@@ -32,10 +31,7 @@ pub fn result(arena: std.mem.Allocator, handle: content.Field.Present, bytes: []
     return commands.endingPayload(&frame.facts);
 }
 
-pub const Files = ?struct {
-    directories: *const fn (std.mem.Allocator, std.Io, []const u8) anyerror![]const []const u8,
-    capture: *const fn (std.mem.Allocator, std.Io, []const catalog.Entry, []const []const u8) anyerror!?skills.MessageCapture,
-};
+pub const Files = ?*const fn (std.mem.Allocator, std.Io, []const catalog.Entry) anyerror!?skills.MessageCapture;
 
 pub const Input = struct {
     io: std.Io,
@@ -51,9 +47,6 @@ pub const Input = struct {
     hash: @TypeOf(strings.hasher()) = strings.hasher(),
     scanner: @import("../../skill_reference.zig").References = .{},
     selection: catalog.Selection = undefined,
-    dirs: []const []const u8 = &.{},
-    unseen: std.ArrayList([]const u8) = .empty,
-    shown: agents.captured.Result = null,
     captured: ?skills.MessageCapture = null,
 
     pub fn start(self: *Input, session: []const u8) void {
@@ -68,7 +61,7 @@ pub const Input = struct {
 
 pub const Prepare = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .head = .{.always}, .payload = .{.raw}, .lookup = .{.branch}, .latest = .{.branch}, .window = .{.raw}, .text = .{.raw}, .directory = .{.paged} });
+    pub const rounds = transition.rounds(.{ .head = .{.always}, .payload = .{.raw}, .lookup = .{.branch}, .latest = .{.branch}, .window = .{.raw}, .text = .{.raw} });
     pub const round_budget = 1;
     pub const begin: ?rounds.At = null;
     pub const commit: transition.Commit = .none;
@@ -127,7 +120,7 @@ pub const Prepare = struct {
                 return .{ .round = .lookup };
             }
         }
-        if (p.files != null and at != .text and at != .directory) {
+        if (p.files != null and at != .text) {
             if (at == .latest and !p.reading.found.get()) return .{ .done = {} };
             switch (try p.reading.step(r, switch (at) {
                 .latest => .latest,
@@ -138,34 +131,24 @@ pub const Prepare = struct {
                 .read => |found| p.selection = .{ .allocator = arena, .found = found },
             }
         }
-        if (at != .directory) {
-            if (p.text) |text| if (text.found) |saved| {
-                if (at == .text) {
-                    const size = @min(p.window.len, text.length - p.offset);
-                    p.hash.update(p.window[0..size]);
-                    if (p.files != null) for (p.window[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
-                        _ = try p.selection.visit(name);
-                    };
-                    p.offset += size;
-                }
-                if (p.offset < text.length) {
-                    try r.readRaw(saved.content_id.get(), p.offset, p.window[0..@min(p.window.len, text.length - p.offset)]);
-                    return .{ .round = .text };
-                }
-                if (!std.mem.eql(u8, &p.hash.finalResult(), &text.digest)) return error.CorruptStore;
-            };
-            const files = p.files orelse return .{ .done = {} };
-            if (p.scanner.finish()) |name| _ = try p.selection.visit(name);
-            p.dirs = try files.directories(arena, p.io, p.reading.workspacePath());
-        } else {
-            if (p.shown == null) try p.unseen.append(arena, p.dirs[0]);
-            p.dirs = p.dirs[1..];
-        }
-        if (p.dirs.len != 0) {
-            r.read(agents.captured, .{ .session = p.reading.session, .directory_digest = agents.directoryDigest(p.dirs[0]) }, &p.shown);
-            return .{ .round = .directory };
-        }
-        p.captured = try p.files.?.capture(arena, p.io, p.selection.selected.items, p.unseen.items);
+        if (p.text) |text| if (text.found) |saved| {
+            if (at == .text) {
+                const size = @min(p.window.len, text.length - p.offset);
+                p.hash.update(p.window[0..size]);
+                if (p.files != null) for (p.window[0..size]) |byte| if (p.scanner.feed(byte)) |name| {
+                    _ = try p.selection.visit(name);
+                };
+                p.offset += size;
+            }
+            if (p.offset < text.length) {
+                try r.readRaw(saved.content_id.get(), p.offset, p.window[0..@min(p.window.len, text.length - p.offset)]);
+                return .{ .round = .text };
+            }
+            if (!std.mem.eql(u8, &p.hash.finalResult(), &text.digest)) return error.CorruptStore;
+        };
+        const files = p.files orelse return .{ .done = {} };
+        if (p.scanner.finish()) |name| _ = try p.selection.visit(name);
+        p.captured = try files(arena, p.io, p.selection.selected.items);
         return .{ .done = {} };
     }
 };
