@@ -216,8 +216,7 @@ pub const Reads = struct {
         if (word.slash == 0) {
             source = std.hash.Wyhash.hash(source, if (context.archive_state) |state| @tagName(state) else "unavailable");
         }
-        const commands = if (word.slash == 0) slash_commands.conversation.listedFor(context) else null;
-        var listed = rows.list(typed, commands, page) orelse return null;
+        var listed = rows.list(typed, if (word.slash == 0) context else null, page) orelse return null;
         listed.source_word = .{ .start = word.slash, .len = word.end - word.slash };
         return slash_commands.Shown.nextOf(previous, revision, source, listed);
     }
@@ -226,28 +225,11 @@ pub const Reads = struct {
 pub const Rows = struct {
     text: [slash_commands.List.capacity][1 + 64 + 1]u8 = undefined,
 
-    pub fn list(self: *Rows, typed: []const u8, commands: ?slash_commands.List, page: *const skill_suggestions.Page) ?slash_commands.List {
-        var rows: slash_commands.List = .{ .typed = typed, .column = if (commands) |listed| listed.column else null };
+    fn list(self: *Rows, typed: []const u8, leading: ?slash_commands.Context, page: *const skill_suggestions.Page) ?slash_commands.List {
+        const commands = if (leading) |context| slash_commands.Ranked.init(typed, context) else null;
+        var rows: slash_commands.List = .{ .typed = typed, .column = if (commands) |*listed| listed.column else null };
         for (std.enums.values(slash_commands.Rank)) |rank| {
-            if (commands) |listed| {
-                const first = rows.count;
-                var scores: [slash_commands.List.capacity]i32 = undefined;
-                for (listed.shown()) |entry| {
-                    const matched = slash_commands.match(typed, entry.shown[1..], entry.description) orelse continue;
-                    if (matched.rank != rank) continue;
-                    if (rows.count == slash_commands.List.capacity) return rows;
-                    var at = rows.count;
-                    while (at > first and scores[at - 1] < matched.score) : (at -= 1) {
-                        rows.entries[at] = rows.entries[at - 1];
-                        scores[at] = scores[at - 1];
-                    }
-                    rows.entries[at] = entry;
-                    rows.entries[at].matches = matched.spans;
-                    scores[at] = matched.score;
-                    rows.count += 1;
-                }
-                if (rank == .exact and rows.count > first and rows.exact == null) rows.exact = first;
-            }
+            if (commands) |*listed| listed.appendTo(&rows, rank);
             if (rows.count == slash_commands.List.capacity) return rows;
             const Candidate = struct { entry: *const skill_suggestions.Entry, matched: slash_commands.Match };
             var selected: [slash_commands.List.capacity]Candidate = undefined;
@@ -437,6 +419,22 @@ test "within a rank, names whose letters run together on word starts come before
     const together = slash_commands.match("tool", "z-tool", "").?;
     const apart = slash_commands.match("tool", "t-o-o-l", "").?;
     try std.testing.expectEqual(std.math.Order.lt, order(together, "z-tool", apart, "t-o-o-l"));
+}
+
+test "an exact skill leads a command prefix and commands lead skills within each rank" {
+    const skills = [_]skill_suggestions.Entry{
+        .{ .name = "send", .description = "New mail" },
+        .{ .name = "next", .description = "Continue" },
+        .{ .name = "ne", .description = "North east" },
+    };
+    var reads: Reads = .{};
+    var rows: Rows = .{};
+    _ = reads.answer(reads.ask("").?.read, testPage(&skills), "");
+    const shown = reads.shown(&rows, "/ne", 3, 1, .{}, null).?.list;
+    const expected = [_][]const u8{ "/ne", "/new", "/next", "/clear", "/setup", "/send" };
+    try std.testing.expectEqual(expected.len, shown.count);
+    for (expected, shown.shown()) |name, entry| try std.testing.expectEqualStrings(name, entry.shown);
+    try std.testing.expectEqualStrings("ne ", shown.entries[shown.exact.?].word);
 }
 
 test "a /word's list ranks exact, prefix, inside and description matches, commands first in each, and bolds the match" {

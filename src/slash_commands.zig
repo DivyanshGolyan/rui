@@ -359,6 +359,44 @@ pub const Entry = struct {
 pub const Span = struct { start: usize, len: usize };
 pub const MatchSpans = struct { name: fuzzy.Marked = .empty, description: ?Span = null };
 
+pub const Ranked = struct {
+    entries: [conversation.listed_count]Candidate = undefined,
+    count: usize = 0,
+    column: ?usize,
+
+    const Candidate = struct {
+        entry: Entry,
+        rank: Rank,
+        score: i32,
+    };
+
+    pub fn init(typed: []const u8, context: Context) Ranked {
+        const listed = conversation.listedFor(context);
+        var result: Ranked = .{ .column = listed.column };
+        for (listed.shown()) |entry| {
+            const hit = match(typed, entry.shown[1..], entry.description) orelse continue;
+            var at = result.count;
+            while (at > 0 and result.entries[at - 1].score < hit.score) : (at -= 1) {
+                result.entries[at] = result.entries[at - 1];
+            }
+            result.entries[at] = .{ .entry = entry, .rank = hit.rank, .score = hit.score };
+            result.entries[at].entry.matches = hit.spans;
+            result.count += 1;
+        }
+        return result;
+    }
+
+    pub fn appendTo(self: *const Ranked, list: *List, rank: Rank) void {
+        for (self.entries[0..self.count]) |candidate| {
+            if (candidate.rank != rank) continue;
+            if (list.count == List.capacity) return;
+            if (rank == .exact and list.exact == null) list.exact = list.count;
+            list.entries[list.count] = candidate.entry;
+            list.count += 1;
+        }
+    }
+};
+
 const requests_limit = 39;
 
 pub const List = struct {
@@ -657,6 +695,18 @@ test "a name matches by its letters in order, with marks after the slash and sep
         const expected: ?Span = if (case.description_at) |at| .{ .start = at, .len = case.typed.len } else null;
         try std.testing.expectEqualDeep(expected, hit.spans.description);
     }
+}
+
+test "command matches prefer a word start and keep catalog order for equal scores" {
+    const commands = Ranked.init("t", .{});
+    var list: List = .{ .typed = "t" };
+    commands.appendTo(&list, .inside);
+    const expected = [_][]const u8{ "/reload-tools", "/effort", "/requests", "/result", "/setup" };
+    try std.testing.expectEqual(expected.len, list.count);
+    for (expected, list.shown()) |name, entry| try std.testing.expectEqualStrings(name, entry.shown);
+    try std.testing.expect(list.entries[0].matches.name.isSet("/reload-".len));
+    try std.testing.expectEqualStrings("effort ", list.entries[1].word);
+    try std.testing.expect(!list.entries[1].runs);
 }
 
 test "a draft is a command line, one unfinished slash word, or a Message, by the whole grammar" {
