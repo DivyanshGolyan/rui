@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import json
 import pathlib
+import shlex
 import shutil
-import sqlite3
 import tempfile
 
 import bash_fixture
@@ -11,41 +11,62 @@ from control_fixture import raw_request
 from host_fixture import conversation_rows, row_kind
 import host_process
 from host_process import canonical_fixture_root, dispose_all, retain_failure_state, start_ready_process
-from bash_fixture import dispose_owner_case, execution_idle, stage_action
+from bash_fixture import dispose_owner_case, execution_idle, propose_command, stage_action
 
 
-def continuation_endpoint(names):
-    specs = [
-        fixture.ResponseSpec(
-            fixture.sse_answer(
-                f"{name}-continuation",
-                f"{name}-continuation-reasoning",
-                f"{name}-continuation-message",
-                "continued",
-            )[0],
-            {},
-        )
-        for name in names
-    ]
-    endpoint = fixture.SuccessEndpoint(specs)
+def allow_and_check(state, store, endpoint, pending):
+    name, session, action, arguments = pending
+    answer = fixture.sse_answer(
+        f"{name}-continuation", f"{name}-continuation-reasoning", f"{name}-continuation-message", "continued",
+    )[0]
+    reply = fixture.ResponseSpec(answer, {})
+    with endpoint.lock:
+        before = len(endpoint.requests)
+        endpoint.responses.append(reply)
+    bash_fixture.allow(state, store, f"{name}-allow", session, action)
+    fixture.wait_for(lambda: reply.body_finished_at, f"{name} continuation")
+    assert len(endpoint.requests) == before + 1, name
+    result = bash_fixture.result_text(store, session)
+    bash_fixture.assert_command_replay(json.loads(endpoint.requests[before]), f"{name}-call", arguments, result)
+    return result
+
+
+def check_stopped(store, pending, resolution):
+    rows = bash_fixture.rows(
+        store,
+        "SELECT action_id,authorized,attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=?",
+        (pending.session,),
+    )
+    expected = (0, 0, None) if resolution is None else (1, 1, resolution)
+    assert rows == [(int(pending.action), *expected)], (pending.name, rows)
+
+
+def prove_pending_restart(state):
+    store = state / "restart-store"
+    marker = state / "restart-effects"
+    command = f"cat >> {shlex.quote(str(marker))}"
+    first = stage_action(state, store, "restart-first", command, stdin="a")
+    second = stage_action(state, store, "restart-second", command, stdin="b")
+    for pending in (first, second):
+        check_stopped(store, pending, None)
+    endpoint = fixture.SuccessEndpoint([])
+    host = None
     try:
         endpoint.start()
-    except BaseException:
-        dispose_owner_case(None, endpoint)
-        raise
-    return endpoint, specs
-
-
-def resolution_after_stop(store, session):
-    database = sqlite3.connect(store / "rui.sqlite3")
-    try:
-        row = database.execute(
-            "SELECT resolution_code FROM action_operation WHERE session_ref=?",
-            (session,),
-        ).fetchone()
-        return None if row is None else row[0]
+        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+        for pending in (first, second):
+            restored = bash_fixture.wait_for_pending_command(store, pending.session, f"{pending.name}-call", pending.arguments)
+            assert restored == pending.action, pending.name
+        assert not marker.exists() and not endpoint.requests
+        allow_and_check(state, store, endpoint, first)
+        assert marker.read_text() == "a"
+        allow_and_check(state, store, endpoint, second)
+        fixture.wait_for(lambda: execution_idle(store, second.session), "restarted command cleanup")
     finally:
-        database.close()
+        dispose_owner_case(host, endpoint)
+    assert marker.read_text() == "ab" and len(endpoint.requests) == 2
+    for pending in (first, second):
+        check_stopped(store, pending, "succeeded")
 
 
 def prove_timeout_feedback(state):
@@ -106,49 +127,25 @@ def main():
     completed = False
     try:
         prove_timeout_feedback(state)
-        preparation_session, preparation_action = stage_action(
-            state, store, "preparation-failure", ":" + " " * (120 * 1024)
-        )
-        reuse_session, reuse_action = stage_action(state, store, "slot-reuse", "true")
-        endpoint, continuations = continuation_endpoint(
-            ("preparation-failure", "slot-reuse")
-        )
+        prove_pending_restart(state)
+        endpoint = fixture.SuccessEndpoint([])
+        endpoint.start()
         host = fixture.start_host(
             store,
             f"http://127.0.0.1:{endpoint.server_port}/responses",
             "--test-bash-scratch-limit-bytes",
             "12",
         )
-        bash_fixture.allow(
-            state,
-            store,
-            "preparation-failure-allow",
-            preparation_session,
-            preparation_action["action"],
-        )
-        fixture.wait_for(
-            lambda: continuations[0].body_finished_at,
-            "incremental preparation failure continuation",
-        )
-        bash_fixture.allow(
-            state,
-            store,
-            "slot-reuse-allow",
-            reuse_session,
-            reuse_action["action"],
-        )
-        fixture.wait_for(
-            lambda: continuations[1].body_finished_at,
-            "slot reuse after incremental preparation failure",
-        )
-        for name, session in (("preparation-failure", preparation_session), ("slot-reuse", reuse_session)):
-            fixture.wait_for(lambda session=session: bash_fixture.execution_custody_idle(store, session), f"{name} cleanup")
-        fixture.stop_host(host)
-        host = None
-        dispose_owner_case(None, endpoint)
-        endpoint = None
-        assert resolution_after_stop(store, preparation_session) == "spawn_failed"
-        assert resolution_after_stop(store, reuse_session) == "succeeded"
+        preparation = propose_command(state, store, endpoint, "preparation-failure", ":" + " " * (120 * 1024))
+        reuse = propose_command(state, store, endpoint, "slot-reuse", "true")
+        allow_and_check(state, store, endpoint, preparation)
+        allow_and_check(state, store, endpoint, reuse)
+        for pending in (preparation, reuse):
+            fixture.wait_for(lambda: bash_fixture.execution_custody_idle(store, pending.session), f"{pending.name} cleanup")
+        dispose_owner_case(host, endpoint)
+        host = endpoint = None
+        check_stopped(store, preparation, "spawn_failed")
+        check_stopped(store, reuse, "succeeded")
 
         for name, command, stdin, expected in (
             ("exact-budget", "printf %05d 0", None, "succeeded"),
@@ -156,45 +153,25 @@ def main():
             ("input-budget", f"touch {root / 'forbidden-input-budget'}", "123456", "storage_failed"),
         ):
             isolated_store = root / f"{name}-store"
-            session, action = stage_action(state, isolated_store, name, command, stdin=stdin)
-            endpoint, continuations = continuation_endpoint((name,))
+            endpoint = fixture.SuccessEndpoint([])
+            endpoint.start()
             host = fixture.start_host(
                 isolated_store,
                 f"http://127.0.0.1:{endpoint.server_port}/responses",
                 "--test-bash-scratch-limit-bytes",
                 "5",
             )
-            bash_fixture.allow(
-                state,
-                isolated_store,
-                f"{name}-allow",
-                session,
-                action["action"],
-            )
-            fixture.wait_for(
-                lambda: continuations[0].body_finished_at,
-                f"{name} continuation",
-            )
-            fixture.wait_for(lambda: bash_fixture.execution_custody_idle(isolated_store, session), f"{name} cleanup")
-            fixture.stop_host(host)
-            host = None
-            dispose_owner_case(None, endpoint)
-            endpoint = None
-            assert resolution_after_stop(isolated_store, session) == expected
+            pending = propose_command(state, isolated_store, endpoint, name, command, stdin)
+            allow_and_check(state, isolated_store, endpoint, pending)
+            fixture.wait_for(lambda: bash_fixture.execution_custody_idle(isolated_store, pending.session), f"{name} cleanup")
+            dispose_owner_case(host, endpoint)
+            host = endpoint = None
+            check_stopped(isolated_store, pending, expected)
             assert not (root / "forbidden-input-budget").exists(), "uncharged stdin launched"
 
         retention_store = root / "retention-store"
-        first_session, first_action = stage_action(
-            state, retention_store, "retention-first",
-            "head -c 20001 /dev/zero | tr '\\0' o; head -c 20001 /dev/zero | tr '\\0' e >&2",
-        )
-        second_session, second_action = stage_action(
-            state, retention_store, "retention-second",
-            "head -c 20001 /dev/zero | tr '\\0' c; printf current",
-        )
-        endpoint, continuations = continuation_endpoint(
-            ("retention-first", "retention-second")
-        )
+        endpoint = fixture.SuccessEndpoint([])
+        endpoint.start()
         host, fields = start_ready_process(
             fixture.host_arguments(
                 retention_store,
@@ -205,20 +182,15 @@ def main():
             ),
             required_fields={"execution": "enabled"},
         )
-        bash_fixture.allow(
-            state,
-            retention_store,
-            "retention-first-allow",
-            first_session,
-            first_action["action"],
+        first = propose_command(
+            state, retention_store, endpoint, "retention-first",
+            "head -c 20001 /dev/zero | tr '\\0' o; head -c 20001 /dev/zero | tr '\\0' e >&2",
         )
-        fixture.wait_for(
-            lambda: continuations[0].body_finished_at,
-            "first retained-output continuation",
+        second = propose_command(
+            state, retention_store, endpoint, "retention-second",
+            "head -c 20001 /dev/zero | tr '\\0' c; printf current",
         )
-        first_result = bash_fixture.result_text(
-            retention_store, first_session
-        )
+        first_result = allow_and_check(state, retention_store, endpoint, first)
         retained_paths = [
             pathlib.Path(line.split(": ", 1)[1])
             for line in first_result.splitlines()
@@ -228,35 +200,22 @@ def main():
         retained_bytes = sum(path.stat().st_size for path in retained_paths)
         fixture.wait_for(
             lambda: execution_idle(
-                retention_store, first_session, retained_bytes
+                retention_store, first.session, retained_bytes
             ),
             "first retained-output cleanup",
         )
 
-        bash_fixture.allow(
-            state,
-            retention_store,
-            "retention-second-allow",
-            second_session,
-            second_action["action"],
-        )
-        fixture.wait_for(
-            lambda: continuations[1].body_finished_at,
-            "settlement despite retained-output removal failure",
-        )
-        second_result = bash_fixture.result_text(
-            retention_store, second_session
-        )
+        second_result = allow_and_check(state, retention_store, endpoint, second)
         assert second_result.endswith("current\nFull output was not retained.\n"), second_result
         assert (
-            bash_fixture.result_text(retention_store, first_session)
+            bash_fixture.result_text(retention_store, first.session)
             == first_result
         )
         assert (
-            bash_fixture.result_text(retention_store, second_session)
+            bash_fixture.result_text(retention_store, second.session)
             == second_result
         )
-        session = second_session
+        session = second.session
         result_item = next(row for row in conversation_rows(fields["socket"], retention_store, session)
                            if row_kind(row) == "tool_result")
         content_request = {"version": host_process.WIRE_VERSION, "kind": "activity_content",
@@ -268,16 +227,16 @@ def main():
         assert content == second_result.encode(), (content, second_result)
         after = fixture.wait_for(
             lambda: execution_idle(
-                retention_store, second_session, retained_bytes
+                retention_store, second.session, retained_bytes
             ),
             "retention-unavailable cleanup",
         )["execution"]
         assert after["dispatch_fenced"] is False, after
         assert all(path.exists() for path in retained_paths)
-        fixture.stop_host(host)
-        host = None
-        dispose_owner_case(None, endpoint)
-        endpoint = None
+        dispose_owner_case(host, endpoint)
+        host = endpoint = None
+        check_stopped(retention_store, first, "succeeded")
+        check_stopped(retention_store, second, "succeeded")
         completed = True
     finally:
         dispose_all(

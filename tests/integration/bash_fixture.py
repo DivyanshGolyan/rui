@@ -6,6 +6,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+from typing import NamedTuple
 
 from host_process import dispose_all, HostDiagnostics, PauseGate
 import model_fixture as fixture
@@ -159,17 +160,46 @@ def result_text(store, session):
     return actions[0]["result"]["text"]
 
 
-def add_exchange(responses, name, command, answer="continued", timeout_ms=None, stdin=None):
+def bash_proposal(response_id, call_id, arguments):
+    return fixture.sse_tool_calls(response_id, [("bash", call_id, arguments)])
+
+
+def pending_command_id(store, session, pending, call_id, arguments):
+    assert pending["authorization"] == "pending", pending
+    action = pending["action"]
+    assert fixture.read_action(store, session, action, "call-id") == call_id.encode(), call_id
+    assert fixture.read_action(store, session, action, "arguments") == arguments.encode(), call_id
+    return action
+
+
+def wait_for_pending_command(store, session, call_id, arguments):
+    pending = fixture.wait_for(lambda: action_for(store, session), f"{call_id} Action")
+    return pending_command_id(store, session, pending, call_id, arguments)
+
+
+def assert_command_replay(request, call_id, arguments, result):
+    items = [item for item in request["input"] if item.get("type") in ("function_call", "function_call_output")]
+    assert [(item["type"], item["call_id"]) for item in items] == [
+        ("function_call", call_id), ("function_call_output", call_id),
+    ], call_id
+    call, output = items
+    assert call["name"] == "bash" and call["arguments"] == arguments, (call_id, "continuation changed canonical input")
+    assert output["output"] == result, (call_id, "continuation changed the saved result")
+
+
+def add_proposal(responses, name, command, *, timeout_ms=None, stdin=None):
     arguments = {"cmd": command, "timeout_ms": timeout_ms, "description": f"Run {name} command"}
     if stdin is not None:
         arguments["stdin"] = stdin
-    responses.append(
-        fixture.sse_tool_calls(
-            f"{name}-calls",
-            [("bash", f"{name}-call", json.dumps(arguments, separators=(",", ":")))],
-        )
-    )
+    descriptor = json.dumps(arguments, separators=(",", ":"))
+    responses.append(bash_proposal(f"{name}-calls", f"{name}-call", descriptor))
+    return descriptor
+
+
+def add_exchange(responses, name, command, answer="continued", timeout_ms=None, stdin=None):
+    descriptor = add_proposal(responses, name, command, timeout_ms=timeout_ms, stdin=stdin)
     responses.append(fixture.sse_answer(f"{name}-answer", f"{name}-reasoning", f"{name}-message", answer)[0])
+    return descriptor
 
 
 def source_revision():
@@ -199,25 +229,32 @@ def execution_idle(store, session, retained_bytes=0):
     return report if execution["custody_occupied"] == "0" and execution["scratch_used_bytes"] == str(retained_bytes) else None
 
 
+class PendingCommand(NamedTuple):
+    name: str
+    session: str
+    action: str
+    arguments: str
+
+
+def propose_command(state, store, endpoint, name, command, stdin=None):
+    with endpoint.lock:
+        before = len(endpoint.requests)
+        arguments = add_proposal(endpoint.responses, name, command, stdin=stdin)
+    session = configure(state, store, f"{name}-config")
+    fixture.message(state, store, f"{name}-message", session, "execute")
+    action = wait_for_pending_command(store, session, f"{name}-call", arguments)
+    fixture.wait_for(lambda: execution_idle(store, session), f"{name} Action creation cleanup")
+    assert len(endpoint.requests) == before + 1, name
+    return PendingCommand(name, session, action, arguments)
+
+
 def stage_action(state, store, name, command, stdin=None):
-    responses = []
-    add_exchange(responses, name, command, stdin=stdin)
-    endpoint = fixture.SuccessEndpoint(responses)
+    endpoint = fixture.SuccessEndpoint([])
     host = None
     try:
         endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-        session = configure(state, store, f"{name}-config")
-        fixture.message(state, store, f"{name}-message", session, "execute")
-        action = fixture.wait_for(
-            lambda: action_for(store, session),
-            f"{name} Action",
-        )
-        fixture.wait_for(
-            lambda: execution_idle(store, session),
-            f"{name} Action creation cleanup",
-        )
-        return session, action
+        return propose_command(state, store, endpoint, name, command, stdin)
     finally:
         dispose_owner_case(host, endpoint)
 
