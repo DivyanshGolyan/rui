@@ -229,7 +229,7 @@ pub const reasoning_help =
 ;
 
 const parent_help =
-    \\--parent ID creates an attached Session. Choose its model and connection independently.
+    \\--parent ID creates an attached Session. Choose its own --connection and --model or use the usual defaults.
     \\Omit --workspace. The child uses the parent's Workspace and saved Bash environment.
     \\Tools must be within the parent's configured set. If the parent asks, the child must ask.
     \\The start receipt names the parent and the child's connection.

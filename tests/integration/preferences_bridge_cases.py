@@ -161,10 +161,10 @@ def preferences_bridge(binary, root, store_settings, env):
                         record = root / f"attached-{index}.json"
                         receipt = invoke("session", "configure", "--store", store, "--record", record,
                                          "--key", f"preferences:attached:{index}", "--parent", parent,
-                                         "--model", model, *flags)
+                                         "--connection", "openai", "--model", model, *flags)
                         captured = json.loads(record.read_text())["configuration"]
                         assert captured["parent"] == parent and captured["model"] == model, captured
-                        assert "connection" not in captured and "workspace" not in captured, captured
+                        assert captured["connection"] == "openai" and "workspace" not in captured, captured
                         expected_preferences = {"permission_mode": "bypass"}
                         if not flags:
                             expected_preferences["reasoning_effort"] = "max"
