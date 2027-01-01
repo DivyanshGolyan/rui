@@ -7396,7 +7396,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/help          Verify": "#dedad5"
+        "/help          Verify": "#e2d7bd"
       }
     },
     {
@@ -7461,7 +7461,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/help          Verify": "#dedad5"
+        "/help          Verify": "#e2d7bd"
       }
     },
     {
@@ -7516,7 +7516,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/new           start": "#dedad5"
+        "/new           start": "#e2d7bd"
       }
     },
     {
@@ -7544,6 +7544,7 @@
         {"wait": "/reload-skills was removed."},
         {"text": "/effort low --reload-skills"},
         {"keys": ["Enter"]},
+        {"wait": "[option_unknown]"},
         {"wait": "Usage: /effort"},
         {
           "text": "/requests extra"
