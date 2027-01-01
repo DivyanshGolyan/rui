@@ -5236,7 +5236,7 @@ test "cleanup publication follows complete execution retirement" {
     });
     var refused: bash.ArgumentSizes = .{};
     const bash_execution = try std.testing.allocator.create(bash.Execution);
-    bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &.unopened) catch |err| {
+    bash_execution.* = prepared.launch(.{ .directory = input.runner.bash.workspace.slice(), .base = null, .facts = bash.default_facts, .runtime_dir = null }, &refused, &.unopened) catch |err| {
         std.testing.allocator.destroy(bash_execution);
         return err;
     };
@@ -6083,7 +6083,9 @@ test "Bash launches while a sibling waits for its first or later argument window
     var storage: store_module.Store = undefined;
     try store_module.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const command = "read -r line; test ${#line} = 8192";
+    const names = [_][]const u8{ "first", "second" };
+    for (names) |name| try tmp.dir.createDir(std.testing.io, name, .fromMode(0o700));
+    const command = "read -r line; test ${#line} = 8192 && test ${PWD##*/} = $EXPECTED_DIRECTORY";
     const descriptor = "{\"cmd\":\"" ++ command ++ "\",\"stdin\":\"" ++ @as([8192]u8, @splat('x')) ++ "\",\"timeout_ms\":null,\"description\":\"Check input\"}";
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, descriptor, .{});
     defer std.testing.allocator.free(encoded);
@@ -6115,7 +6117,8 @@ test "Bash launches while a sibling waits for its first or later argument window
                 .arguments = location.reference,
                 .timeout_ms = 10000,
             };
-            try buffer.input.runner.bash.workspace.set(root);
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            try buffer.input.runner.bash.workspace.set(path[0..try tmp.dir.realPathFile(std.testing.io, names[lane], &path)]);
             uses[lane].stage = .preparing;
             if (buffer.preparation.start(scratch, std.testing.allocator, location, &.{}, &buffer.input, root, default_bash_path, id, .{})) |initial| {
                 var failure = initial;
@@ -6131,7 +6134,8 @@ test "Bash launches while a sibling waits for its first or later argument window
             while (!try Window.deliver(buffer, buffer.preparation.windowRequest().?, &window)) {}
             defer buffer.prepared.cleanup() catch unreachable;
             var refused: bash.ArgumentSizes = .{};
-            var child = try buffer.prepared.launch(bash.default_facts, null, &refused, &.unopened);
+            buffer.prepared.base = try std.testing.allocator.print("EXPECTED_DIRECTORY={s}\x00", .{names[lane]});
+            var child = try buffer.prepared.launch(buffer.launchSettings(bash.default_facts, null), &refused, &.unopened);
             const service = .{ .execution = &child, .scratch = scratch, .window = &window };
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
             const result = child.resultCode(scratch);
@@ -6994,12 +6998,13 @@ test "Host fences discard prepared Bash without settling and retain failed clean
                 const gate = try tmp.dir.createFile(std.testing.io, bash.fault_gate_name, .{});
                 gate.close(std.testing.io);
             }
-            var prepared = bash.Prepared{
+            var lane: Shell.BashLane = undefined;
+            const prepared = &lane.prepared;
+            prepared.* = .{
                 .scratch = Shell.bashScratch(&run),
                 .allocator = std.testing.allocator,
                 .session = .{},
                 .store_selector = "",
-                .workspace = .{},
                 .bash_path = undefined,
                 .timeout_ms = 1,
                 .faults = .{},
@@ -7020,7 +7025,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             run.history_memos = .of(&memo_entries, "");
             defer run.history_memos.deinit(std.testing.io);
             _ = host.lifecycle.advance(phase);
-            Shell.launchPreparedBash(&run, run.slots.at(0), &prepared);
+            Shell.launchPreparedBash(&run, run.slots.at(0), &lane);
             try std.testing.expect(prepared.stdout_capture == null);
             try std.testing.expect(prepared.command == null);
             try std.testing.expectEqual(phase, host.lifecycle.phase.load(.acquire));
@@ -8375,8 +8380,8 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
             finishModelPreparationFailure(run, slot, slot.model_preparing, error.InjectedFirstPreparationFailure, .{}, null);
         } else {
             try LaunchHost.survey(unit);
-            var input: store_module.ActionExecutionInput = undefined;
-            try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
+            const lane = fixture.work.value.bash_lanes.at(0);
+            try std.testing.expect(try unit.pickBash(.{ .out = &lane.input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
             try LaunchHost.finish(unit);
             var saved = (try unit.completion().bash).?;
             const token = run.slots.take().?;
@@ -8388,13 +8393,12 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                 var failure: bash.PreparationFailure = .{ .cause = error.BashCommandTooLong, .cleanup = .{} };
                 Shell.finishBashPreparationFailure(run, slot, &failure);
             } else {
-                const prepared = &fixture.work.value.bash_lanes.at(0).prepared;
+                const prepared = &lane.prepared;
                 prepared.* = .{
                     .scratch = Shell.bashScratch(run),
                     .allocator = std.testing.allocator,
                     .session = fixture.sessions[0],
                     .store_selector = "",
-                    .workspace = .{},
                     .bash_path = "/nonexistent/rui-test-bash",
                     .timeout_ms = 1000,
                     .faults = .{ .spawn = case == .plan },
@@ -8402,12 +8406,11 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     .stdout_capture = null,
                     .stderr_capture = null,
                 };
-                try prepared.workspace.set(fixture.path());
                 const ticket = try fixture.storage.durableTicketFor(&binding.session, false);
                 if (case == .superseded) {
                     const message = &host.messages[0];
                     try message.enqueue(fixture, unit, session, "before-retry");
-                    Shell.startDurableBash(run, slot, prepared, ticket);
+                    Shell.startDurableBash(run, slot, lane, ticket);
                     try std.testing.expect(slot.bash_preparing.stage == .parked);
                     try message.receive(unit);
                     prepared.faults.spawn = true;
@@ -8423,7 +8426,7 @@ test "launch arbitration checks supersession before retrying parked Bash and pro
                     try std.testing.expectEqual(message.reply.accepted.admission_id, next.watch.?.cutoff);
                     continue;
                 }
-                Shell.startDurableBash(run, slot, prepared, ticket);
+                Shell.startDurableBash(run, slot, lane, ticket);
             }
         }
         try std.testing.expect(slot.* == .saving_failure);

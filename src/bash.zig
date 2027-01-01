@@ -392,6 +392,7 @@ const CaptureAdoption = struct {
 
 pub const Launch = struct {
     directory: []const u8,
+    base: ?environment.Value,
     facts: environment.HostFacts,
     runtime_dir: ?[]const u8,
 };
@@ -403,7 +404,6 @@ pub const Prepared = struct {
     session: protocol.Bounded(protocol.max_session_bytes),
     sender_handle: protocol.Bounded(32) = .{},
     store_selector: []const u8,
-    workspace: protocol.Bounded(protocol.max_workspace_bytes),
     bash_path: []const u8,
     timeout_ms: u64,
     faults: Faults,
@@ -442,25 +442,17 @@ pub const Prepared = struct {
         self.base = null;
     }
 
-    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, pad: *const LaunchPad) !Execution {
+    pub fn launch(self: *Prepared, settings: Launch, refused: *ArgumentSizes, pad: *const LaunchPad) !Execution {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        var plan = try self.planSpawn(arena.allocator(), facts, runtime_dir);
+        var plan = try self.planSpawn(arena.allocator(), settings);
         return plan.spawn(refused, pad);
     }
 
-    pub fn planSpawn(self: *Prepared, arena: std.mem.Allocator, facts: environment.HostFacts, runtime_dir: ?[]const u8) !Spawn {
-        return self.makePlan(arena, .{ .directory = self.workspace.slice(), .facts = facts, .runtime_dir = runtime_dir }, self.base);
-    }
-
-    pub fn planShell(self: *Prepared, arena: std.mem.Allocator, settings: Launch) !Spawn {
-        return self.makePlan(arena, settings, null);
-    }
-
-    fn makePlan(self: *Prepared, arena: std.mem.Allocator, settings: Launch, base: ?environment.Value) !Spawn {
+    pub fn planSpawn(self: *Prepared, arena: std.mem.Allocator, settings: Launch) !Spawn {
         if (self.faults.spawn) return error.BashSpawnFailed;
         const identity: environment.Identity = .{ .address = self.session.slice(), .store = self.store_selector, .sender_handle = self.sender_handle.slice(), .runtime_dir = settings.runtime_dir };
-        var block = environment.childBlock(arena, base, settings.facts, identity) catch return error.BashSpawnFailed;
+        var block = environment.childBlock(arena, settings.base, settings.facts, identity) catch return error.BashSpawnFailed;
         if (self.faults.arguments) block = padArguments(arena, block) catch return error.BashSpawnFailed;
         return .{
             .prepared = self,
@@ -1052,7 +1044,6 @@ pub const Preparation = struct {
     session: protocol.Bounded(protocol.max_session_bytes),
     sender_handle: protocol.Bounded(32) = .{},
     store_selector: []const u8,
-    workspace: protocol.Bounded(protocol.max_workspace_bytes),
     bash_path: []const u8,
     timeout_ms: u64,
     action_id: u64,
@@ -1081,7 +1072,6 @@ pub const Preparation = struct {
             .session = input.session,
             .sender_handle = input.sender_handle,
             .store_selector = store_selector,
-            .workspace = input.runner.bash.workspace,
             .bash_path = bash_path,
             .timeout_ms = input.timeout_ms,
             .action_id = action_id,
@@ -1137,7 +1127,6 @@ pub const Preparation = struct {
             .session = self.session,
             .sender_handle = self.sender_handle,
             .store_selector = self.store_selector,
-            .workspace = self.workspace,
             .bash_path = self.bash_path,
             .timeout_ms = self.timeout_ms,
             .faults = self.faults,
@@ -1834,7 +1823,6 @@ test "cleanup ownership transfers consume their source" {
         .allocator = std.testing.allocator,
         .session = .{},
         .store_selector = root,
-        .workspace = .{},
         .bash_path = "/bin/bash",
         .timeout_ms = 1,
         .faults = .{},
@@ -1934,14 +1922,11 @@ test "prepared cleanup reclaims partially and retries through the same owner" {
 
 fn prepareForTest(scratch: Scratch, ordinal: u64, command: []const u8) !Prepared {
     const root = scratch.path;
-    var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-    try workspace.set(root);
     var prepared = Prepared{
         .scratch = scratch,
         .allocator = std.testing.allocator,
         .session = .{},
         .store_selector = root,
-        .workspace = workspace,
         .bash_path = "/bin/bash",
         .timeout_ms = 10_000,
         .faults = .{},
@@ -1962,7 +1947,7 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
     var prepared = try prepareForTest(scratch, ordinal, command);
     defer prepared.cleanup() catch unreachable;
     var refused: ArgumentSizes = .{};
-    var execution = try prepared.launch(default_facts, null, &refused, &pad);
+    var execution = try prepared.launch(.{ .directory = root, .base = null, .facts = default_facts, .runtime_dir = null }, &refused, &pad);
     try finishForTest(&execution, scratch, retention, out, Results);
 }
 
@@ -2037,8 +2022,6 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
     var entries: [8]output_retention.Entry = @splat(.{});
     var retention = output_retention.Queue.initialize(io, scratch.path, budget, &entries);
     defer retention.cleanupAll();
-    var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-    try workspace.set(runtime);
     var pad = LaunchPad.init();
     defer pad.deinit();
     for ([_]struct { selector: []const u8, hint: ?[]const u8 }{
@@ -2051,7 +2034,6 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
             .allocator = std.testing.allocator,
             .session = .{},
             .store_selector = case.selector,
-            .workspace = workspace,
             .bash_path = "/bin/bash",
             .timeout_ms = 10_000,
             .faults = .{},
@@ -2063,7 +2045,7 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
         prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", index + 1, 1, .none);
         prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", index + 1, 1, .none);
         var refused: ArgumentSizes = .{};
-        var execution = try prepared.launch(default_facts, case.hint, &refused, &pad);
+        var execution = try prepared.launch(.{ .directory = runtime, .base = null, .facts = default_facts, .runtime_dir = case.hint }, &refused, &pad);
         var window: [copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
         try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), service, bash_service.retired);
@@ -2369,14 +2351,11 @@ test "an argument list the OS refuses reports the command and environment sizes"
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
     const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = .{ .used = &used, .limit = 1 << 20 } };
-    var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
-    try workspace.set(root);
     var prepared = Prepared{
         .scratch = scratch,
         .allocator = std.testing.allocator,
         .session = .{},
         .store_selector = "/s",
-        .workspace = workspace,
         .bash_path = "/bin/bash",
         .timeout_ms = 10_000,
         .faults = .{ .arguments = true },
@@ -2391,7 +2370,7 @@ test "an argument list the OS refuses reports the command and environment sizes"
     var refused: ArgumentSizes = .{};
     var pad = LaunchPad.init();
     defer pad.deinit();
-    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused, &pad));
+    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(.{ .directory = root, .base = null, .facts = default_facts, .runtime_dir = null }, &refused, &pad));
     const environment_bytes = "PATH=".len + system_path.fixed.len + 1 + "RUI_ADDRESS=k7m2qx".len + 1 + "RUI_STORE=/s".len + 1 + "RUI_FAULT_PADDING=".len + fault_padding_bytes + 1;
     try std.testing.expectEqual(ArgumentSizes{ .command = 4, .environment = environment_bytes, .variables = 4 }, refused);
     var message: [arguments_message_bytes]u8 = undefined;
@@ -2423,7 +2402,6 @@ test "copyEnvironment stages the Session's overlay for launch and stages nothing
         .allocator = std.testing.allocator,
         .session = .{},
         .store_selector = "/store",
-        .workspace = .{},
         .bash_path = "/bin/bash",
         .timeout_ms = 1,
         .faults = .{},

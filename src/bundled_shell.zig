@@ -61,6 +61,15 @@ pub fn Bind(comptime Host: type) type {
             preparation: bash.Preparation,
             input: store_module.ActionExecutionInput,
             prepared: bash.Prepared,
+
+            pub fn launchSettings(lane: *const BashLane, facts: environment.HostFacts, runtime_dir: ?[]const u8) bash.Launch {
+                return .{
+                    .directory = lane.input.runner.bash.workspace.slice(),
+                    .base = lane.prepared.base,
+                    .facts = facts,
+                    .runtime_dir = runtime_dir,
+                };
+            }
         };
 
         const MappedBashLane = struct {
@@ -435,7 +444,7 @@ pub fn Bind(comptime Host: type) type {
                     const ticket = active.awaiting_sync orelse unreachable;
                     switch (bashLaunchStep(run, slot, ticket)) {
                         .wait => return false,
-                        .launch => startDurableBash(run, slot, prepared, ticket),
+                        .launch => startDurableBash(run, slot, buffer, ticket),
                         .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
                     }
                 },
@@ -452,7 +461,7 @@ pub fn Bind(comptime Host: type) type {
                     switch (progress) {
                         .pending => {},
                         .failed => |*failure| finishBashPreparationFailure(run, slot, failure),
-                        .prepared => launchPreparedBash(run, slot, prepared),
+                        .prepared => launchPreparedBash(run, slot, buffer),
                     }
                 },
             }
@@ -498,7 +507,8 @@ pub fn Bind(comptime Host: type) type {
             run.release(slot);
         }
 
-        pub fn launchPreparedBash(run: *Host.Run, slot: *Host.ExecutionSlot, prepared: *bash.Prepared) void {
+        pub fn launchPreparedBash(run: *Host.Run, slot: *Host.ExecutionSlot, buffer: *BashLane) void {
+            const prepared = &buffer.prepared;
             const action_binding = slot.bash_preparing.attempt.binding;
             run.shared.probes.traceAction("bash_prepared", action_binding);
             run.shared.probes.holdAt(.{ .action_launch = action_binding });
@@ -521,7 +531,7 @@ pub fn Bind(comptime Host: type) type {
                     slot.bash_preparing.stage = .parked;
                     run.shared.probes.traceAction("bash_parked", action_binding);
                 },
-                .launch => startDurableBash(run, slot, prepared, ticket),
+                .launch => startDurableBash(run, slot, buffer, ticket),
                 .discard => discardBashResources(run, slot, prepared.takeCleanup()),
             }
         }
@@ -536,12 +546,14 @@ pub fn Bind(comptime Host: type) type {
             return step;
         }
 
-        pub fn startDurableBash(run: *Host.Run, slot: *Host.ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
+        pub fn startDurableBash(run: *Host.Run, slot: *Host.ExecutionSlot, buffer: *BashLane, ticket: store_module.Ticket) void {
+            const prepared = &buffer.prepared;
             const action_binding = slot.bash_preparing.attempt.binding;
             run.shared.probes.traceAction("bash_durable", action_binding);
             var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
             defer arena.deinit();
-            var plan = prepared.planSpawn(arena.allocator(), run.settings.bash_facts, run.shared.lease.paths.runtimeHint()) catch {
+            const settings = buffer.launchSettings(run.settings.bash_facts, run.shared.lease.paths.runtimeHint());
+            var plan = prepared.planSpawn(arena.allocator(), settings) catch {
                 settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
                 discardBashResources(run, slot, prepared.takeCleanup());
                 return;

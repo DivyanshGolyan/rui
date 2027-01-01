@@ -1246,7 +1246,6 @@ test "preparing slots belong to their live preparations" {
         .allocator = std.testing.allocator,
         .session = .{},
         .store_selector = root,
-        .workspace = .{},
         .bash_path = server_host.default_bash_path,
         .timeout_ms = 1,
         .action_id = 7,
