@@ -893,7 +893,7 @@ fn configureJob(self: *const Self) bool {
     return switch (self.job.request.read) {
         .inspection => |inspection| switch (inspection) {
             .edit => true,
-            .command => |command| command.slash,
+            .command => |command| command.configure != null,
             .copy_answer, .copy_message, .requests => false,
         },
         else => false,
@@ -3601,20 +3601,64 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
     }
 }
 
-test "retired /reload-skills stays local with or without arguments" {
-    for ([_][]const u8{ "/reload-skills", "/reload-skills extra" }) |text| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        _ = self.input.append(text);
-        _ = try held.draw();
-        try std.testing.expect(self.menu.drawnPick() == null);
-        try held.keys("\r");
-        try std.testing.expectEqualStrings("! /reload-skills was removed.", try barShows(held));
-        try std.testing.expect(self.pending.admitsCommand());
-        try std.testing.expect(self.submission.core.intent == null);
-        try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    }
+test "a Session's /reload-skills drops the skills it listed, and the next read lists the reloaded catalog" {
+    const Fake = struct {
+        var reloaded = false;
+        var calls: usize = 0;
+        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
+            calls += 1;
+            const entries = try gpa.alloc(skill_suggestions.Entry, 1);
+            entries[0] = .{ .name = try gpa.dupe(u8, if (reloaded) "release" else "recap"), .description = try gpa.dupe(u8, "") };
+            return .{ .entries = entries, .total = 1 };
+        }
+        fn done(self: *Self) bool {
+            return self.skill_task.completed();
+        }
+        fn command(_: *anyopaque, _: *Task) !void {}
+    };
+    Fake.reloaded = false;
+    Fake.calls = 0;
+    const io = std.testing.io;
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.self.skill_read = Fake.read;
+    try held.keys("use /r");
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
+    try held.settle();
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/recap") != null);
+    Fake.reloaded = true;
+    const reply = try held.tmp.dir.createFile(io, "reloaded", .{ .read = true });
+    defer reply.close(io);
+    try reply.writePositionalAll(io, "Skills reloaded.\n", 0);
+    held.self.files.inspection = reply;
+    held.self.chat.inspection.update(.{ .chose = .command });
+    held.self.chat.inspection.update(.launched);
+    held.self.job.request.read = .{ .inspection = .{ .command = .{ .length = "/reload-skills".len, .configure = slash_route.configures("/reload-skills") } } };
+    held.self.job.request.holdCommand("/reload-skills");
+    try held.self.launchWith(&held.self.job, Fake.command);
+    while (!held.self.reader.completed()) std.Thread.yield() catch {};
+    try held.self.settleReader();
+    try held.settle();
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
+    try held.settle();
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
+    const shown = try held.shown();
+    try std.testing.expect(std.mem.indexOf(u8, shown, "/release") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") == null);
+}
+
+test "a reload with an argument stays local and gives usage" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    _ = self.input.append("/reload-skills extra");
+    _ = try held.draw();
+    try std.testing.expect(self.menu.drawnPick() == null);
+    try held.keys("\r");
+    try std.testing.expectEqualStrings("! Usage: /reload-skills", try barShows(held));
+    try std.testing.expect(self.pending.admitsCommand());
+    try std.testing.expect(self.submission.core.intent == null);
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
 }
 
 test "frontend consumed canonical reader and admission failures survive external interruption" {
@@ -3865,7 +3909,7 @@ fn startQueuedCommand(self: *Self) !void {
     try self.leaveFor(kind);
     self.chat.update(.{ .inspect = kind });
     const job = self.freeze(.{ .inspection = switch (kind) {
-        .command => .{ .command = .{ .length = text.len, .slash = self.panel.saveEffect() == .configure and slash_route.configures(text) != null } },
+        .command => .{ .command = .{ .length = text.len, .configure = if (self.panel.saveEffect() == .configure) slash_route.configures(text) else null } },
         .copy => |copy| .{ .copy_answer = copy },
         .requests => .{ .requests = .{ .submission = self.composeFacts().inspection() } },
     } });
@@ -4529,7 +4573,7 @@ fn runLine(self: *Self, ctx: *vxfw.EventContext) !void {
     };
     if (line.configure) |configure| {
         var bytes: [1024]u8 = undefined;
-        if (try self.reserveConfigure(configure_outcome.Intent.words(&bytes, "", text), configure.remember) != .admitted) {
+        if (try self.reserveConfigure(configure_outcome.Intent.words(&bytes, "", text), configure == .remember_effort) != .admitted) {
             self.notice.update(.{ .post = Say.attention("Configure not admitted; use /requests or exit for details.") });
             return;
         }
@@ -6226,6 +6270,7 @@ fn queuedProjection() !void {
 }
 
 fn showInspection(self: *Self) !void {
+    if (self.job.request.read.slashConfigure() == .refresh_skills) if (self.dropSkills()) |err| return err;
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.job.request.read.purpose().phase() == .inspection and self.chat.status().inspection == .command) {
         if (size == 0 and self.job.result.configure.accepted()) {
@@ -7752,8 +7797,9 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
     };
     const cases = [_]Case{
         .{ .text = "/eff", .draft = "/effort " },
-        .{ .text = "/r", .draft = "", .command = "/reload-tools" },
-        .{ .text = "/r", .down = true, .draft = "/rename " },
+        .{ .text = "/r", .draft = "", .command = "/reload-skills" },
+        .{ .text = "/r", .down = true, .draft = "", .command = "/reload-tools" },
+        .{ .text = "/ren", .draft = "/rename " },
         .{ .text = "/set", .draft = "", .command = "/setup" },
         .{ .text = "/eff later", .caret = "/eff".len, .cursor = "/effort".len, .draft = "/effort later" },
     };

@@ -32,7 +32,6 @@ pub fn atCaret(draft: []const u8, caret: usize) ?Word {
 }
 
 pub fn skillWordAt(draft: []const u8, caret: usize) ?Word {
-    if (slash_commands.retired(draft)) return null;
     const kind = slash_commands.conversation.draftOf(draft);
     if (atCaret(draft, caret)) |word| {
         return if (word.slash != 0 and kind == .command) null else word;
@@ -237,7 +236,7 @@ pub const Rows = struct {
             var count: usize = 0;
             const limit = slash_commands.List.capacity - rows.count;
             for (page.entries) |*entry| {
-                if (commands != null and (slash_commands.conversation.nameOf(entry.name) != null or std.mem.eql(u8, entry.name, slash_commands.retired_name))) continue;
+                if (commands != null and slash_commands.conversation.nameOf(entry.name) != null) continue;
                 const matched = slash_commands.match(typed, entry.name, entry.description) orelse continue;
                 if (matched.rank != rank) continue;
                 var at: usize = 0;
@@ -542,7 +541,7 @@ test "leading skill collisions use the complete grammar including hidden command
     var rows: Rows = .{};
     _ = reads.answer(reads.ask("").?.read, testPage(&entries), "");
     for (names) |name| {
-        try std.testing.expect(slash_commands.conversation.nameOf(name) != null or std.mem.eql(u8, name, slash_commands.retired_name));
+        try std.testing.expect(slash_commands.conversation.nameOf(name) != null);
         for (0..name.len + 1) |length| {
             var buffer: [80]u8 = undefined;
             const draft = try std.fmt.bufPrint(&buffer, "/{s}", .{name[0..length]});
@@ -586,8 +585,8 @@ test "leading skill collisions use the complete grammar including hidden command
 
 test "chat table lists visible commands with substantive descriptions plus every loaded skill" {
     try std.testing.expect(!@hasDecl(slash_commands, "overview"));
-    const names = [_][]const u8{ "clear", "copy", "effort", "mcp", "model", "new", "pin", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
-    const descriptions = [_][]const u8{ "start a new chat", "copy the last answer", "", "manage MCP servers", "", "start a new chat", "", "", "", "recover a lost request", "show a saved answer", "defaults for new chats", "restore this chat", "" };
+    const names = [_][]const u8{ "clear", "copy", "effort", "mcp", "model", "new", "pin", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
+    const descriptions = [_][]const u8{ "start a new chat", "copy the last answer", "", "manage MCP servers", "", "start a new chat", "", "", "", "", "recover a lost request", "show a saved answer", "defaults for new chats", "restore this chat", "" };
     var skill_names: [skill_suggestions.capacity][16]u8 = undefined;
     var entries: [skill_suggestions.capacity]skill_suggestions.Entry = undefined;
     for (&entries, &skill_names, 0..) |*entry, *name, index| entry.* = .{
@@ -650,7 +649,7 @@ test "Tab or Enter on a row replaces the caret's name, or adds a later word's re
     try expectReplacement(.{ .start = "use /".len, .end = "use /re".len, .text = "review" }, edit(draft, "use /r".len, &shown));
     const command = "/rel";
     const listed = reads.shown(&rows, command, command.len, 2, .{}, null).?;
-    try expectReplacement(.{ .start = 1, .end = command.len, .text = "reload-tools" }, edit(command, command.len, &listed));
+    try expectReplacement(.{ .start = 1, .end = command.len, .text = "reload-skills" }, edit(command, command.len, &listed));
 }
 
 test "every list row matches the word the list was built for, at every caret of every draft" {
@@ -977,8 +976,9 @@ test "skill rows are the held page's, numbered by the read that made them" {
     try std.testing.expectEqualStrings("/review", shown.list.entries[1].shown);
     try std.testing.expectEqual(@as(?slash_commands.Shown, null), reads.shown(&rows, "use it", 3, 2, .{}, null));
     const start = reads.shown(&rows, "/rel", 4, 3, .{}, null).?;
-    try std.testing.expectEqual(@as(usize, 1), start.list.count);
-    try std.testing.expectEqualStrings("/reload-tools", start.list.entries[0].shown);
+    try std.testing.expectEqual(@as(usize, 2), start.list.count);
+    try std.testing.expectEqualStrings("/reload-skills", start.list.entries[0].shown);
+    try std.testing.expectEqualStrings("/reload-tools", start.list.entries[1].shown);
     try std.testing.expect(start.source != 0);
 }
 

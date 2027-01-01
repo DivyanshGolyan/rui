@@ -101,7 +101,7 @@ pub const Info = union(enum) {
 };
 
 pub const Inspect = union(enum) {
-    command: struct { length: usize = 0, slash: bool = false },
+    command: struct { length: usize = 0, configure: ?slash_route.Configure = null },
     edit: Info,
     copy_answer: @FieldType(slash_route.Inspection, "copy"),
     copy_message: feed_window.MessageCopy,
@@ -161,6 +161,10 @@ pub const Read = union(enum) {
 
     pub fn hintFirst(self: *const Read) ?Line.First {
         return if (self.* == .hint) self.hint else null;
+    }
+
+    pub fn slashConfigure(self: *const Read) ?slash_route.Configure {
+        return if (self.* == .inspection and self.inspection == .command) self.inspection.command.configure else null;
     }
 
     pub fn messageCopy(self: *const Read) ?feed_window.MessageCopy {

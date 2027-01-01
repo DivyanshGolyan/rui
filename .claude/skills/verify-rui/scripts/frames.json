@@ -1645,8 +1645,8 @@
       ],
       "expect": [
         "/archive",
-        "/clear         start a new chat",
-        "/copy          copy the last answer",
+        "/clear          start a new chat",
+        "/copy           copy the last answer",
         "/effort",
         "/model"
       ],
@@ -1694,6 +1694,7 @@
             "Down",
             "Down",
             "Down",
+            "Down",
             "Down"
           ]
         },
@@ -1703,24 +1704,23 @@
       ],
       "expect": [
         "/rename",
-        "/requests      recover a lost request",
-        "/result        show a saved answer",
-        "/setup         defaults for new chats",
+        "/requests       recover a lost request",
+        "/result         show a saved answer",
+        "/setup          defaults for new chats",
         "/unpin"
       ],
       "expect_viewport": {
         "46x30": {
           "expect": [
             "/rename",
-            "/requests      recover a lost reque…",
-            "/result        show a saved answer",
-            "/setup         defaults for new cha…",
+            "/requests       recover a lost requ…",
+            "/result         show a saved answer",
+            "/setup          defaults for new ch…",
             "/unpin"
           ]
         }
       },
       "absent": [
-        "/reload-skills",
         "/unarchive",
         "/configure",
         "/status",
@@ -1739,7 +1739,7 @@
       ],
       "expect_dim": [
         {
-          "text": "defaults for new cha",
+          "text": "defaults for new ch",
           "dim": false
         }
       ]
@@ -1838,6 +1838,7 @@
             "Down",
             "Down",
             "Down",
+            "Down",
             "Down"
           ]
         },
@@ -1846,25 +1847,24 @@
         }
       ],
       "expect": [
-        "/requests      recover a lost request",
-        "/result        show a saved answer",
-        "/setup         defaults for new chats",
+        "/requests       recover a lost request",
+        "/result         show a saved answer",
+        "/setup          defaults for new chats",
         "/unpin",
-        "/review        Verify the project and review the implementation"
+        "/review         Verify the project and review the implementation"
       ],
       "expect_viewport": {
         "46x30": {
           "expect": [
-            "/requests      recover a lost reque…",
-            "/result        show a saved answer",
-            "/setup         defaults for new cha…",
+            "/requests       recover a lost requ…",
+            "/result         show a saved answer",
+            "/setup          defaults for new ch…",
             "/unpin",
-            "/review        Verify the project a…"
+            "/review         Verify the project …"
           ]
         }
       },
       "absent": [
-        "/reload-skills",
         "/unarchive",
         "/configure",
         "/status",
@@ -7205,7 +7205,7 @@
         },
         {
           "text": "/help",
-          "within": "/help          Verify",
+          "within": "/help           Verify",
           "foreground": "#ddd5c3"
         }
       ],
@@ -7213,7 +7213,7 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/help          Verify": "#30374f"
+        "/help           Verify": "#30374f"
       }
     },
     {
@@ -7269,7 +7269,7 @@
         },
         {
           "text": "/help",
-          "within": "/help          Verify",
+          "within": "/help           Verify",
           "foreground": "#ddd5c3"
         }
       ],
@@ -7277,7 +7277,7 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/help          Verify": "#30374f"
+        "/help           Verify": "#30374f"
       }
     },
     {
@@ -7323,7 +7323,7 @@
         },
         {
           "text": "/new",
-          "within": "/new           start",
+          "within": "/new            start",
           "foreground": "#ddd5c3"
         }
       ],
@@ -7331,7 +7331,7 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_background": {
-        "/new           start": "#30374f"
+        "/new            start": "#30374f"
       }
     },
     {
@@ -7387,7 +7387,7 @@
         },
         {
           "text": "/help",
-          "within": "/help          Verify",
+          "within": "/help           Verify",
           "foreground": "#2f2b25"
         }
       ],
@@ -7396,7 +7396,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/help          Verify": "#e2d7bd"
+        "/help           Verify": "#e2d7bd"
       }
     },
     {
@@ -7452,7 +7452,7 @@
         },
         {
           "text": "/help",
-          "within": "/help          Verify",
+          "within": "/help           Verify",
           "foreground": "#2f2b25"
         }
       ],
@@ -7461,7 +7461,7 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/help          Verify": "#e2d7bd"
+        "/help           Verify": "#e2d7bd"
       }
     },
     {
@@ -7507,7 +7507,7 @@
         },
         {
           "text": "/new",
-          "within": "/new           start",
+          "within": "/new            start",
           "foreground": "#2f2b25"
         }
       ],
@@ -7516,18 +7516,18 @@
       ],
       "theme": "day",
       "expect_background": {
-        "/new           start": "#e2d7bd"
+        "/new            start": "#e2d7bd"
       }
     },
     {
       "name": "misused-command",
-      "note": "The retired command stays local and misused commands still give usage",
+      "note": "Reload the catalog, then refuse extra arguments and invalid effort locally",
       "open": "Release notes for 0.60",
       "needs": ["start"],
       "steps": [
         {"text": "/reload-skills"},
         {"keys": ["Enter"]},
-        {"wait": "/reload-skills was removed."},
+        {"wait": "Skills unchanged."},
         {
           "text": "/effort \"\""
         },
@@ -7541,7 +7541,7 @@
         },
         {"text": "/reload-skills extra"},
         {"keys": ["Enter"]},
-        {"wait": "/reload-skills was removed."},
+        {"wait": "Usage: /reload-skills"},
         {
           "text": "/requests extra"
         },
