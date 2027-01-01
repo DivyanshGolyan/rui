@@ -458,6 +458,21 @@ test "stored captures survive a compaction floor only for guidance and the first
 
 test "pending historical guidance and bound skills keep their order after reopen and compaction" {
     try store_testing.forEachEngine(struct {
+        fn expectHistory(storage: *Store, binding: store_core.AttemptBinding, expected: []const []const u8) !void {
+            var view: store_testing.TestingPage = undefined;
+            try shared_fixtures.openCheckedView(storage, binding, &view);
+            defer view.close();
+            while (!try view.validateOutputsStep()) {}
+            _ = try view.coverage();
+            var cursor: shared_fixtures.TestingHistoryCursor = .{};
+            var buffer: [2048]u8 = undefined;
+            for (expected) |text| {
+                const entry = try cursor.next(&view) orelse return error.TestExpectedEqual;
+                try std.testing.expectEqualStrings(text, try shared_fixtures.renderTestingEntry(&view, entry, &buffer));
+            }
+            try std.testing.expect((try cursor.next(&view)) == null);
+        }
+
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -490,15 +505,13 @@ test "pending historical guidance and bound skills keep their order after reopen
             try std.testing.expectEqual("saved skill".len, state.queue.?.weight.skill_bytes);
             try store_testing.submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "later /demo");
             const full = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            var buffer: [2048]u8 = undefined;
-            const retained = ";Saved catalog;" ++ root ++ ";" ++ sub ++ ";first /demo;saved skill";
-            const before = try shared_fixtures.renderTestingRequest(&storage, full, &buffer);
-            try std.testing.expect(std.mem.endsWith(u8, before, retained ++ ";later /demo"));
+            const retained = [_][]const u8{ "Saved catalog", root, sub, "first /demo", "saved skill" };
+            const complete = retained ++ [_][]const u8{"later /demo"};
+            try expectHistory(&storage, full, &complete);
             try storage.settleModelAttemptFailure(full, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
             const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try store_testing.setHistoryFloorForTesting(&storage, compact.operation_id, "later /demo", 1);
-            const after = try shared_fixtures.renderTestingRequest(&storage, compact, &buffer);
-            try std.testing.expect(std.mem.endsWith(u8, after, retained));
+            try expectHistory(&storage, compact, &retained);
         }
     }.run);
 }
