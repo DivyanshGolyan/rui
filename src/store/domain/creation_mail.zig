@@ -135,7 +135,7 @@ pub const Hook = struct {
                 }
                 try state.publication.allocate(r, 1);
                 _ = try state.work.handles.next(r, &state.request);
-                state.selection.read(r, &state.request.settings, &state.receipt);
+                state.selection.read(r, &state.request, &state.receipt);
                 state.readTask(r);
                 return .effects;
             },
@@ -242,7 +242,7 @@ const State = struct {
             self.outcome = .ofBytes(self.text, false);
             content.lookup(r, &self.outcome);
         } else if (success) {
-            if (projection != null) self.selection.read(r, &req.settings, &self.receipt);
+            if (projection != null) self.selection.read(r, req, &self.receipt);
             self.readTask(r);
         }
         return .effects;
