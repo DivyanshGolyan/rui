@@ -1,10 +1,8 @@
 const DispatchWake = @import("DispatchWake.zig");
 const action_attempt = @import("action_attempt.zig");
-const agents_md = @import("agents_md.zig");
 const bash = @import("bash.zig");
 const bash_group_scan = @import("bash_group_scan.zig");
 const bash_lanes = @import("bash_lanes.zig");
-const bash_paths = @import("bash_paths.zig");
 const diagnostics = @import("diagnostic.zig");
 const environment = @import("environment.zig");
 const pages = @import("os/pages.zig");
@@ -25,13 +23,9 @@ pub fn Bind(comptime Host: type) type {
             ready: ?bash.ReadySet = null,
             groups: ?*bash_group_scan.Scanner = null,
             thread: ?std.Thread = null,
-            scan: @import("os").reserved.Reserved(bash_paths.Places) = .empty,
             pad: bash.LaunchPad = .unopened,
 
             pub fn open(self: *Runtime, allocator: std.mem.Allocator, io: std.Io, wake: DispatchWake.Sender) !void {
-                self.scan = try .reserve(1);
-                errdefer self.scan.release();
-                try self.scan.grow(1);
                 self.pad = .init();
                 self.ready = bash.ReadySet.open() catch null;
                 self.monitor(allocator, io, wake);
@@ -42,7 +36,6 @@ pub fn Bind(comptime Host: type) type {
                 lanes.releaseAll();
                 if (self.ready) |set| set.close();
                 self.pad.deinit();
-                self.scan.release();
             }
 
             fn monitor(self: *Runtime, allocator: std.mem.Allocator, io: std.Io, wake: DispatchWake.Sender) void {
@@ -548,12 +541,11 @@ pub fn Bind(comptime Host: type) type {
             run.shared.probes.traceAction("bash_durable", action_binding);
             var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
             defer arena.deinit();
-            var plan = prepared.planSpawn(arena.allocator(), run.settings.bash_facts, run.shared.lease.paths.runtimeHint(), &run.shell.scan.usable()[0]) catch {
+            var plan = prepared.planSpawn(arena.allocator(), run.settings.bash_facts, run.shared.lease.paths.runtimeHint()) catch {
                 settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
                 discardBashResources(run, slot, prepared.takeCleanup());
                 return;
             };
-            defer plan.deinit();
             const created = run.shared.allocator.create(bash.Execution) catch {
                 settleActionFailure(run, slot, .spawn, "Bash process creation failed.");
                 discardBashResources(run, slot, prepared.takeCleanup());
@@ -608,7 +600,6 @@ pub fn Bind(comptime Host: type) type {
         pub const BashCompletion = struct {
             slot: *Host.ExecutionSlot,
             result: *tool_result.Result,
-            instructions: agents_md.Unshown,
 
             pub fn submit(self: *BashCompletion, run: *Host.Run, slot: *Host.ExecutionSlot, unit: *store_module.LaneUnit, more: bool) !void {
                 const output = try self.prepare(run, slot) orelse return;
@@ -641,12 +632,11 @@ pub fn Bind(comptime Host: type) type {
                         return null;
                     },
                 };
-                self.* = .{ .slot = slot, .result = result, .instructions = .init(run.shared.allocator) };
+                self.* = .{ .slot = slot, .result = result };
                 return .{
                     .binding = binding,
                     .code = code,
                     .faults = run.shared.probes.storeFaults(.action_result),
-                    .reached = reachedAgentsMd(run, &self.instructions, &active.execution.named),
                     .result = .{ .value = value, .evidence = bashResultEvidence(code) },
                 };
             }
@@ -658,7 +648,6 @@ pub fn Bind(comptime Host: type) type {
             }
 
             pub fn finish(self: *BashCompletion, run: *Host.Run, settled: anyerror!store_module.ActionSettlement) void {
-                defer self.instructions.deinit();
                 defer self.result.destroy();
                 self.result.settleRetention(if (settled) |answer| answer.kept else |_| false);
                 run.shared.probes.traceAction("bash_result_returned", self.slot.bash.attempt.binding);
@@ -668,10 +657,7 @@ pub fn Bind(comptime Host: type) type {
 
         pub noinline fn completeBash(run: *Host.Run, slot: *Host.ExecutionSlot) void {
             var completion: BashCompletion = undefined;
-            var item = (completion.prepare(run, slot) catch return) orelse return;
-            if (item.reached != null) {
-                item.result.agents_md = completion.instructions.collect(run.shared.store, slot.bash.execution.session.slice()) catch &.{};
-            }
+            const item = (completion.prepare(run, slot) catch return) orelse return;
             run.shared.probes.holdAt(.{ .action_result = item.binding });
             if (comptime test_pause.enabled) Host.reachAction(run, .action_result_ready, item.binding);
             if (!completion.claim(run)) return;
@@ -679,14 +665,6 @@ pub fn Bind(comptime Host: type) type {
             completion.finish(run, settled);
             _ = settled catch |err| return run.storeFailure(bash_labels.result, err);
             if (comptime test_pause.enabled) Host.reachAction(run, .action_result_committed, item.binding);
-        }
-
-        fn reachedAgentsMd(run: *Host.Run, instructions: *agents_md.Unshown, named: *const bash_paths.Named) ?*store_module.ReachedAgentsMd {
-            var out: [bash_paths.max_paths][]const u8 = undefined;
-            const places = named.list(&out);
-            if (places.len == 0 or !run.mayPrepare()) return null;
-            const io = run.shared.io;
-            return instructions.prepare(io, places, agents_md.bashLimits(io)) catch null;
         }
 
         fn failBash(run: *Host.Run, slot: *Host.ExecutionSlot, phase: []const u8, err: anyerror) bool {
@@ -713,7 +691,7 @@ pub fn Bind(comptime Host: type) type {
                 closed.reclaim_at = retry_at;
                 return false;
             }
-            if (active.execution.reclaimCaptures(bashScratch(run), run.shared.allocator)) |failed| {
+            if (active.execution.reclaimCaptures(bashScratch(run))) |failed| {
                 const first_failure = !closed.reclaim_failed;
                 closed.reclaim_failed = true;
                 closed.reclaim_at = retry_at;

@@ -1,5 +1,4 @@
 pub const bash = @import("bash.zig");
-pub const bash_paths = @import("bash_paths.zig");
 pub const bash_group_scan = @import("bash_group_scan.zig");
 pub const BashLifecycle = @import("BashLifecycle.zig");
 pub const hosted = @import("server_hosted_actions.zig");

@@ -7,7 +7,6 @@ const platform = @import("platform.zig");
 const pages = @import("os/pages.zig");
 const system_path = @import("os/system_path.zig");
 const environment = @import("environment.zig");
-const bash_paths = @import("bash_paths.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const protocol = @import("protocol.zig");
 const BashLifecycle = @import("BashLifecycle.zig");
@@ -230,8 +229,6 @@ fn decodeObservation(observation: BashObservation) Term {
     };
 }
 
-var test_places: bash_paths.Places = undefined;
-
 test "native Bash observation agrees with reap for wide process exit values" {
     for ([_]struct { raw: c_int, expected: u8 }{
         .{ .raw = 2, .expected = 2 },
@@ -445,23 +442,15 @@ pub const Prepared = struct {
         self.base = null;
     }
 
-    pub fn scanPlaces(self: *const Prepared, facts: environment.HostFacts, scan: *bash_paths.Places) void {
-        scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
-    }
-
-    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places, pad: *const LaunchPad) !Execution {
+    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, pad: *const LaunchPad) !Execution {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        var plan = try self.planSpawn(arena.allocator(), facts, runtime_dir, scan);
-        defer plan.deinit();
+        var plan = try self.planSpawn(arena.allocator(), facts, runtime_dir);
         return plan.spawn(refused, pad);
     }
 
-    pub fn planSpawn(self: *Prepared, arena: std.mem.Allocator, facts: environment.HostFacts, runtime_dir: ?[]const u8, scan: *bash_paths.Places) !Spawn {
-        var spawn_plan = try self.makePlan(arena, .{ .directory = self.workspace.slice(), .facts = facts, .runtime_dir = runtime_dir }, self.base);
-        self.scanPlaces(facts, scan);
-        spawn_plan.named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
-        return spawn_plan;
+    pub fn planSpawn(self: *Prepared, arena: std.mem.Allocator, facts: environment.HostFacts, runtime_dir: ?[]const u8) !Spawn {
+        return self.makePlan(arena, .{ .directory = self.workspace.slice(), .facts = facts, .runtime_dir = runtime_dir }, self.base);
     }
 
     pub fn planShell(self: *Prepared, arena: std.mem.Allocator, settings: Launch) !Spawn {
@@ -475,26 +464,18 @@ pub const Prepared = struct {
         if (self.faults.arguments) block = padArguments(arena, block) catch return error.BashSpawnFailed;
         return .{
             .prepared = self,
-            .allocator = self.allocator,
             .environment_block = block,
             .path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed,
             .cwd = arena.dupeSentinel(u8, settings.directory, 0) catch return error.BashSpawnFailed,
-            .named = .{},
         };
     }
 };
 
 pub const Spawn = struct {
     prepared: *Prepared,
-    allocator: std.mem.Allocator,
     environment_block: environment.Block,
     path: [:0]u8,
     cwd: [:0]u8,
-    named: ?bash_paths.Named,
-
-    pub fn deinit(plan: *Spawn) void {
-        if (plan.named) |*named| named.release(plan.allocator);
-    }
 
     pub fn spawn(plan: *Spawn, refused: *ArgumentSizes, pad: *const LaunchPad) !Execution {
         const self = plan.prepared;
@@ -525,8 +506,6 @@ pub const Spawn = struct {
         self.stdout_capture = null;
         self.stderr_capture = null;
         self.stdin_capture = null;
-        const named = plan.named.?;
-        plan.named = null;
         const watch = rui_bash_exit_watch(pid);
         return .{
             .lifecycle = .start(started, self.timeout_ms),
@@ -543,8 +522,6 @@ pub const Spawn = struct {
             .timeout_ms = self.timeout_ms,
             .faults = self.faults,
             .stdin_capture = stdin_capture,
-            .session = self.session,
-            .named = named,
         };
     }
 };
@@ -609,8 +586,6 @@ pub const Execution = struct {
     service_fault_used: bool = false,
     reported_cutoff: bool = false,
     stdin_capture: ?OwnedFile = null,
-    session: protocol.Bounded(protocol.max_session_bytes) = .{},
-    named: bash_paths.Named = .{},
 
     pub const TerminationAttempt = struct {
         attempted: bool,
@@ -791,17 +766,15 @@ pub const Execution = struct {
         return code;
     }
 
-    pub fn reclaim(self: *Execution, scratch: Scratch, retention: *output_retention.Queue, allocator: std.mem.Allocator) !void {
-        _ = retention;
-        if (self.reclaimCaptures(scratch, allocator)) |failure| return failure.err;
+    pub fn reclaim(self: *Execution, scratch: Scratch) !void {
+        if (self.reclaimCaptures(scratch)) |failure| return failure.err;
     }
 
-    pub fn reclaimCaptures(self: *Execution, scratch: Scratch, allocator: std.mem.Allocator) ?CleanupFailure {
+    pub fn reclaimCaptures(self: *Execution, scratch: Scratch) ?CleanupFailure {
         std.debug.assert(self.retired());
         var first = cleanupOwnedFiles(scratch, &.{&self.stdin_capture});
         self.stdout_capture.reclaim(scratch, &first);
         self.stderr_capture.reclaim(scratch, &first);
-        self.named.release(allocator);
         return first;
     }
 
@@ -1988,7 +1961,7 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
     var prepared = try prepareForTest(scratch, ordinal, command);
     defer prepared.cleanup() catch unreachable;
     var refused: ArgumentSizes = .{};
-    var execution = try prepared.launch(default_facts, null, &refused, &test_places, &pad);
+    var execution = try prepared.launch(default_facts, null, &refused, &pad);
     try finishForTest(&execution, scratch, retention, out, Results);
 }
 
@@ -1996,7 +1969,7 @@ fn finishForTest(execution: *Execution, scratch: Scratch, retention: *output_ret
     var window: [copy_window_bytes]u8 = undefined;
     const service = .{ .execution = execution, .scratch = scratch, .window = &window };
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
-    defer execution.reclaim(scratch, retention, std.testing.allocator) catch unreachable;
+    defer execution.reclaim(scratch) catch unreachable;
     try testOutcome(execution, scratch, retention, out, Results);
 }
 
@@ -2089,11 +2062,11 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
         prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", index + 1, 1, .none);
         prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", index + 1, 1, .none);
         var refused: ArgumentSizes = .{};
-        var execution = try prepared.launch(default_facts, case.hint, &refused, &test_places, &pad);
+        var execution = try prepared.launch(default_facts, case.hint, &refused, &pad);
         var window: [copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
         try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), service, bash_service.retired);
-        defer execution.reclaim(scratch, &retention, std.testing.allocator) catch @panic("Bash execution cleanup failed");
+        defer execution.reclaim(scratch) catch @panic("Bash execution cleanup failed");
         var output: TestOutcome = undefined;
         try testOutcome(&execution, scratch, &retention, &output, @import("tool_result.zig").Results);
         try std.testing.expectEqual(store.ActionResolutionCode.succeeded, output.code);
@@ -2417,7 +2390,7 @@ test "an argument list the OS refuses reports the command and environment sizes"
     var refused: ArgumentSizes = .{};
     var pad = LaunchPad.init();
     defer pad.deinit();
-    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused, &test_places, &pad));
+    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused, &pad));
     const environment_bytes = "PATH=".len + system_path.fixed.len + 1 + "RUI_ADDRESS=k7m2qx".len + 1 + "RUI_STORE=/s".len + 1 + "RUI_FAULT_PADDING=".len + fault_padding_bytes + 1;
     try std.testing.expectEqual(ArgumentSizes{ .command = 4, .environment = environment_bytes, .variables = 4 }, refused);
     var message: [arguments_message_bytes]u8 = undefined;

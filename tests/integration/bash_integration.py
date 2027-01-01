@@ -142,6 +142,9 @@ def prove_stdin(state):
     store = state / "stdin-store"
     workspace = state / "stdin-workspace"
     workspace.mkdir()
+    nested = workspace / "nested"
+    nested.mkdir()
+    (nested / "AGENTS.md").write_text("UNREQUESTED_NESTED_RULE", encoding="utf-8")
     limit = 122880
     prefix = "`touch evaluated` $(touch substituted) 'single' \"double\"\n\x00\r\n"
     large = prefix + "x" * (limit - len(prefix.encode()) - 2) + "é"
@@ -161,7 +164,7 @@ def prove_stdin(state):
                              "closed": 0, "timeout": 0}
     cases = [
         ("large", {"cmd": f"{shlex.quote(sys.executable)} -c {shlex.quote(program)}", "stdin": large}, "succeeded"),
-        ("stdout-cut", {"cmd": "head -c 24000 /dev/zero | tr '\\0' o; printf short >&2"}, "succeeded"),
+        ("stdout-cut", {"cmd": ": ./nested/AGENTS.md; head -c 24000 /dev/zero | tr '\\0' o; printf short >&2"}, "succeeded"),
         ("stderr-cut", {"cmd": "printf short; head -c 24000 /dev/zero | tr '\\0' e >&2"}, "succeeded"),
         ("over", {"cmd": "touch forbidden-over-limit", "stdin": large + "z"}, "spawn_failed"),
         ("null", {"cmd": f"{shlex.quote(sys.executable)} -c {shlex.quote(probe)}", "stdin": None}, "succeeded"),
@@ -249,6 +252,7 @@ def prove_stdin(state):
             continuation = json.loads(endpoint.requests[-1])
             call = next(item for item in continuation["input"] if item.get("type") == "function_call")
             assert call["arguments"] == descriptors[name], (name, "continuation changed canonical input")
+            assert "UNREQUESTED_NESTED_RULE" not in json.dumps(continuation), (name, "command text loaded guidance")
             assert [item["output"] for item in continuation["input"] if item.get("type") == "function_call_output"] == [result]
         fixture.stop_host(host)
         host = None
