@@ -455,3 +455,63 @@ test "stored captures survive a compaction floor only for guidance and the first
         }
     }.run);
 }
+
+test "pending historical guidance and bound skills keep their order after reopen and compaction" {
+    try store_testing.forEachEngine(struct {
+        fn expectHistory(storage: *Store, binding: store_core.AttemptBinding, expected: []const []const u8) !void {
+            var view: store_testing.TestingPage = undefined;
+            try shared_fixtures.openCheckedView(storage, binding, &view);
+            defer view.close();
+            while (!try view.validateOutputsStep()) {}
+            _ = try view.coverage();
+            var cursor: shared_fixtures.TestingHistoryCursor = .{};
+            var buffer: [2048]u8 = undefined;
+            for (expected) |text| {
+                const entry = try cursor.next(&view) orelse return error.TestExpectedEqual;
+                try std.testing.expectEqualStrings(text, try shared_fixtures.renderTestingEntry(&view, entry, &buffer));
+            }
+            try std.testing.expect((try cursor.next(&view)) == null);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const root = "# AGENTS.md instructions for /gone\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+            const sub = "# AGENTS.md instructions for /gone/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
+            const session = before_reopen: {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const create = try store_testing.sessionConfiguration("history-config", "", "model-a");
+                const target = (try storage.configure(&create, .{})).accepted.session;
+                try store_testing.seedCatalog(&storage, target.slice(), "{\"entries\":[{\"name\":\"demo\",\"description\":\"Demo\",\"path\":\"/gone/demo/SKILL.md\"}]}", "Saved catalog");
+                try store_testing.submitTestMessage(&storage, &tmp, "first", "first", target.slice(), "first /demo");
+                const admission = try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key='first'", .{target.slice()});
+                try store_testing.seedBound(&storage, target.slice(), admission, .{
+                    .skills = &.{.{ .name = "demo", .bytes = "saved skill" }},
+                    .agents_md = &.{.{ .directory = "/gone", .text = root }},
+                });
+                try store_testing.captureAgentsMd(&storage, target.slice(), "/gone/sub", sub);
+                break :before_reopen target;
+            };
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const detail = @import("../../session_state.zig").detail;
+            const saved = try store_testing.queryText(detail.max_bytes, &storage, "SELECT detail FROM session_state WHERE session_ref=?1", .{session.slice()});
+            const state = detail.decode(saved.slice()).?;
+            try std.testing.expectEqual(2, state.pending.agents_md);
+            try std.testing.expectEqual(root.len + sub.len, state.pending.agents_md_bytes);
+            try std.testing.expectEqual(1, state.queue.?.skills);
+            try std.testing.expectEqual("saved skill".len, state.queue.?.weight.skill_bytes);
+            try store_testing.submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "later /demo");
+            const full = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const retained = [_][]const u8{ "Saved catalog", root, sub, "first /demo", "saved skill" };
+            const complete = retained ++ [_][]const u8{"later /demo"};
+            try expectHistory(&storage, full, &complete);
+            try storage.settleModelAttemptFailure(full, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.setHistoryFloorForTesting(&storage, compact.operation_id, "later /demo", 1);
+            try expectHistory(&storage, compact, &retained);
+        }
+    }.run);
+}

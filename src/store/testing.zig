@@ -1927,6 +1927,84 @@ pub fn submitTestMessage(
     try std.testing.expect(storage.submitMessageWithModel(&command, null, .{}) == .accepted);
 }
 
+const HistoricalSeed = struct {
+    const fixtures = @import("tests.zig");
+    const content = @import("domain/content.zig");
+    const Capture = @import("domain/creation.zig").Capture;
+    const Target = union(enum) {
+        metadata,
+        instruction: struct { metadata: u64, ordinal: u64 },
+        skill: struct { name: []const u8, admission: u64, position: u64 },
+        agents_md: []const u8,
+    };
+
+    pub const Guards = error{CorruptStore};
+    session: []const u8,
+    target: Target,
+    bytes: []const u8,
+    body: content.Import,
+    loaded: fixtures.TestingRound.head.Result = undefined,
+    saved: ?u64 = null,
+    derived: @import("domain/session_facts.zig").Derived(1) = undefined,
+
+    fn insert(storage: *Store, session: []const u8, target: Target, bytes: []const u8) !u64 {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        var seed: HistoricalSeed = .{ .session = session, .target = target, .bytes = bytes, .body = .ofBytes(bytes, false) };
+        try @import("transition.zig").apply(storage.bindToRef(session), fixtures.TestingScript(HistoricalSeed), &seed, .{});
+        return seed.saved.?;
+    }
+
+    pub fn step(self: *HistoricalSeed, r: anytype, ran: u32) !fixtures.TestingAsk {
+        if (ran == 0) {
+            r.read(fixtures.TestingRound.head, .{ .session_ref = self.session }, &self.loaded);
+            content.lookup(r, &self.body);
+            return .round;
+        }
+        const head = self.loaded.head;
+        if (self.saved != null) {
+            (try r.positions(head)).derived(self.derived.head(0) orelse return error.CorruptStore);
+            return .commit;
+        }
+        const id = try content.ContentCopy.saveBytes(r, &self.body, self.bytes) orelse return .round;
+        self.saved = id;
+        switch (self.target) {
+            .metadata => {},
+            .instruction => |source| {
+                const entry: @import("domain/skills.zig").Entry = .{ .catalog_content_id = source.metadata, .content_id = id, .text = self.body.sized() };
+                try entry.insert(r, head, source.ordinal);
+            },
+            .agents_md => |directory| {
+                const record: Capture = .{ .kind = .agents_md, .name_or_directory = directory, .content_id = id, .bytes = self.body.length };
+                try record.append(r, head, null);
+            },
+            .skill => |skill| {
+                const record: Capture = .{ .kind = .skill, .name_or_directory = skill.name, .content_id = id, .bytes = self.body.length };
+                try record.append(r, head, .{ .admission = skill.admission, .position = skill.position });
+                self.derived.queue(r, &.{head.ref});
+                return .round;
+            },
+        }
+        return .commit;
+    }
+};
+
+pub fn seedCatalog(storage: *Store, session: []const u8, encoded: []const u8, instruction: []const u8) !void {
+    const metadata = try HistoricalSeed.insert(storage, session, .metadata, encoded);
+    const ordinal = try queryU64(storage, "SELECT coalesce(max(entry_ordinal),0)+1 FROM conversation_entry WHERE session_ref=?1", .{session});
+    _ = try HistoricalSeed.insert(storage, session, .{ .instruction = .{ .metadata = metadata, .ordinal = ordinal } }, instruction);
+}
+
+pub fn captureAgentsMd(storage: *Store, session: []const u8, directory: []const u8, text: []const u8) !void {
+    _ = try HistoricalSeed.insert(storage, session, .{ .agents_md = directory }, text);
+}
+
+pub fn seedBound(storage: *Store, session: []const u8, admission_id: u64, bound: @import("domain/skills.zig").Bound) !void {
+    for (bound.skills, 1..) |skill, position| {
+        _ = try HistoricalSeed.insert(storage, session, .{ .skill = .{ .name = skill.name, .admission = admission_id, .position = position } }, skill.bytes);
+    }
+    for (bound.agents_md) |file| try captureAgentsMd(storage, session, file.directory, file.text);
+}
+
 pub fn submitTestMessageBound(
     storage: *Store,
     tmp: *std.testing.TmpDir,
