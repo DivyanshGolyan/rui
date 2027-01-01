@@ -373,7 +373,11 @@ test("connect waits for a missing socket and checks the child's instance when it
 	const { dir, executable } = startupFixture(t, receiptOnly);
 	const path = join(dir, "rui.sock");
 	writeFileSync(path, "");
-	const server = createServer((_request, reply) => reply.end(JSON.stringify({ instance: receiptInstance, store: "fixture" })));
+	const seen: (string | undefined)[] = [];
+	const server = createServer((request, reply) => {
+		seen.push(request.url);
+		reply.end(JSON.stringify({ version: WIRE_VERSION, instance: receiptInstance, store: "fixture" }));
+	});
 	const connections = channel("net.client.socket");
 	function removeBeforeConnect(message: unknown) {
 		if (!message || typeof message !== "object" || !("socket" in message) || !(message.socket instanceof Socket)) return;
@@ -388,6 +392,7 @@ test("connect waits for a missing socket and checks the child's instance when it
 	try {
 		rui = await Rui.connect({ providers: {}, interface: { dir } }, { binary: executable });
 		assert.equal(rui.hostInfo?.instance, receiptInstance);
+		assert.deepEqual(seen, ["/v1/host-info"]);
 	} finally {
 		connections.unsubscribe(removeBeforeConnect);
 		await rui?.close();
@@ -456,27 +461,34 @@ test("without its child's readiness receipt connect never probes an existing soc
 	}
 });
 
-test("a child's receipt must match the socket's instance before adoption", { timeout: 10_000 }, async (t) => {
-	const { dir: root, executable } = startupFixture(t, receiptOnly);
-	const seen: (string | string[] | undefined)[] = [];
-	const existing = createServer((request, reply) => {
-		seen.push(request.headers["x-rui-host-instance"]);
-		reply.end(JSON.stringify({ instance: "b".repeat(32), store: "/existing-store" }));
+for (const [reason, instance, version] of [
+	["a foreign instance", "b".repeat(32), WIRE_VERSION],
+	["a foreign wire version", receiptInstance, WIRE_VERSION === "00000000" ? "00000001" : "00000000"],
+	["a missing wire version", receiptInstance, undefined],
+] as const) {
+	test(`connect refuses ${reason} before adoption`, { timeout: 10_000 }, async (t) => {
+		const { dir, executable } = startupFixture(t, receiptOnly);
+		const seen: unknown[] = [];
+		const server = createServer((request, reply) => {
+			seen.push([request.url, request.headers["x-rui-host-instance"], request.headers["x-rui-wire-version"]]);
+			reply.end(JSON.stringify({ version, instance, store: "fixture" }));
+		});
+		server.listen(join(dir, "rui.sock"));
+		let adopted: Rui | undefined;
+		try {
+			await once(server, "listening");
+			await assert.rejects(async () => {
+				adopted = await Rui.connect({ providers: {}, interface: { dir } }, { binary: executable });
+			}, (error: unknown) => error instanceof RuiUnavailableError &&
+				(instance === receiptInstance ? /wire version/ : /readiness instance/).test(error.message));
+			assert.deepEqual(seen, [["/v1/host-info", receiptInstance, WIRE_VERSION]]);
+		} finally {
+			await adopted?.close();
+			server.closeAllConnections();
+			await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+		}
 	});
-	existing.listen(join(root, "rui.sock"));
-	let adopted: Rui | undefined;
-	try {
-		await once(existing, "listening");
-		await assert.rejects(async () => {
-			adopted = await connect(newStore(), { interface: { dir: root } }, { binary: executable });
-		}, (error: unknown) => error instanceof RuiUnavailableError && /readiness instance/.test(error.message));
-		assert.deepEqual(seen, [receiptInstance]);
-	} finally {
-		await adopted?.close();
-		existing.closeAllConnections();
-		await new Promise<void>((resolve, reject) => existing.close((error) => error ? reject(error) : resolve()));
-	}
-});
+}
 
 test("an explicitly named OpenAI environment source reaches the child, not the document", { skip }, async () => {
 	const name = "RUI_TS_OPENAI_SOURCE";

@@ -787,6 +787,7 @@ async function probe(launch: Launch, instance: string, signal: AbortSignal): Pro
 	if (reply === undefined) return undefined;
 	const info = JSON.parse(reply.toString("utf8")) as HostInfo;
 	if (info.instance !== instance) throw new RuiUnavailableError("the Host socket did not match the started child's readiness instance");
+	if (info.version !== WIRE_VERSION) throw new RuiUnavailableError("The Host wire version does not match this client. Use a matching Rui binary.");
 	return info;
 }
 
