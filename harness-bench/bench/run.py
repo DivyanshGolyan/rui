@@ -586,16 +586,34 @@ def measurement_rows(ledger, measured):
 
 
 def call_rows(lines, agents, expected):
+    opened, first_answers = set(), {}
     count = 0
     for count, line in enumerate(lines, 1):
         row = json.loads(line)
-        if (not isinstance(row, dict) or row.get('kind', '') not in (None, 'shell', 'read', 'edit') or
+        if (not isinstance(row, dict) or row.get('kind', '') not in (None, 'shell', 'read', 'edit', 'shell_open') or
                 row.get('proof') not in ('none', 'unproven', 'verified') or
                 type(row.get('cutoff', False)) is not bool or
                 any(type(row.get(key)) is not int or row[key] < 0 for key in ('agent', 'turn', 'call')) or
                 row['agent'] >= agents):
             raise ValueError(f'invalid call at row {count}')
+        agent = row['agent']
+        if row['kind'] == 'shell_open':
+            if (agent in opened or row.get('history') is not True or row['turn'] or row['call'] or
+                    row.get('cutoff') or row['proof'] != 'verified'):
+                raise ValueError(f'invalid shell setup at row {count}')
+            opened.add(agent)
+            continue
+        if row.get('history') is True:
+            if (row['kind'] is not None or row.get('cutoff') or row['proof'] != 'none' or
+                    row['call'] > 1 or (row['turn'] and row['call'])):
+                raise ValueError(f'invalid history answer at row {count}')
+            if row['turn'] == 0:
+                if agent in first_answers:
+                    raise ValueError(f'duplicate first history answer at row {count}')
+                first_answers[agent] = row['call']
         yield row
+    if opened != {agent for agent, call in first_answers.items() if call == 1}:
+        raise ValueError('shell setup and history answers do not match')
     if count != expected:
         raise ValueError(f'found {count} calls, the load generator reported {expected}')
 
