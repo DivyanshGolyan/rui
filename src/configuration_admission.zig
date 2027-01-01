@@ -249,12 +249,12 @@ test "tool picker replacement preserves arbitrary allowed and loaded intent acro
 test "tool picker replacement retains explicit empty singleton none and unreachable intent for admission" {
     const cases = [_]struct { allowed: []const []const u8, loaded: []const []const u8, selected: tool.Selection, want_allowed: []const u8, want_loaded: []const u8 }{
         .{ .allowed = &.{}, .loaded = &.{}, .selected = .empty, .want_allowed = "", .want_loaded = "" },
-        .{ .allowed = &.{ "bash", "none" }, .loaded = &.{ "bash", "none" }, .selected = .empty, .want_allowed = "none", .want_loaded = "none" },
-        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "find_tools", "lookup" }, .selected = .initOne(.find_tools), .want_allowed = "find_tools lookup", .want_loaded = "find_tools lookup" },
+        .{ .allowed = &.{ "none", "read_transcript" }, .loaded = &.{ "none", "read_transcript" }, .selected = .empty, .want_allowed = "none", .want_loaded = "none" },
+        .{ .allowed = &.{ "find_tools", "lookup", "read_transcript" }, .loaded = &.{ "find_tools", "lookup" }, .selected = .initOne(.find_tools), .want_allowed = "find_tools lookup", .want_loaded = "find_tools lookup" },
         .{ .allowed = &.{ "find_tools", "lookup" }, .loaded = &.{"lookup"}, .selected = .empty, .want_allowed = "lookup", .want_loaded = "lookup" },
-        .{ .allowed = &.{ "bash", "find_tools", "lookup" }, .loaded = &.{ "bash", "find_tools" }, .selected = .initOne(.bash), .want_allowed = "bash lookup", .want_loaded = "bash" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .selected = .initMany(&.{ .bash, .message_agent }), .want_allowed = "bash message_agent", .want_loaded = "bash" },
-        .{ .allowed = &.{"bash"}, .loaded = &.{}, .selected = .initOne(.bash), .want_allowed = "bash", .want_loaded = "" },
+        .{ .allowed = &.{ "find_tools", "lookup", "read_transcript" }, .loaded = &.{ "find_tools", "read_transcript" }, .selected = .initOne(.read_transcript), .want_allowed = "lookup read_transcript", .want_loaded = "read_transcript" },
+        .{ .allowed = &.{"read_transcript"}, .loaded = &.{"read_transcript"}, .selected = .initMany(&.{ .message_agent, .read_transcript }), .want_allowed = "message_agent read_transcript", .want_loaded = "read_transcript" },
+        .{ .allowed = &.{"read_transcript"}, .loaded = &.{}, .selected = .initOne(.read_transcript), .want_allowed = "read_transcript", .want_loaded = "" },
     };
     for (cases) |case| {
         const allowed = try ToolsField.of(case.allowed);
@@ -267,11 +267,11 @@ test "tool picker replacement retains explicit empty singleton none and unreacha
 }
 
 test "tool picker refuses invalid initial loaded membership before selection can repair it" {
-    const allowed = try ToolsField.of(&.{"bash"});
+    const allowed = try ToolsField.of(&.{"read_transcript"});
     for ([_][]const u8{ "lookup", "web_search" }) |invalid| {
-        var loaded = try ToolsField.of(&.{"bash"});
+        var loaded = try ToolsField.of(&.{"read_transcript"});
         try loaded.insert(invalid);
-        for ([_]tool.Selection{ .empty, .initOne(.bash), .full }) |selected| {
+        for ([_]tool.Selection{ .empty, .initOne(.read_transcript), .full }) |selected| {
             var edited: ToolEdit = .{};
             try std.testing.expectError(error.LoadedToolsNotAllowed, edited.replaceBuiltIns(&allowed, &loaded, selected));
             try std.testing.expectEqual(@as(u8, 0), edited.allowed.count);
@@ -288,7 +288,7 @@ test "tool picker refuses a full allowed set rather than truncating MCP names" {
     }
     const loaded = allowed;
     var edited: ToolEdit = .{};
-    try std.testing.expectError(error.InvalidJsonShape, edited.replaceBuiltIns(&allowed, &loaded, .initOne(.bash)));
+    try std.testing.expectError(error.InvalidJsonShape, edited.replaceBuiltIns(&allowed, &loaded, .initOne(.read_transcript)));
     try std.testing.expectEqual(@import("tool_name.zig").max_tools, allowed.count);
     try std.testing.expectEqualStrings(allowed.names.slice(), loaded.names.slice());
 }
@@ -300,9 +300,9 @@ test "tool picker adds allowed builtins without widening loaded intent" {
         selected: tool.Selection,
         want_allowed: []const u8,
     }{
-        .{ .allowed = &.{"bash"}, .loaded = &.{"bash"}, .selected = .initMany(&.{ .bash, .web_search }), .want_allowed = "bash web_search" },
+        .{ .allowed = &.{"read_transcript"}, .loaded = &.{"read_transcript"}, .selected = .initMany(&.{ .read_transcript, .web_search }), .want_allowed = "read_transcript web_search" },
         .{ .allowed = &.{ "find_tools", "lookup" }, .loaded = &.{"find_tools"}, .selected = .initMany(&.{ .find_tools, .web_search }), .want_allowed = "find_tools lookup web_search" },
-        .{ .allowed = &.{}, .loaded = &.{}, .selected = .initOne(.bash), .want_allowed = "bash" },
+        .{ .allowed = &.{}, .loaded = &.{}, .selected = .initOne(.read_transcript), .want_allowed = "read_transcript" },
     };
     for (cases) |case| {
         const allowed = try ToolsField.of(case.allowed);
@@ -537,12 +537,12 @@ test "a configuration chooses its connection after its token fields, and refuses
         .{ .reservation = "9223372036854775808", .saved = codex, .want = .{ .rejected = .invalid_output_reservation } },
         .{ .trigger = "0", .reservation = "x", .saved = codex, .want = .{ .rejected = .invalid_compaction_trigger } },
         .{ .tools = &.{}, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
-        .{ .tools = &.{ "bash", "web_search" }, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .tools = &.{ "read_transcript", "web_search" }, .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
         .{ .tools = &.{"web_search"}, .provider = "plain", .creation = "codex", .want = .{ .rejected = .provider_tool_missing } },
         .{ .tools = &.{"web_search"}, .provider = "work", .saved = chatgpt, .want = .{ .chosen = .{ "work", true } } },
         .{ .tools = &.{"lookup"}, .saved = codex, .want = .{ .rejected = .unknown_tool } },
-        .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .want = .{ .rejected = .unknown_tool } },
-        .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .lane = &servers, .want = .{ .rejected = .mcp_server_unavailable } },
+        .{ .tools = &.{ "lookup", "read_transcript" }, .saved = codex, .want = .{ .rejected = .unknown_tool } },
+        .{ .tools = &.{ "lookup", "read_transcript" }, .saved = codex, .lane = &servers, .want = .{ .rejected = .mcp_server_unavailable } },
         .{ .tools = &.{"lookup"}, .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .unknown_tool } },
     };
     for (cases) |case| {
