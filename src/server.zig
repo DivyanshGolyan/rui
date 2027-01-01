@@ -1984,6 +1984,11 @@ const HeaderReader = struct {
             error.UnknownRoute;
     }
 
+    fn readWireVersion(seen: *bool, value: []const u8) error{WrongWireVersion}!void {
+        if (!std.mem.eql(u8, value, protocol.wire_version)) return error.WrongWireVersion;
+        seen.* = true;
+    }
+
     fn parseLineFields(bytes: []const u8) !Header {
         var fields = std.mem.splitSequence(u8, bytes, "\r\n");
         _ = fields.next() orelse return error.InvalidRequestLine;
@@ -2006,7 +2011,7 @@ const HeaderReader = struct {
                     if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, token, " \t"), "Upgrade")) connection_ok = true;
                 }
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
-                wire_ok = std.mem.eql(u8, value, protocol.wire_version);
+                try readWireVersion(&wire_ok, value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Host-Instance")) {
                 if (instance != null) return error.DuplicateHostInstance;
                 instance = try protocol.parseInstanceId(value);
@@ -2044,7 +2049,7 @@ const HeaderReader = struct {
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
                 content_type_ok = protocol.isJsonContentType(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
-                wire_ok = std.mem.eql(u8, value, protocol.wire_version);
+                try readWireVersion(&wire_ok, value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
                 if (environment_bytes != null) return error.InvalidEnvironment;
                 environment_bytes = std.fmt.parseInt(u64, value, 10) catch return error.InvalidEnvironment;
@@ -2080,6 +2085,27 @@ const HeaderReader = struct {
         };
     }
 };
+
+test "POST requires every wire version field to match" {
+    try expectWireFields(.configure, "POST /v1/configure HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n");
+}
+
+test "a Line upgrade requires every wire version field to match" {
+    try expectWireFields(.line, "GET /v1/line HTTP/1.1\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n");
+}
+
+fn expectWireFields(route: Route, comptime head: []const u8) !void {
+    const current = "X-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n";
+    const foreign = "x-rui-wire-version: " ++ (if (comptime std.mem.eql(u8, protocol.wire_version, "00000000")) "00000001" else "00000000") ++ "\r\n";
+    const malformed = "X-Rui-Wire-Version: " ++ protocol.other_wire_version ++ "\r\n";
+    inline for (.{ current, current ++ current }) |fields| {
+        const header = try HeaderReader.parseFields(head ++ fields ++ "\r\n", route);
+        try std.testing.expectEqual(route, header.route);
+    }
+    inline for (.{ "", foreign, current ++ foreign, foreign ++ current, malformed ++ current }) |fields| {
+        try std.testing.expectError(error.WrongWireVersion, HeaderReader.parseFields(head ++ fields ++ "\r\n", route));
+    }
+}
 
 test "a line upgrade takes its one route and refuses malformed upgrade headers" {
     try std.testing.expectEqual(Route.line, try HeaderReader.parseRoute("GET /v1/line HTTP/1.1"));
