@@ -272,7 +272,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
     switch (command) {
         .session_start => _ = try configure(init, .{ .io = init.io }, parsed, null, true, null),
         .session_configure => _ = try configure(init, .{ .io = init.io }, parsed, null, false, null),
-        .session_send => try message(init, parsed, null, null),
+        .session_send => try message(init, parsed, null),
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
         .session_search => try searchSessions(init, parsed),
@@ -3302,23 +3302,17 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     var binding: new_session_selection.Binding = .{};
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var operands: ?[]const client.MessageOperand = null;
     if (input.creation()) |creation| {
         const intent: new_session_selection.Intent = .{ .provider = creation.provider, .model = creation.model };
         const snapshot: new_session_selection.Snapshot = .{ .intent = intent, .defaults = if (creation.preferences) blk: {
             const home = init.environ_map.get("HOME") orelse return homeRequired("fresh configuration with omitted defaults reads saved preferences");
             break :blk preferences.load(home) catch |err| return preferenceFailure(err);
         } else .{} };
-        if (start and !creation.binding) operands = try messageOperands(init, parsed);
-        input.store = selectedStoreWithDefaults(init, parsed.get("store"), &store_buffer, if (creation.preferences) &snapshot.defaults else null) catch |err| {
-            return if (creation.binding) err else storeFailure(err);
-        };
-        if (creation.binding) {
-            const readiness = overviewProviderReady(init, input.store);
-            const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
-            binding = try snapshot.headless(.init(readiness, if (status == .ready) &status.ready.capabilities.connections else null));
-            input.bind(binding.provider.slice(), binding.model.slice());
-        }
+        input.store = try selectedStoreWithDefaults(init, parsed.get("store"), &store_buffer, if (creation.preferences) &snapshot.defaults else null);
+        const readiness = overviewProviderReady(init, input.store);
+        const status: protocol_reply.HostStatus = if (intent.model == null or intent.provider == null) client.hostStatus(io, .{ .selected = input.store }, null) else .unavailable;
+        binding = try snapshot.headless(.init(readiness, if (status == .ready) &status.ready.capabilities.connections else null));
+        input.bind(binding.provider.slice(), binding.model.slice());
         input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
         if (creation.workspace_from_cwd) {
             var cwd = try std.Io.Dir.cwd().openDir(io, ".", .{});
@@ -3328,7 +3322,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         }
     }
     if (start) {
-        try message(init, parsed, input, operands);
+        try message(init, parsed, input);
         return false;
     }
     var step: ?client.Step = .store;
@@ -3378,12 +3372,8 @@ fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
     stderr.diagnostic("{f}", .{report});
 }
 
-fn messageOperands(init: std.process.Init, parsed: *const cli_args.Parsed) ![]const client.MessageOperand {
-    return @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
-}
-
-fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, operands: ?[]const client.MessageOperand) !void {
-    const input_operands = operands orelse try messageOperands(init, parsed);
+fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput) !void {
+    const input_operands = try @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
     var step: ?client.Step = .store;
     return messageWithStep(init, parsed, configuration, input_operands, &step) catch |err| {
         return if (step == .store) storeFailure(err) else err;

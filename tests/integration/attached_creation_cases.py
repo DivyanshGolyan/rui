@@ -119,8 +119,8 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
     def session_refs():
         return {row["reference"] for row in value("session", "list", "--store", directory)["sessions"]}
 
-    def creation_options(*, connection="codex", tools="bash", permission="ask"):
-        options = ["--model", "gpt-6-sol", "--tools", tools, "--loaded-tools", "bash",
+    def creation_options(*, connection="codex", tools="bash", loaded="bash", permission="ask"):
+        options = ["--model", "gpt-6-sol", "--tools", tools, "--loaded-tools", loaded,
                    "--permission-mode", permission, "--reasoning-effort", "low", "--compaction-trigger", "100000"]
         if connection is not None:
             options.extend(("--connection", connection))
@@ -268,6 +268,17 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         wait(direct["context"]["key"])
         assert configuration(direct_child)["parent"] == parent
         expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{direct_child}' AND source_kind IS NOT NULL", 1)
+        for door in ("configure", "start"):
+            created = invoke("session", door, "--store", directory, "--parent", parent,
+                             *creation_options(connection=None), input="saved child route" if door == "start" else None)
+            handle = announced(created)
+            child = json.loads(created.stdout)["context"]["session"]
+            assert configuration(child)["connection"] == "openai" != saved_parent["connection"]
+            if door == "start":
+                wait(handle)
+            replay = value("request", "recover", handle)
+            assert replay["answer"]["replayed"] and replay["context"]["session"] == child, replay
+            expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{child}' AND source_kind IS NOT NULL", int(door == "start"))
         narrow = value("session", "configure", "--store", directory, "--parent", parent, *creation_options())
         limited = narrow["context"]["session"]
         grant = configuration(limited)
@@ -293,7 +304,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         unknown = next(f"{number:06d}" for number in range(len(known) + 1) if f"{number:06d}" not in known)
         rejected_records = []
         cases = [
-            ("connection", parent, creation_options(connection=None), "missing_settings"),
+            ("loaded", parent, creation_options(loaded="find_tools"), "loaded_tools_not_in_tools"),
             ("workspace", parent, [*creation_options(), "--workspace", workspace], "parent_workspace_forbidden"),
             ("tools", parent, creation_options(tools="bash,web_search"), "tools_not_in_parent"),
             ("permission", parent, spec, "permission_mode_wider_than_parent"),
@@ -312,8 +323,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
             if name in ("tools", "permission"):
                 assert "parent" in rejected.stderr and "Nothing was created." in rejected.stderr, rejected
-            if name == "connection":
-                assert answer["missing"] == replay["missing"] == ["connection"], (answer, replay)
             assert session_refs() == before
             expect_count(f"SELECT count(*) FROM admission WHERE command_key='{handle}'", 0)
             rejected_records.append((handle, code))
@@ -344,9 +353,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                     assert rejected["answer"]["code"] == code, rejected
                     captured = json.loads(record.read_bytes())
                     assert captured["configuration"]["parent"] == selected, captured
-                    if name == "connection":
-                        assert "connection" not in captured["configuration"], captured
-                        assert rejected["answer"]["missing"] == ["connection"], rejected
+                    assert captured["configuration"]["connection"] == "codex", captured
                     if name == "workspace":
                         assert captured["configuration"]["workspace"] == str(workspace), captured
                     replay = value("request", "recover", "--store", directory, "--record", record,
