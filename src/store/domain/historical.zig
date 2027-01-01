@@ -1,4 +1,3 @@
-const legacy = @import("session_origin.zig");
 const ReplayEffort = @import("../../codec_abi.zig").ReplayEffort;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
@@ -8,7 +7,6 @@ const replay_wire = @import("replay_wire.zig");
 const std = @import("std");
 const EntryPoint = @import("../entry_point.zig").EntryPoint;
 const activity_read = @import("../../activity_read.zig");
-const workspace_path = @import("../../workspace_path.zig");
 const store_path = @import("../../store_path.zig");
 const content_string = @import("../../content_string.zig");
 const session_id = @import("../../session_id.zig");
@@ -99,7 +97,6 @@ pub const HistoricalSettings = struct {
     codec: provider_name.Codec,
     provider: connection.Name,
     model: Bounded(model_capability.max_model_bytes),
-    workspace: Bounded(workspace_path.max_bytes),
     store: Bounded(store_path.max_bytes),
     session: Bounded(session_id.max_reference_bytes),
     parent: ?Bounded(session_id.max_reference_bytes),
@@ -793,7 +790,6 @@ const SettingsRow = struct {
     provider: connection.Name,
     session: rsql.SessionHead,
     parent_ref: ?Bounded(session_id.max_reference_bytes),
-    workspace: *Bounded(workspace_path.max_bytes),
     compaction_trigger: ?u64,
     output_reservation: ?u64,
     output_limit: u32,
@@ -825,7 +821,7 @@ fn historicalSettings(comptime first: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT " ++ model_settlement_domain.standing_columns ++ ",r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
-            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider," ++ rsql.session_head_columns ++ ",s.parent_ref," ++ legacy.pathForBirth("s.birth_id") ++ " AS workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
+            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider," ++ rsql.session_head_columns ++ ",s.parent_ref,o.compaction_trigger,o.output_reservation,o.output_limit," ++
             operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,o.purpose," ++
             "o.starting_effort,state.prefix_seal," ++
             content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
@@ -1021,7 +1017,6 @@ pub const SettingsRead = struct {
             fn queue(visitor: *@This(), read: *SettingsRead, a: anytype) void {
                 const row = read.view.page.?.decoded(Row);
                 row.model = &read.out.model;
-                row.workspace = &read.out.workspace;
                 visitor.* = .{ .decoded = row, .owner = read };
                 reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id, .session = &read.view.binding.session }, visitor);
             }
