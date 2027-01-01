@@ -2577,14 +2577,41 @@ const CapturedFields = struct {
 };
 const CapturedBinding = struct { saved: protocol_reply.MutationIdentity, target: protocol_reply.MutationTarget };
 
-fn readCapturedBinding(io: std.Io, file: *std.Io.File) !CapturedBinding {
+fn checkSavedWire(version: []const u8) error{InvalidRequestRecord}!void {
+    if (version.len == protocol.wire_version.len) {
+        _ = hex_value.decodeLowerExact(protocol.wire_version.len / 2, version) catch return error.InvalidRequestRecord;
+        return;
+    }
+    var decimal: protocol_reply.JsonString(20) = .{};
+    decimal.value.set(version) catch return error.InvalidRequestRecord;
+    const released = protocol_reply.decimalId(decimal, false) catch return error.InvalidRequestRecord;
+    if (released == 3 or released > 51) return error.InvalidRequestRecord;
+}
+
+const CapturedVersion = struct { version: protocol_reply.JsonString(8) };
+
+fn readCapturedFields(comptime Fields: type, io: std.Io, file: *std.Io.File) !Fields {
     var input: [protocol.content_window_bytes]u8 = undefined;
     var file_reader = file.reader(io, &input);
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     var reader = std.json.Reader.init(fixed.allocator(), &file_reader.interface);
     defer reader.deinit();
-    const fields = std.json.parseFromTokenSourceLeaky(CapturedFields, fixed.allocator(), &reader, .{ .allocate = .alloc_if_needed, .max_value_len = protocol.max_store_bytes }) catch return file_reader.err orelse error.InvalidRequestRecord;
+    return std.json.parseFromTokenSourceLeaky(Fields, fixed.allocator(), &reader, .{
+        .allocate = .alloc_if_needed,
+        .max_value_len = protocol.max_store_bytes,
+        .ignore_unknown_fields = Fields == CapturedVersion,
+    }) catch return file_reader.err orelse error.InvalidRequestRecord;
+}
+
+fn readCapturedBinding(io: std.Io, file: *std.Io.File) !CapturedBinding {
+    const fields = readCapturedFields(CapturedFields, io, file) catch |err| {
+        if (err != error.InvalidRequestRecord) return err;
+        const saved = try readCapturedFields(CapturedVersion, io, file);
+        if (saved.version.eql(protocol.wire_version)) return error.InvalidRequestRecord;
+        try checkSavedWire(saved.version.slice());
+        return error.SavedRequestWireVersionMismatch;
+    };
     return capturedBinding(fields);
 }
 
@@ -2668,7 +2695,7 @@ fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.Muta
     };
     const parsed = try std.json.parseFromSlice(Fields, std.heap.c_allocator, head[0 .. kind_marker + 1], .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    _ = hex_value.decodeLowerExact(protocol.wire_version.len / 2, parsed.value.version) catch return error.InvalidRequestRecord;
+    try checkSavedWire(parsed.value.version);
     if (!std.mem.eql(u8, parsed.value.key, handle)) return error.InvalidRequestRecord;
     var store: @FieldType(protocol_reply.MutationIdentity, "store") = .{};
     try store.set(parsed.value.store);
@@ -7044,6 +7071,7 @@ test "saved request wire mismatch permits identity inspection but refuses recove
     const header = "{\"version\":\"" ++ foreign ++ "\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",";
     for ([_][]const u8{
         header ++ "\"kind\":\"configure\",\"configuration\":{\"workspace\":\"/old\"},\"reload_skills\":true}",
+        "{\"version\":\"22\",\"kind\":\"message\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",\"sender\":null,\"sender_handle\":null,\"text\":{\"state\":\"value\",\"value\":\"saved\"}}",
         header ++ "\"kind\":\"message\",\"text\":{\"state\":\"value\",\"value\":\"original\"}}",
     }) |body| {
         try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = body });
@@ -7054,12 +7082,48 @@ test "saved request wire mismatch permits identity inspection but refuses recove
     }
 }
 
-test "capture inspection rejects malformed versions and mismatched handles" {
+test "saved request wire diagnostics never admit an unknown Message field" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const foreign = if (comptime std.mem.eql(u8, protocol.wire_version, "1234abcd")) "2345bcde" else "1234abcd";
+    const prefix = "{\"version\":\"";
+    const message = "\",\"kind\":\"message\",\"store\":\"fixture\",\"key\":\"key\",\"session\":\"k7m2qx\",";
+    const sender = "\"sender\":null,\"sender_handle\":null,";
+    const text = "\"text\":{\"state\":\"value\",\"value\":\"original\"}}";
+    const Case = struct { body: []const u8, expected: anyerror };
+    for ([_]Case{
+        .{ .body = prefix ++ "22" ++ message ++ sender ++ text, .expected = error.SavedRequestWireVersionMismatch },
+        .{ .body = prefix ++ foreign ++ message ++ "\"sender\":{\"store\":\"fixture\",\"session\":\"k7m2qx\"},\"sender_handle\":\"peer\"," ++ text, .expected = error.SavedRequestWireVersionMismatch },
+        .{ .body = prefix ++ protocol.wire_version ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "zz" ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "0" ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "3" ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "52" ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "022" ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "1234ABCD" ++ message ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = "{" ++ sender ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "22" ++ message ++ sender ++ "\"version\":\"22\"," ++ text, .expected = error.InvalidRequestRecord },
+        .{ .body = prefix ++ "22" ++ message ++ sender, .expected = error.InvalidRequestRecord },
+    }) |case| {
+        var file = try tmp.dir.createFile(io, "request", .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, case.body, 0);
+        try std.testing.expectError(case.expected, readCapturedBinding(io, &file));
+    }
+}
+
+test "capture inspection recognizes released wire numbers and rejects malformed versions and mismatched handles" {
     const handle = "01234567-89ab-4cde-8012-3456789abcde";
     const suffix = "\",\"kind\":\"session_stop\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\"}";
-    inline for (.{ "1234abc", "1234abcde", "1234ABCD", "1234abcg" }) |version| {
+    inline for (.{ "1", "2", "4", "22", "51", "1234abcd" }) |version| {
+        const saved = try capturedIdentity("{\"version\":\"" ++ version ++ suffix, handle);
+        try std.testing.expectEqualStrings(handle, saved.key.slice());
+    }
+    inline for (.{ "", "0", "3", "01", "+1", "52", "100", "1234abc", "1234abcde", "1234ABCD", "1234abcg" }) |version| {
         try std.testing.expectError(error.InvalidRequestRecord, capturedIdentity("{\"version\":\"" ++ version ++ suffix, handle));
     }
+    try std.testing.expectError(error.DuplicateField, capturedIdentity("{\"version\":\"22\",\"version\":\"22" ++ suffix, handle));
     try std.testing.expectError(error.InvalidRequestRecord, capturedIdentity("{\"version\":\"1234abcd" ++ suffix, "01234567-89ab-4cde-8012-3456789abcdf"));
 }
 

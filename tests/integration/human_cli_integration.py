@@ -862,11 +862,11 @@ def terminal_bulk(master, command, marker=None, *, submit=True, draft=None, care
     return output
 
 
-def incompatible_capture(home, records, stop, route):
-    foreign = "1d1bc27b" if host_process.WIRE_VERSION != "1d1bc27b" else "b1d9f6ac"
-    handle = "01234567-89ab-4cde-8012-3456789abcdd"
+def incompatible_capture(home, records, route, saved):
+    assert saved["version"] != host_process.WIRE_VERSION
+    handle = saved["key"]
     record = records / f"{handle}.json"
-    original = json.dumps({**stop, "version": foreign, "key": handle}, separators=(",", ":")).encode()
+    original = json.dumps(saved, separators=(",", ":")).encode()
     record.write_bytes(original)
     record.chmod(0o600)
     routing = records / f"{handle}.json.routing"
@@ -1019,14 +1019,28 @@ int fsync(int fd) {
     assert recovered_stop["context"] == {"store": str(store.resolve()), "session": session,
         "key": stopped, "kind": "session_stop"}, recovered_stop
     assert recovered_stop["answer"]["status"] == "accepted", recovered_stop
-    foreign = incompatible_capture(home, records, stop, route.read_bytes())
+    foreign = "1d1bc27b" if host_process.WIRE_VERSION != "1d1bc27b" else "b1d9f6ac"
+    saved_route = route.read_bytes()
+    old_stop = incompatible_capture(home, records, saved_route,
+        {**stop, "version": foreign, "key": "01234567-89ab-4cde-8012-3456789abcdd"})
+    message = incompatible_capture(home, records, saved_route, {
+        "version": "22", "kind": "message", "store": str(store.resolve()), "key": "01234567-89ab-4cde-8012-3456789abcdc",
+        "session": session, "sender": None, "sender_handle": None, "text": {"state": "value", "value": "original"}})
+    creation = incompatible_capture(home, records, saved_route, {
+        "version": "22", "kind": "configure", "store": str(store.resolve()), "key": "01234567-89ab-4cde-8012-3456789abcdb",
+        "session": "", "configuration": {"workspace": "/old", "tools": ["bash"]}})
+    listed = json.loads(run(home, "request", "list"))
+    assert {old_stop, message, creation} <= set(listed), listed
     with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
         session], env={**os.environ, "HOME": str(home)},
     ) as (entered, master):
         read_terminal(master)
-        listing = terminal_step(master, "/requests", "Local recovery handles", composer=True)
+        terminal_step(master, "/requests", f"/result {message}")
+        listing = terminal_capture(master).completed
+        assert "Local recovery handles" in listing and f"/result {message}" in listing, listing
         assert handle in listing and failed_notice in listing and f"{stopped} (session_stop)" in listing, listing
-        assert f"{foreign} (session_stop)" in listing, listing
+        assert f"{old_stop} (session_stop)" in listing and f"{message} (message)" in listing, listing
+        assert creation not in listing, listing
         assert invalid not in listing and all(handle not in listing for handle in rejected_handles), listing
         terminal_step(master, "\x03", "Your chats keep working")
         assert entered.wait(timeout=5) == 0
