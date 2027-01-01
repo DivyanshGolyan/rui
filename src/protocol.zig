@@ -3013,6 +3013,20 @@ pub const parts_reference_shape = .{ "{\"type\":\"parts\",\"bytes\":\"", Hole.de
 
 pub const creation_configuration_shape = .{ ",\"configuration\":{\"connection\":\"", Hole{ .text = connection.max_name_bytes }, "\",\"model\":", Hole{ .string = max_model_bytes }, ",\"reasoning_effort\":", Hole{ .optional_tag = ReasoningEffort }, ",\"workspace\":", Hole{ .string = max_workspace_bytes }, ",\"tools\":", Hole{ .json = @import("creation_receipt_wire.zig").NamesJson }, ",\"loaded_tools\":", Hole{ .json = @import("creation_receipt_wire.zig").NamesJson }, ",\"permission_mode\":\"", Hole{ .tag = cli_value.PermissionMode }, "\",\"compaction_trigger\":", Hole.optional_id, "}" };
 
+pub fn writeCreationConfiguration(writer: *std.Io.Writer, config: *const @import("creation_receipt.zig").Configuration) !void {
+    const NamesJson = @import("creation_receipt_wire.zig").NamesJson;
+    try writeShape(writer, creation_configuration_shape, .{
+        config.connection.slice(),
+        config.model.slice(),
+        config.reasoning_effort,
+        config.workspace.slice(),
+        NamesJson{ .value = config.tools.slice() },
+        NamesJson{ .value = config.loaded_tools.slice() },
+        config.permission_mode,
+        config.compaction_trigger,
+    });
+}
+
 pub const ChatChoiceJson = struct {
     value: @import("chat_choice.zig").Choice,
 
@@ -3054,8 +3068,10 @@ pub const configuration_reply = struct {
     const created = command_observation_reply.revision;
     const addressed = command_observation_reply.existing_revision;
     pub const skills = .{ ",\"skills\":\"", Hole{ .tag = SkillsReloadStatus }, "\"" };
-    pub const accepted = accepted_head ++ created ++ .{execution};
-    pub const accepted_create = accepted_head ++ created ++ creation_configuration_shape ++ .{execution};
+    pub const accepted_create_head = accepted_head ++ created;
+    pub const accepted_create_tail = .{execution};
+    pub const accepted = accepted_create_head ++ accepted_create_tail;
+    pub const accepted_create = accepted_create_head ++ creation_configuration_shape ++ accepted_create_tail;
     pub const accepted_skills = accepted_head ++ addressed ++ skills ++ .{execution};
     pub const accepted_choice = accepted_head ++ addressed ++ ChatChoiceJson.member ++ .{execution};
     pub const rejected = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = ConfigurationRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, execution };
@@ -3068,10 +3084,10 @@ pub const message_reply = struct {
     const execution = ",\"execution\":{\"status\":\"queued\"}}";
     pub const admission = .{ ",\"admission\":\"", Hole.decimal, "\"" };
     pub const queue = .{ ",\"queue\":{\"status\":\"queued\",\"admission\":\"", Hole.decimal, "\"}" };
-    const accepted_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ admission;
-    const accepted_tail = .{ "},\"input\":", Hole{ .json = MessageInputJson } } ++ queue ++ .{execution};
-    pub const accepted = accepted_head ++ accepted_tail;
-    pub const accepted_create = accepted_head ++ creation_configuration_shape ++ accepted_tail;
+    pub const accepted_create_head = .{ head ++ "\"accepted\",\"replayed\":", Hole.boolean } ++ mutation_session ++ admission;
+    pub const accepted_create_tail = .{ "},\"input\":", Hole{ .json = MessageInputJson } } ++ queue ++ .{execution};
+    pub const accepted = accepted_create_head ++ accepted_create_tail;
+    pub const accepted_create = accepted_create_head ++ creation_configuration_shape ++ accepted_create_tail;
     const rejection = .{ head ++ "\"rejected\",\"replayed\":", Hole.boolean, ",\"session\":", Hole{ .string = max_session_bytes }, ",\"code\":\"", Hole{ .tag = MessageRejection }, "\",\"message\":", Hole{ .optional_string = @import("tool_record.zig").HostToolSet.max_refusal_message_bytes }, ",\"missing\":", Hole{ .optional_json = @import("required_settings.zig").Missing }, "},\"input\":" };
     pub const rejected = rejection ++ content_reference_shape ++ .{execution};
     pub const rejected_parts = rejection ++ parts_reference_shape ++ .{execution};

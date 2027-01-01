@@ -2174,11 +2174,11 @@ fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(Accepte
             try protocol.writeShape(writer, shapes.revision, .{ value.revision, value.created });
             if (value.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
             if (value.skills) |status| try protocol.writeShape(writer, protocol.configuration_reply.skills, .{status});
-            if (value.configuration) |*config| try writeConfiguration(writer, config);
+            if (value.configuration) |*config| try protocol.writeCreationConfiguration(writer, config);
         },
         .message => {
             try protocol.writeShape(writer, protocol.message_reply.admission, .{value.admission});
-            if (value.configuration) |*config| try writeConfiguration(writer, config);
+            if (value.configuration) |*config| try protocol.writeCreationConfiguration(writer, config);
         },
         .session_stop => try protocol.writeShape(writer, shapes.selection, .{ value.turn, value.admission_cutoff }),
         .session_archive => try protocol.writeShape(writer, shapes.archived, .{value.archived}),
@@ -2188,11 +2188,6 @@ fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(Accepte
         .action_background => try protocol.writeShape(writer, shapes.action_selection, .{ value.kind, value.position }),
         .model_interruption, .permission_decision => {},
     }
-}
-
-fn writeConfiguration(writer: *std.Io.Writer, config: *const @import("creation_receipt.zig").Configuration) !void {
-    const NamesJson = @import("creation_receipt_wire.zig").NamesJson;
-    try protocol.writeShape(writer, protocol.creation_configuration_shape, .{ config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), NamesJson{ .value = config.tools.slice() }, NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger });
 }
 
 pub fn validateInvocationDiagnostic(status: u16, version: []const u8, diagnostic: InvocationDiagnostic) error{InvalidResponse}!void {
