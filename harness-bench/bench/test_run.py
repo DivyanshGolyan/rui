@@ -163,9 +163,13 @@ class PiecesTest(unittest.TestCase):
     def test_shell_setup_requires_one_verified_open_in_history(self):
         setup = dict(agent=0, turn=0, call=0, kind='shell_open', history=True, proof='verified')
         history = dict(setup, call=1, kind=None, proof='none')
+        original = dict(history, call=0)
+        ordinary = [original, dict(original, turn=1)]
+        self.assertEqual(list(run.call_rows(map(json.dumps, ordinary), 1, 2)), ordinary)
         timed = dict(agent=0, turn=0, call=1, kind='edit', proof='verified')
         no_history = dict(agent=0, turn=0, call=0, kind='shell_open', proof='verified')
         for rows in ([setup, history, setup], [setup, history, history], [setup], [history],
+                     [original, setup, history], [setup, history, original], [original, original],
                      [no_history, timed], [setup, timed], [dict(setup, history=False), timed],
                      [dict(setup, history=1), history], [setup, dict(history, proof='verified')],
                      [dict(setup, proof='unproven'), history], [dict(setup, cutoff=True), history],
