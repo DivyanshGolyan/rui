@@ -13,8 +13,7 @@ const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const ContentReader = content_domain.ContentReader;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const testingPublicProjection = store_testing.testingPublicProjection;
 const TestingAsk = tests.TestingAsk;
@@ -170,12 +169,9 @@ test "real SQLite full during import publishes no canonical prefix" {
     try sqlite.exec(storage.sqliteDatabase(), limit);
     try std.testing.expectEqual(page_count, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA max_page_count"));
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(
+    var command = try sessionConfiguration(
         "full-import",
         "",
-        workspace,
         "model-a",
     );
     command.configuration.instructions = try testingContent(

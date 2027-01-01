@@ -11,8 +11,7 @@ const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const ContentReader = content_domain.ContentReader;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -185,9 +184,7 @@ test "a Bash call the Operation did not offer is rejected and keeps its descript
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration("unoffered-config", "", workspace, "model-a");
+    var command = try sessionConfiguration("unoffered-config", "", "model-a");
     command.configuration.tools.state = .value;
     command.configuration.tools = try .of(&.{});
     const reply = try storage.configure(&command, .{});

@@ -10,8 +10,7 @@ const sqlite = @import("../sqlite.zig");
 const rsql = @import("../rsql.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const sqlite_heap_bytes = sqlite.sqlite_heap_bytes;
 const testingStoreToolSet = store_testing.testingStoreToolSet;
 const testingStore = store_testing.testingSqliteStore;
@@ -111,12 +110,9 @@ test "an outside SQLite writer cannot take the open Store's lock" {
         c.sqlite3_exec(blocker, "BEGIN IMMEDIATE", null, null, null),
     );
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(
+    var command = try sessionConfiguration(
         "busy-save",
         "",
-        workspace,
         "model-a",
     );
     const configured = try storage.configure(&command, .{});
@@ -142,8 +138,6 @@ test "an opened Store keeps no SQLite cache it could release, empty or populated
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var database_buffer: [platform.max_database_path_bytes + 1:0]u8 = undefined;
     const database = try std.fmt.bufPrintSentinel(&database_buffer, "{s}/store.sqlite3", .{root}, 0);
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
     var last_session: ?[]const u8 = null;
     var session_buffer: [64]u8 = undefined;
     for ([_]usize{ 0, 64 }) |sessions| {
@@ -155,7 +149,7 @@ test "an opened Store keeps no SQLite cache it could release, empty or populated
         if (last_session) |session| try std.testing.expect((try storage.inspectSessionForTesting(session)).found);
         for (0..sessions) |index| {
             var name_buffer: [32]u8 = undefined;
-            var command = try completeConfiguration(try std.fmt.bufPrint(&name_buffer, "populate-{d}", .{index}), "", workspace, "model-a");
+            var command = try sessionConfiguration(try std.fmt.bufPrint(&name_buffer, "populate-{d}", .{index}), "", "model-a");
             const configured = try storage.configure(&command, .{});
             const session = configured.accepted.session.slice();
             @memcpy(session_buffer[0..session.len], session);

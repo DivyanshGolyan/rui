@@ -6,8 +6,7 @@ const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
 const skills_domain = @import("../domain/skills.zig");
 const store_testing = @import("../testing.zig");
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const configureTestSession = store_testing.configureTestSession;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -290,9 +289,7 @@ fn instructionSkillAndHostedText() !void {
         .encoded = "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}",
         .instruction = "Available skills: audit with instrword at /skills/audit/SKILL.md",
     } };
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var create = try completeConfiguration("search-kinds-config", "", workspace, "model-a");
+    var create = try sessionConfiguration("search-kinds-config", "", "model-a");
     const session = (try storage.configureWithInitialSkills(&create, null, &catalog, .{})).accepted.session;
     try store_testing.submitTestMessageBound(&storage, &tmp, "search-kinds-input", "search-kinds-input", session.slice(), "use the skill", .{ .skills = &.{
         .{ .name = "audit", .bytes = "Check every change for skillword first." },
@@ -611,8 +608,7 @@ test "corpus search keeps the original Message address when a Session is retried
 
 fn publishLinkedCorpusCalls(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, peer: []const u8, count: usize) !protocol.Bounded(protocol.max_session_bytes) {
     const fixtures = @import("../tests.zig");
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+    var create = try sessionConfiguration(key, "", "model-a");
     create.configuration.tools = try .of(&.{ "message_agent", "read_transcript" });
     create.configuration.permission_mode.state = .value;
     try create.configuration.permission_mode.value.set("bypass");

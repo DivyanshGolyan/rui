@@ -1,12 +1,10 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const std = @import("std");
-const protocol = @import("../../protocol.zig");
 const product_defaults = @import("../../product_defaults.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const testingStore = store_testing.testingSqliteStore;
 const TestingSteps = shared_fixtures.TestingSteps;
@@ -31,8 +29,7 @@ test "frozen context window lookup work is independent of catalog population" {
             if (variant != .missing) try store_testing.sqlite_only.exec(&storage, "INSERT INTO provider_model_fact(provider,model_id,context_window,efforts,generation) " ++
                 "VALUES('openai',?1,CASE WHEN ?2=1 THEN NULL ELSE ?3 END,0,?4)", .{ model, @intFromBool(variant == .null_window), saved_window, @as(u64, if (variant == .stale) 0 else 1) });
 
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const create = try completeConfiguration("indexed-window-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), model);
+            const create = try sessionConfiguration("indexed-window-config", "", model);
             var configuration_steps: TestingSteps = .{};
             const session = blk: {
                 configuration_steps.begin(storage.sqliteDatabase());

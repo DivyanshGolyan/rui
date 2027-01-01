@@ -162,11 +162,11 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             var old_host: store_core.HostTools = .{ .set_id = 0, .member_count = historical.records.len };
             _ = try saveToolSet(&storage, &historical, &old_host);
 
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try testing.completeConfiguration("external-session", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            var create = try testing.sessionConfiguration("external-session", "", "model-a");
             create.configuration.tools = try .of(&.{external.name});
             try create.configuration.permission_mode.value.set("ask");
             const first = (try storage.configure(&create, .{})).accepted.session;
+            try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_origin", .{}));
             try testing.submitTestMessage(&storage, &tmp, "old-input", "old-input", first.slice(), "Read a note");
             const old = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try saveHostToolSet(&storage, &tool_record.built_in_tool_set);

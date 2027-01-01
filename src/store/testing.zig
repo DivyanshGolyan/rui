@@ -1792,11 +1792,16 @@ fn bindFixtureArgs(statement: *sqlite.c.sqlite3_stmt, args: anytype) !void {
 }
 
 pub fn completeConfiguration(key: []const u8, session_ref: []const u8, workspace: []const u8, model: []const u8) !wire_request.ConfigureCommand {
+    var command = try sessionConfiguration(key, session_ref, model);
+    command.configuration.workspace.state = .value;
+    try command.configuration.workspace.value.set(workspace);
+    return command;
+}
+
+pub fn sessionConfiguration(key: []const u8, session_ref: []const u8, model: []const u8) !wire_request.ConfigureCommand {
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set(key);
     try command.session.set(session_ref);
-    command.configuration.workspace.state = .value;
-    try command.configuration.workspace.value.set(workspace);
     command.configuration.provider.state = .value;
     try command.configuration.provider.value.set("codex");
     command.configuration.model.state = .value;
