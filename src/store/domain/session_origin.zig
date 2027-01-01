@@ -15,7 +15,6 @@ pub fn pathForReference(comptime reference: []const u8) []const u8 {
     return pathForBirth("(SELECT original.birth_id FROM session original WHERE original.session_ref=" ++ reference ++ ")");
 }
 
-// No row means this is a new Workspace. A null key means its first publication is damaged.
 fn firstKeySql(comptime digest: []const u8, comptime workspace: []const u8) []const u8 {
     return "SELECT CASE WHEN initial.workspace_key=initial.created_seq AND published.created_seq=initial.created_seq THEN initial.workspace_key END AS workspace_key " ++
         "FROM session_origin initial @index(session_workspace_list) LEFT JOIN session published ON published.birth_id=initial.birth_id " ++
