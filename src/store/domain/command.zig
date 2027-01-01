@@ -263,33 +263,30 @@ fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.Cr
 fn admitPerson(
     a: anytype,
     target: *const rsql.SessionHead,
-    key: []const u8,
-    content_id: u64,
-    digest: *const [32]u8,
-    configured: ?*const configuration_domain.Applied,
-    answer: *StoredAnswer,
-    skills: sourced_input.Skills,
-    sized: Sized,
-) !u64 {
-    try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
-    return sourced_input.queue(a, target, .{ .person = .{ .key = key, .skills = skills } }, content_id, sized);
-}
-
-fn admitFromSession(
-    a: anytype,
-    sender: []const u8,
-    target: *const rsql.SessionHead,
-    key: []const u8,
+    person: @FieldType(sourced_input.Source, "person"),
     content_id: u64,
     digest: *const [32]u8,
     configured: ?*const configuration_domain.Applied,
     answer: *const StoredAnswer,
-    skills: sourced_input.Skills,
     sized: Sized,
 ) !u64 {
-    try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
-    if (!std.mem.eql(u8, sender, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = sender });
-    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .sender = sender, .skills = skills } }, content_id, sized);
+    try queueMessageCommand(a, target, person.key, content_id, digest, configured, answer);
+    return sourced_input.queue(a, target, .{ .person = person }, content_id, sized);
+}
+
+fn admitFromSession(
+    a: anytype,
+    target: *const rsql.SessionHead,
+    peer: @FieldType(sourced_input.Source, "peer"),
+    content_id: u64,
+    digest: *const [32]u8,
+    configured: ?*const configuration_domain.Applied,
+    answer: *const StoredAnswer,
+    sized: Sized,
+) !u64 {
+    try queueMessageCommand(a, target, peer.key, content_id, digest, configured, answer);
+    if (!std.mem.eql(u8, peer.sender, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = peer.sender });
+    return sourced_input.queue(a, target, .{ .peer = peer }, content_id, sized);
 }
 
 const name_first_sender_creator = rsql.Write(.{
@@ -855,7 +852,7 @@ pub const SubmitMessage = struct {
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
         t.answer = .{ .accepted = true };
         if (t.supersession) |pending| try pending.save(r, t.head);
-        const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
+        const admission_id = try admitPerson(r, &t.head, .{ .key = command.key.slice(), .skills = skillTotals(t.input.captured) }, text_id, &message.digest, configured, &t.answer, sized);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, null);
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
         t.admission_id = admission_id;
@@ -1168,7 +1165,7 @@ fn admitAgentMessage(
     captured: ?*const skills_domain.MessageCapture,
     sized: Sized,
 ) !skills_domain.SavingBound {
-    const admission_id = try admitFromSession(r, sender, receiver, key, text_id, digest, null, &.{ .accepted = true }, skillTotals(captured), sized);
+    const admission_id = try admitFromSession(r, receiver, .{ .sender = sender, .key = key, .skills = skillTotals(captured) }, text_id, digest, null, &.{ .accepted = true }, sized);
     return .of(admission_id, receiver, boundOf(captured));
 }
 
@@ -1618,21 +1615,6 @@ pub fn startAgentDigest(digest: *const [32]u8) [32]u8 {
     return sentDigest("rui/core/start_agent/v1", digest);
 }
 
-fn admitAgentTask(
-    a: anytype,
-    sender: []const u8,
-    applied: *const configuration_domain.Applied,
-    key: []const u8,
-    content_id: u64,
-    digest: *const [32]u8,
-    answer: *StoredAnswer,
-    skills: sourced_input.Skills,
-    sized: Sized,
-) !u64 {
-    answer.* = .{ .accepted = true, .revision = applied.revision, .created = true };
-    return try admitFromSession(a, sender, &applied.head, key, content_id, digest, applied, answer, skills, sized);
-}
-
 pub const FrozenInstall = struct {
     applied: *const configuration_domain.Applied,
     admission: ?u64 = null,
@@ -1687,12 +1669,13 @@ pub const FrozenInstall = struct {
             totals.count += 1;
             totals.bytes += capture.bytes;
         };
-        return if (request.action) |action| agent: {
+        if (request.action) |action| {
             var buffer: [idempotency_key.max_bytes]u8 = undefined;
             if (!request.command_key.eql(startAgentKey(&buffer, action.action_id)) or task.reference != .bytes or
                 !std.mem.eql(u8, digest, &startAgentDigest(&task.reference.bytes.digest))) return error.CorruptStore;
-            break :agent try admitAgentTask(r, &request.key.sender.ref, applied, key, task.content_id, digest, answer, totals, task.sized());
-        } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, answer, totals, task.sized());
+            return try admitFromSession(r, &applied.head, .{ .sender = &request.key.sender.ref, .key = key, .skills = totals }, task.content_id, digest, applied, answer, task.sized());
+        }
+        return try admitPerson(r, &applied.head, .{ .key = key, .skills = totals }, task.content_id, digest, applied, answer, task.sized());
     }
 };
 
