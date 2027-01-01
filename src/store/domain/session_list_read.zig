@@ -745,6 +745,7 @@ pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.firs
     report_domain.first_pick_content_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND session.created_seq>0";
 
 pub const list_rows = rsql.Read(.{
+    .compound = true,
     .sql = page_slots.statement(list_rows_source),
     .Args = page_slots.Args,
     .Row = ListRow,

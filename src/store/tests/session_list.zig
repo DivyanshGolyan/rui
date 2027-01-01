@@ -1121,9 +1121,18 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
                     const peer = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "delta-peer-{d}", .{count}));
                     ids[count] = peer.slice()[0..change_ring.id_bytes].*;
                 }
+                if (count == ids.len) {
+                    const installed = @import("../../tool_record.zig").built_in_tool_set;
+                    const opening = @import("../opening.zig");
+                    for (installed.records, 0..) |_, n| try opening.saveHostToolSet(&storage, &.{
+                        .records = installed.records[0..n],
+                        .digests = installed.digests[0..n],
+                    });
+                    try opening.saveHostToolSet(&storage, &installed);
+                }
                 var expected = ids;
                 if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess) else std.mem.reverse(change_ring.Id, expected[0..count]);
-                inline for (.{ "tool_record", "session", "session_revision" }) |table| {
+                inline for (.{ "tool_record", "session", "session_revision", "tool_set_member" }) |table| {
                     try store_testing.statisticsSay(&storage, table, .empty);
                     defer store_testing.restoreStatistics(&storage, table);
                     var next: ?protocol.ListSessions = .{ .since = since };
