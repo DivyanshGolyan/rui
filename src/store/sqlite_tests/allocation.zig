@@ -1,6 +1,5 @@
 const tests = @import("../tests.zig");
 const std = @import("std");
-const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
@@ -25,9 +24,7 @@ test "an engine OutOfMemory under configure, a skills reload or a catalog read a
             .encoded = try skills.encodeCatalog(arena.allocator(), saved),
             .instruction = try skills.initialInstruction(arena.allocator(), saved),
         } };
-        var path: [protocol.max_workspace_bytes]u8 = undefined;
-        const workspace = try store_testing.canonicalCwd(std.testing.io, &path);
-        var create = try store_testing.completeConfiguration("engine-oom", "", workspace, "model-a");
+        var create = try store_testing.sessionConfiguration("engine-oom", "", "model-a");
         create.configuration.tools = try .of(&.{"skill"});
         const session = (try storage.configureWithInitialSkills(&create, null, &initial, .{})).accepted.session;
         const candidate: skills_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} } } };
@@ -50,7 +47,7 @@ test "an engine OutOfMemory under configure, a skills reload or a catalog read a
         defer sqlite.testing_fail_next_insert = false;
         switch (door) {
             .configure => {
-                var update = try store_testing.completeConfiguration("engine-oom-update", session.slice(), workspace, "model-a");
+                var update = try store_testing.sessionConfiguration("engine-oom-update", session.slice(), "model-a");
                 update.configuration.tools = try .of(&.{"skill"});
                 try std.testing.expectError(error.OutOfMemory, storage.configure(&update, .{}));
             },

@@ -21,8 +21,7 @@ const ActionSettlement = action_domain.ActionSettlement;
 const AttemptBinding = store_core.AttemptBinding;
 const ConfigureReply = configuration_domain.ConfigureReply;
 const MessageReply = command_domain.MessageReply;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -78,15 +77,15 @@ test "a statement that fails after an entry point touched its Session fails and 
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const session = try configureTestSession(&storage, "key-fault-config");
+        const session = try store_testing.createSession(&storage, &try sessionConfiguration("key-fault-config", "", "model-a"));
+        try store_testing.expectNoOrigins(&storage);
         var fault: TestingStatementFault = .{ .sql = switch (route) {
             .configure => configuration_domain.update_session_sql,
             .message => sourced_input.person_sql,
         } };
         switch (route) {
             .configure => {
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var relabel = try completeConfiguration("key-fault-relabel", session.slice(), try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                var relabel = try sessionConfiguration("key-fault-relabel", session.slice(), "model-a");
                 relabel.configuration.label.state = .value;
                 try relabel.configuration.label.value.set("Relabelled");
                 fault.arm(storage.sqliteDatabase());
@@ -382,12 +381,9 @@ test "rollback failure fences mutation until fresh reopen restores committed fac
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration(
+    var configuration = try sessionConfiguration(
         "rollback-configure",
         "",
-        workspace,
         "model-a",
     );
     const message_file = try tmp.dir.createFile(std.testing.io, "rollback-message", .{ .read = true });
@@ -418,7 +414,7 @@ test "rollback failure fences mutation until fresh reopen restores committed fac
         try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
         try std.testing.expect(storage.isFenced());
         try std.testing.expectError(error.StoreFenced, storage.admitNextModelAttempt(.{}));
-        var later = try completeConfiguration("rollback-later", "", workspace, "model-a");
+        var later = try sessionConfiguration("rollback-later", "", "model-a");
         try std.testing.expect(try storage.configure(&later, .{}) == .infrastructure_failure);
         try storage.close();
     }

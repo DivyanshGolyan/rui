@@ -781,8 +781,7 @@ test "Activity failure details prove a sole timer publication and exclude mixed 
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-    var config = try store_testing.completeConfiguration("timer-page", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+    var config = try store_testing.sessionConfiguration("timer-page", "", "model-a");
     config.configuration.tools = try .of(&.{"timer"});
     const session = (try storage.configure(&config, .{})).accepted.session;
     try submitTestMessage(&storage, &tmp, "timer-start", "timer-start", session.slice(), "Start");

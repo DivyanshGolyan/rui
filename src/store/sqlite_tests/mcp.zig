@@ -13,9 +13,7 @@ const DispatchCapacity = action_domain.Capacity;
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
-const configureTestSession = store_testing.configureTestSession;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
 const completeSessionStop = tests.completeSessionStop;
@@ -34,9 +32,7 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
         var storage: Store = undefined;
         try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-        var command = try completeConfiguration("mcp-permission-config", "", workspace, "model-a");
+        var command = try sessionConfiguration("mcp-permission-config", "", "model-a");
         command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
         command.configuration.permission_mode.state = .value;
         try command.configuration.permission_mode.value.set(mode);
@@ -140,8 +136,7 @@ test "MCP invalid and removed calls share their batch rejection lookup rounds" {
             var storage: Store = undefined;
             try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            var command = try completeConfiguration("mcp-rounds-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            var command = try sessionConfiguration("mcp-rounds-config", "", "model-a");
             command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
             const configured = try storage.configure(&command, .{});
             try std.testing.expect(configured == .accepted);
@@ -188,15 +183,15 @@ test "MCP permission and core authorization coexist in one Turn" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("mixed-core-mcp", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try sessionConfiguration("mixed-core-mcp", "", "model-a");
     command.configuration.tools = try .of(&.{ "bash", "fetch_page", "message_agent", "start_agent" });
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
     const configured = try storage.configure(&command, .{});
     try std.testing.expect(configured == .accepted);
     const session = configured.accepted.session;
-    const recipient = try configureTestSession(&storage, "mixed-recipient");
+    const recipient = try store_testing.createSession(&storage, &try sessionConfiguration("mixed-recipient", "", "model-a"));
+    try store_testing.expectNoOrigins(&storage);
     try submitTestMessage(&storage, &tmp, "recipient-input", "recipient-key", recipient.slice(), "stay busy");
     _ = (try storage.admitNextModelAttempt(.{})).?;
     try submitTestMessage(&storage, &tmp, "mixed-input", "mixed-key", session.slice(), "fetch and delegate");
@@ -251,9 +246,8 @@ test "MCP work may settle before receipt of a parent stop" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "mcp-parent");
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configuration = try completeConfiguration("mcp-child", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    const parent = try store_testing.createSession(&storage, &try sessionConfiguration("mcp-parent", "", "model-a"));
+    var configuration = try sessionConfiguration("mcp-child", "", "model-a");
     configuration.configuration.tools = try .of(&.{"fetch_page"});
     configuration.configuration.permission_mode.state = .value;
     try configuration.configuration.permission_mode.value.set("bypass");
@@ -261,6 +255,7 @@ test "MCP work may settle before receipt of a parent stop" {
     try std.testing.expect(configured == .accepted);
     const child = configured.accepted.session;
     try store_testing.attach(&storage, parent.slice(), child.slice());
+    try store_testing.expectNoOrigins(&storage);
     try submitTestMessage(&storage, &tmp, "mcp-child-input", "mcp-child-input", child.slice(), "fetch");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(&storage, &tmp, model, "mcp-child-calls", &.{
@@ -293,8 +288,7 @@ const message_arguments: [2][]const u8 = .{ "{\\\"id\\\":\\\"zzzzzz\\\",\\\"text
 const stop_arguments: [2][]const u8 = .{ "{\\\"action\\\":\\\"1\\\"}", "{\"action\":\"1\"}" };
 
 fn queueCalls(storage: *Store, tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, names: []const []const u8) !void {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var configuration = try completeConfiguration("ready-calls", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var configuration = try sessionConfiguration("ready-calls", "", "model-a");
     configuration.configuration.tools = try .of(&.{ "bash", "fetch_page", "message_agent", "stop_action" });
     configuration.configuration.permission_mode.state = .value;
     try configuration.configuration.permission_mode.value.set("bypass");
@@ -392,8 +386,7 @@ test "every call, stop_action included, waits for a free execution slot" {
 }
 
 fn queueParallelCalls(storage: *Store, tmp: *std.testing.TmpDir, comptime key: []const u8, count: usize) !protocol.Bounded(protocol.max_session_bytes) {
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try sessionConfiguration(key, "", "model-a");
     command.configuration.tools = try .of(&.{ "fetch_page", "message_agent" });
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -474,8 +467,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("mcp-task", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try sessionConfiguration("mcp-task", "", "model-a");
     command.configuration.tools = try .of(&.{"fetch_page"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
@@ -534,10 +526,8 @@ test "a gone parent ends the MCP root walk at the last reference" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
-    var parent_command = try completeConfiguration("mcp-gone-parent", "", workspace, "model-a");
+    var parent_command = try sessionConfiguration("mcp-gone-parent", "", "model-a");
     parent_command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
     const parent_reply = try storage.configure(&parent_command, .{});
     try std.testing.expect(parent_reply == .accepted);

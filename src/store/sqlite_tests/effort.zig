@@ -14,9 +14,7 @@ const c = sqlite.c;
 const ConfigureReply = configuration_domain.ConfigureReply;
 const TestingPage = store_testing.TestingPage;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
-const configureTestSession = store_testing.configureTestSession;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const admitRetryForTesting = tests.admitRetryForTesting;
 const testSettings = tests.testSettings;
@@ -56,10 +54,8 @@ test "reasoning effort overrides are model-checked and frozen on each admitted O
     try testingStore(&storage, &tmp, std.testing.io);
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
-    var create = try completeConfiguration("effort-create", "", workspace, "gpt-6.1-sol");
+    var create = try sessionConfiguration("effort-create", "", "gpt-6.1-sol");
     create.configuration.reasoning_effort.state = .value;
     try create.configuration.reasoning_effort.value.set("high");
     const created = try storage.configure(&create, .{});
@@ -105,7 +101,8 @@ test "reasoning effort overrides are model-checked and frozen on each admitted O
     const revision_count = try testingRevisionEfforts(&storage, session.slice(), &revisions);
     try std.testing.expectEqualSlices(?protocol.ReasoningEffort, &.{ .high, .low, .medium, .medium }, revisions[0..revision_count]);
 
-    const unknown = try configureTestSession(&storage, "effort-unknown");
+    const unknown = try store_testing.createSession(&storage, &try sessionConfiguration("effort-unknown", "", "model-a"));
+    try store_testing.expectNoOrigins(&storage);
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), (try storage.inspectSessionForTesting(unknown.slice())).reasoning_effort);
     for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
         var key: [64]u8 = undefined;
@@ -146,9 +143,7 @@ test "an exhausted Attempt still retains its effort refusal for the next Operati
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var create = try completeConfiguration("exhausted-effort-create", "", workspace, "model-a");
+    var create = try sessionConfiguration("exhausted-effort-create", "", "model-a");
     create.configuration.reasoning_effort.state = .value;
     try create.configuration.reasoning_effort.value.set("low");
     const session = (try storage.configure(&create, .{})).accepted.session;
@@ -186,8 +181,7 @@ test "configure choice remains the accepted revision after later edits" {
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var create = try completeConfiguration("receipt-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.1-sol");
+    var create = try sessionConfiguration("receipt-create", "", "gpt-6.1-sol");
     const created = (try storage.configure(&create, .{})).accepted;
     try std.testing.expect(created.choice == null);
     const session = created.session;

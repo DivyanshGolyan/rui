@@ -12,8 +12,7 @@ const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const completeMessage = store_testing.completeMessage;
 const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -35,8 +34,7 @@ test "a fresh Store creates a Session with instructions, an output schema and th
         try texts.put(std.testing.allocator, text, {});
     const tool_texts: u64 = texts.count();
     try std.testing.expectEqual(tool_texts, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var command = try completeConfiguration("fresh-tool-texts", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    var command = try sessionConfiguration("fresh-tool-texts", "", "model-a");
     command.configuration.instructions = try testingBytesContent(&tmp, "fresh-instructions", "Be brief.");
     command.configuration.output_schema = try testingBytesContent(&tmp, "fresh-schema", "{\"type\":\"object\"}");
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
@@ -54,8 +52,9 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const good = try configureTestSession(&storage, "intact");
-        const bad = try configureTestSession(&storage, "victim");
+        const good = try store_testing.createSession(&storage, &try sessionConfiguration("intact", "", "model-a"));
+        const bad = try store_testing.createSession(&storage, &try sessionConfiguration("victim", "", "model-a"));
+        try store_testing.expectNoOrigins(&storage);
         var edit: wire_request.ConfigureCommand = .{ .session = bad, .key = try .from("first") };
         edit.configuration.label.state = .value;
         try edit.configuration.label.value.set("new");
@@ -87,8 +86,7 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
         if (kind == .import_call) try tests.settleImportedCallsForTesting(&storage, &tmp, opened, "imported-calls", &imported_calls, item);
         var sender: @import("../domain/action.zig").ActionAttemptBinding = undefined;
         if (kind == .delivery) {
-            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
-            var config = try completeConfiguration("sender", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            var config = try sessionConfiguration("sender", "", "model-a");
             config.configuration.tools = try .of(&.{"message_agent"});
             const from = (try storage.configure(&config, .{})).accepted.session;
             try submitTestMessage(&storage, &tmp, "sender-input", "sender-input", from.slice(), "send");
@@ -216,9 +214,8 @@ test "a failed revision write rolls back the compaction choice" {
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
         try storage.saveModelFacts(&.{.{ .provider = "openai", .id = "wide-model", .context_window = 1000000, .efforts = .{} }}, null, null);
-        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "wide-model");
+        var create = try sessionConfiguration("choice-rollback-create", "", "wide-model");
         create.configuration.compaction_trigger.state = .omitted;
         session = (try storage.configure(&create, .{})).accepted.session;
         revision = (try storage.inspectSessionForTesting(session.slice())).revision;
@@ -260,8 +257,7 @@ test "a failed instruction revision write commits neither the revision nor its i
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var create = try completeConfiguration("instruction-atomic-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.2-astra");
+        var create = try sessionConfiguration("instruction-atomic-create", "", "gpt-6.2-astra");
         create.configuration.instructions = try testingBytesContent(&tmp, "instruction-atomic-create-text", "Be brief.");
         session = (try storage.configure(&create, .{})).accepted.session;
         const observed = try storage.inspectSessionForTesting(session.slice());
@@ -395,9 +391,7 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
 test "persisted settings survive reopen and a corrupt canonical provider damages its Session, not the Store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var configuration = try completeConfiguration("provider-reopen", "", workspace, "model-a");
+    var configuration = try sessionConfiguration("provider-reopen", "", "model-a");
     configuration.configuration.tools.state = .value;
     configuration.configuration.tools = try .of(&.{"bash"});
     configuration.configuration.permission_mode.state = .value;
