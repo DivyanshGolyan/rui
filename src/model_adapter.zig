@@ -26,14 +26,9 @@ const stderr = @import("stderr.zig");
 const tools = @import("tool_record.zig");
 const bundled_tools = @import("build_options").bundled_tools;
 
-const builtin_summary_instructions = if (bundled_tools)
-    "This conversation is about to be compacted: your summary will replace everything before it. " ++
-        "Write the summary you would need to continue the work without the history: the user's goals and constraints, " ++
-        "decisions made and why, the current state (files changed, commands run and their results), what is unfinished, " ++
-        "and the next step. Keep exact names, paths, numbers and error messages. Leave out what no longer matters."
-else
+const builtin_summary_instructions =
     "Your summary will replace the earlier conversation. Preserve the user's goals and constraints, " ++
-        "key details, decisions and their reasons, what remains unresolved, and the next step.";
+    "key details, decisions and their reasons, what remains unresolved, and the next step.";
 
 const ScratchBudget = provider.ScratchBudget;
 const PreparedRequest = provider.PreparedRequest;
@@ -2077,20 +2072,7 @@ const PreparationTestSetup = struct {
     }
 
     fn configure(self: *PreparationTestSetup, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-        var command: wire_request.ConfigureCommand = .{};
-        try command.key.set(key);
-        command.configuration.workspace.state = .value;
-        try command.configuration.workspace.value.set(self.workspace);
-        command.configuration.provider.state = .value;
-        try command.configuration.provider.value.set("codex");
-        command.configuration.model.state = .value;
-        try command.configuration.model.value.set("model-a");
-        command.configuration.tools = try .of(&.{ "bash", "web_search" });
-        command.configuration.permission_mode.state = .value;
-        try command.configuration.permission_mode.value.set("bypass");
-        command.configuration.compaction_trigger.state = .value;
-        try command.configuration.compaction_trigger.value.set("115200");
-        command.configuration.reasoning_effort.state = .explicit_null;
+        var command = try store.testing.completeConfiguration(key, "", self.workspace, "model-a");
         const configured = try self.storage.configure(&command, .{});
         try std.testing.expect(configured == .accepted);
         try std.testing.expect(protocol.validSessionId(configured.accepted.session.slice()));
@@ -4711,7 +4693,8 @@ test "a Session with compaction instructions asks for a summary in place of the 
     const request = try drainPreparation(&prep, &setup.storage, 1, 1, 16384);
     defer std.testing.allocator.free(request.bytes);
     try std.testing.expect(prep.settings.operation == .compaction and prep.settings.compaction_instructions != null);
-    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "Keep every ledger number.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request.bytes, "Keep every ledger number."));
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, builtin_summary_instructions) == null);
     try std.testing.expect(std.mem.indexOf(u8, request.bytes, ",\"tool_choice\":\"none\"") != null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "compaction_trigger"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "context_management"));
@@ -4744,9 +4727,9 @@ test "an open-responses Session with no compaction instructions asks for a summa
     defer std.testing.allocator.free(request.bytes);
     try std.testing.expect(prep.settings.operation == .compaction and prep.settings.compaction_instructions == null);
     try std.testing.expectEqual(store.ModelOperationKind.assistant_response, prep.settings.decodedAs());
-    try std.testing.expect(std.mem.indexOf(u8, request.bytes, builtin_summary_instructions) != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request.bytes, "Your summary will replace the earlier conversation. Preserve the user's goals and constraints, key details, decisions and their reasons, what remains unresolved, and the next step."));
     try std.testing.expectEqual(bundled_tools, std.mem.indexOf(u8, request.bytes, "\"name\":\"bash\"") != null);
-    try std.testing.expectEqual(bundled_tools, std.mem.indexOf(u8, request.bytes, "files changed, commands run") != null);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "files changed, commands run") == null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "tool_choice"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "compaction_trigger"));
 }
