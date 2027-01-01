@@ -250,7 +250,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
             if (facts.cut_off) return std.fmt.bufPrint(buffer, "Your reply reached its length limit, so this call to '{s}' was cut off and did not run. Send the content in several smaller calls.", .{facts.tool.?.name});
             if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
             if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github': provide a supported GitHub.com URL with optional watch settings, or describe alone.";
-            if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
+            if (facts.read_image == false) return @import("read_image_arguments.zig").invalid_text;
             if (facts.invalid_json_arguments) return std.fmt.bufPrint(buffer, "Invalid arguments for tool '{s}': the arguments are not one well-formed JSON object.", .{facts.tool.?.name});
             if (facts.message_agent) |check| return switch (check.rejected) {
                 inline else => |value| "Invalid arguments for tool 'message_agent': " ++ comptime value.text() ++ ".",

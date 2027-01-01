@@ -1283,9 +1283,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         if (runner == .bash) {
                             try std.testing.expectEqualStrings(workspace, input.runner.bash.workspace.slice());
-                        } else if (runner == .read_image) {
-                            try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
-                        } else if (runner == .github_pr_watch or runner == .timer) {
+                        } else if (runner == .read_image or runner == .github_pr_watch or runner == .timer) {
                             try std.testing.expectEqualStrings(@tagName(runner), @tagName(input.runner));
                         } else {
                             try std.testing.expect(input.runner.mcp.parent == null);
@@ -1389,7 +1387,7 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
     }.run);
 }
 
-test "read_image exact permission frozen workspace capacity background and stop share the Action owner" {
+test "read_image exact permission frozen arguments capacity background and stop share the Action owner" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |background| {
@@ -1471,7 +1469,9 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 const applied = try storage.configure(&update, .{});
                 try std.testing.expect(applied == .accepted and !applied.accepted.replayed);
                 try storage.readActionExecutionInput(.read_image, binding, &input);
-                try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
+                try std.testing.expect(input.runner == .read_image);
+                try std.testing.expectEqual(@as(u64, 1234), input.timeout_ms);
+                try expectContent(&storage, input.arguments, "{\"path\":\"/repo/missing.png\"}");
                 var wrong = binding;
                 wrong.turn_id += 1;
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, wrong, &input));

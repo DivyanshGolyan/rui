@@ -22,7 +22,7 @@ from bash_fixture import action_for, allow, rows
 
 CASES = (
     "ask-missing", "deny-missing", "deny-fifo", "stop-pending", "background-pending",
-    "missing", "directory", "fifo", "text", "gif", "empty", "truncated-png",
+    "relative", "missing", "directory", "fifo", "text", "gif", "empty", "truncated-png",
     "truncated-jpeg", "oversized", "mcp-mixed", "unsupported-retained",
 )
 PNG = fixture.ROOT / "src/codecs/fixtures/image-input/pixel.png"
@@ -34,7 +34,9 @@ def prove_case(root, name):
     workspace = state / "workspace"
     workspace.mkdir()
     source = workspace / "input.bin"
-    if name in ("fifo", "deny-fifo"):
+    if name == "relative":
+        source.write_bytes(PNG.read_bytes())
+    elif name in ("fifo", "deny-fifo"):
         os.mkfifo(source)
     elif name == "directory":
         source.mkdir()
@@ -53,7 +55,7 @@ def prove_case(root, name):
             cap = re.search(r"max_bytes: u64 = ([0-9_]+)", limits)
             assert cap is not None, "input_media.Limits.max_bytes moved"
             output.truncate(int(cap[1].replace("_", "")) + 1)
-    arguments = json.dumps({"path": str(source)})
+    arguments = json.dumps({"path": source.name if name == "relative" else str(source)})
     call_id = name + "-call"
     responses = [
         fixture.sse_tool_calls(name, [("read_image", call_id, arguments)]),
@@ -70,7 +72,8 @@ def prove_case(root, name):
     try:
         store = state / "store"
         pending = name.startswith(("ask-", "deny-")) or name.endswith("-pending")
-        tracer = os_semantics.file_access_tracer() if pending else None
+        ask = pending or name == "relative"
+        tracer = os_semantics.file_access_tracer() if ask else None
         trace = state / "file-access.trace"
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"
         if tracer:
@@ -81,7 +84,7 @@ def prove_case(root, name):
             )[0])
         else:
             processes.append(fixture.start_host(store, url, call_ceiling=2))
-            if pending:
+            if ask:
                 print(name + ": syscall witness unavailable (Linux strace required)")
 
         def assert_no_file_access():
@@ -93,7 +96,7 @@ def prove_case(root, name):
             "session", "configure", "--store", store, "--workspace", workspace,
             "--record", state / "configure.json", "--key", "configure",
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "read_image",
-            "--permission-mode", "ask" if pending else "bypass",
+            "--permission-mode", "ask" if ask else "bypass",
         )
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["context"]["session"]
@@ -109,6 +112,21 @@ def prove_case(root, name):
             return fixture.wait_for(check, name + ": " + description, deadline=deadline)
 
         fixture.message(state, store, "message", session, "Read the image")
+        if name == "relative":
+            def rejected():
+                observed = fixture.observe(store, "message", deadline=deadline)
+                assert observed["state"] != "waiting_for_permission", observed
+                return observed["state"] == "completed"
+
+            wait(rejected, "relative path rejection before permission")
+            report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+            call, = report["full"]["tool_calls"]
+            assert call["rejection"] == "invalid_arguments" and not report["full"]["actions"], report
+            output, = [item for item in json.loads(endpoint.requests[1])["input"] if item.get("type") == "function_call_output"]
+            assert output["call_id"] == call_id and "absolute Host-local path" in output["output"], output
+            assert_no_file_access()
+            print("read_image rejected a relative path before permission")
+            return
         action = None
         expected = "failed"
         if pending:

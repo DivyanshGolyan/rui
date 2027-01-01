@@ -1,7 +1,8 @@
 const std = @import("std");
-pub const Path = @import("bounded.zig").Bounded(@import("workspace_path.zig").max_bytes);
+pub const Path = @import("bounded.zig").Bounded(max_path_bytes);
 pub const max_argument_bytes = 32 * 1024;
-const max_path_bytes = @import("workspace_path.zig").max_bytes;
+const max_path_bytes = 4096;
+pub const invalid_text = std.fmt.comptimePrint("Invalid arguments for tool 'read_image': expected only an absolute Host-local path string of at most {d} UTF-8 bytes.", .{max_path_bytes});
 
 pub fn valid(source: anytype) !bool {
     return parseInto(source, null);
@@ -66,6 +67,7 @@ fn parseInto(source: anytype, out: ?*Path) !bool {
                 },
                 .path => {
                     if (bytes.len > max_path_bytes - path_length) return false;
+                    if (path_length == 0 and bytes.len != 0 and bytes[0] != '/') return false;
                     utf8.feed(bytes) catch return false;
                     for (bytes) |byte| {
                         if (byte == 0) return false;
@@ -100,7 +102,7 @@ fn parseInto(source: anytype, out: ?*Path) !bool {
     }
 }
 
-test "read_image typed arguments accept only one bounded local path string" {
+test "read_image typed arguments accept only one bounded absolute local path string" {
     const Source = struct {
         bytes: []const u8,
         at: usize = 0,
@@ -114,35 +116,52 @@ test "read_image typed arguments accept only one bounded local path string" {
         }
     };
     var path: Path = .{};
-    for ([_][]const u8{ "{\"path\":\"pixel.png\"}", "{\"path\":\"/tmp/caf\\u00e9.jpg\"}" }) |bytes| {
+    for ([_][]const u8{ "{\"path\":\"\\u002fpixel.png\"}", "{\"path\":\"\\/pixel.png\"}", "{\"path\":\"/tmp/caf\\u00e9.jpg\"}" }) |bytes| {
         var source: Source = .{ .bytes = bytes };
+        try std.testing.expect(try valid(&source));
+        source.at = 0;
         try std.testing.expect(try parse(&source, &path));
     }
     try std.testing.expectEqualStrings("/tmp/café.jpg", path.slice());
     for ([_][]const u8{
-        "{}",                              "null",                            "[]",                                       "{\"path\":1}",             "{\"path\":null}",           "{\"path\":\"\"}",
-        "{\"path\":\"a\",\"other\":true}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"https://example.com/a.png\"}", "{\"path\":\"a\\u0000b\"}", "{\"path\":\"a\"} trailing", "{\"path\":\"\xff\"}",
+        "{}",
+        "null",
+        "[]",
+        "{\"path\":1}",
+        "{\"path\":null}",
+        "{\"path\":\"\"}",
+        "{\"path\":\"pixel.png\"}",
+        "{\"path\":\"../pixel.png\"}",
+        "{\"path\":\"\\u002epixel.png\"}",
+        "{\"path\":\"/a\",\"other\":true}",
+        "{\"path\":\"/a\",\"path\":\"/b\"}",
+        "{\"path\":\"https://example.com/a.png\"}",
+        "{\"path\":\"/a\\u0000b\"}",
+        "{\"path\":\"/a\"} trailing",
+        "{\"path\":\"/\xff\"}",
     }) |bytes| {
         var source: Source = .{ .bytes = bytes };
+        try std.testing.expect(!try valid(&source));
+        source.at = 0;
         try std.testing.expect(!try parse(&source, &path));
     }
     var boundary: [4096 + 11]u8 = undefined;
-    @memcpy(boundary[0..9], "{\"path\":\"");
-    @memset(boundary[9..][0..4096], 'p');
+    @memcpy(boundary[0..10], "{\"path\":\"/");
+    @memset(boundary[10..][0..4095], 'p');
     @memcpy(boundary[9 + 4096 ..], "\"}");
     var maximum: Source = .{ .bytes = &boundary };
     try std.testing.expect(try parse(&maximum, &path));
     try std.testing.expectEqual(@as(usize, 4096), path.slice().len);
     var excessive: [4096 + 12]u8 = undefined;
-    @memcpy(excessive[0..9], "{\"path\":\"");
-    @memset(excessive[9..][0..4097], 'p');
+    @memcpy(excessive[0..10], "{\"path\":\"/");
+    @memset(excessive[10..][0..4096], 'p');
     @memcpy(excessive[9 + 4097 ..], "\"}");
     var oversized: Source = .{ .bytes = &excessive };
     try std.testing.expect(!try parse(&oversized, &path));
     for ([_][]const u8{ "é.png", "\\u00e9.png", "\\u0000.png", "://image.png" }) |suffix| {
         var bytes: [512]u8 = undefined;
-        @memcpy(bytes[0..9], "{\"path\":\"");
-        @memset(bytes[9..255], 'p');
+        @memcpy(bytes[0..10], "{\"path\":\"/");
+        @memset(bytes[10..255], 'p');
         @memcpy(bytes[255..][0..suffix.len], suffix);
         @memcpy(bytes[255 + suffix.len ..][0..2], "\"}");
         var source: Source = .{ .bytes = bytes[0 .. 257 + suffix.len] };
