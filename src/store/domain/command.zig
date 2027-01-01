@@ -1033,14 +1033,11 @@ pub const SendAgentMessage = struct {
     }
 };
 
-pub const MessageRefusal = enum {
+const MessageRefusal = enum {
     unknown_session,
     session_archiving,
     session_importing,
     command_key_taken,
-    skill_file_unavailable,
-    skill_file_too_large,
-    skill_text_invalid,
     model_not_allowed,
 };
 
@@ -1110,18 +1107,16 @@ const MessageAnswer = struct {
     refusal: ?StoredRefusal = null,
     diagnostic: ?[]const u8 = null,
 
-    fn init(binding: MessageAction, id: u64, refusal: ?MessageRefusal, captured: ?*const skills_domain.MessageCapture) MessageAnswer {
+    fn init(binding: MessageAction, id: u64, refusal: ?MessageRefusal) MessageAnswer {
         var answer: MessageAnswer = .{ .binding = binding, .request_id = id };
         const reason = refusal orelse return answer;
-        answer.refusal = switch (reason) {
-            .model_not_allowed, .skill_file_unavailable => .diagnostic,
-            inline else => |code| @field(StoredRefusal, @tagName(code)),
-        };
-        answer.diagnostic = switch (reason) {
-            .model_not_allowed => model_denial,
-            .skill_file_unavailable, .skill_file_too_large, .skill_text_invalid => @import("../../excerpt.zig").bytePrefix(failedSkill(captured).?.bytes, 120),
-            else => null,
-        };
+        switch (reason) {
+            .model_not_allowed => {
+                answer.refusal = .diagnostic;
+                answer.diagnostic = model_denial;
+            },
+            inline else => |code| answer.refusal = @field(StoredRefusal, @tagName(code)),
+        }
         return answer;
     }
 
@@ -1133,13 +1128,13 @@ const MessageAnswer = struct {
     }
 };
 
-test "format 177 Message replies carry model refusals as literal diagnostics and still read pending tag 7" {
+test "format 177 Message replies carry model refusals as diagnostics and read historical diagnostic and denial tags" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const binding: MessageAction = .{ .turn_id = 1, .parent_operation_id = 1, .action_id = 1 };
     const one = "\x01" ++ (@as([7]u8, @splat(0)));
     const prefix = "\x02" ++ one ++ one ++ one ++ one ++ "\x01";
-    const reason = MessageAnswer.init(binding, 1, .model_not_allowed, null);
+    const reason = MessageAnswer.init(binding, 1, .model_not_allowed);
     const bytes = try codec.encode(arena.allocator(), &reason);
     const literal = prefix ++ "\x04\x01" ++ [_]u8{ model_denial.len, 0, 0, 0 } ++ model_denial;
     try std.testing.expectEqualSlices(u8, literal, bytes);
@@ -1148,10 +1143,12 @@ test "format 177 Message replies carry model refusals as literal diagnostics and
         var buffer: [160]u8 = undefined;
         try std.testing.expectEqualStrings(model_denial ++ " Nothing was sent.", try messageOutcome(&buffer, "aaaaaa", &answer));
     }
-    inline for (.{ MessageRefusal.skill_file_unavailable, MessageRefusal.skill_file_too_large, MessageRefusal.skill_text_invalid }, 4..) |code, tag| {
-        const capture: skills_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = @field(@FieldType(skills_domain.MessageFailure, "code"), @tagName(code)), .bytes = "why" } } };
-        const skill_answer = MessageAnswer.init(binding, 1, code, &capture);
-        try std.testing.expectEqualSlices(u8, prefix ++ [_]u8{ tag, 1, 3, 0, 0, 0 } ++ "why", try codec.encode(arena.allocator(), &skill_answer));
+    inline for (4..7) |tag| {
+        const frame = prefix ++ [_]u8{ tag, 1, 3, 0, 0, 0 } ++ "why";
+        const answer = try codec.decode(arena.allocator(), frame, MessageAnswer);
+        var buffer: [160]u8 = undefined;
+        try std.testing.expectEqualStrings("why Nothing was sent.", try messageOutcome(&buffer, "aaaaaa", &answer));
+        try std.testing.expectEqualSlices(u8, frame, try codec.encode(arena.allocator(), &answer));
     }
 }
 
@@ -1162,14 +1159,12 @@ fn admitAgentMessage(
     key: []const u8,
     text_id: u64,
     digest: *const [32]u8,
-    captured: ?*const skills_domain.MessageCapture,
     sized: Sized,
-) !skills_domain.SavingBound {
-    const admission_id = try admitFromSession(r, receiver, .{ .sender = sender, .key = key, .skills = skillTotals(captured) }, text_id, digest, null, &.{ .accepted = true }, sized);
-    return .of(admission_id, receiver, boundOf(captured));
+) !void {
+    _ = try admitFromSession(r, receiver, .{ .sender = sender, .key = key, .skills = skillTotals(null) }, text_id, digest, null, &.{ .accepted = true }, sized);
 }
 
-fn messageRejection(reach: message_admission.Reach, occupied: bool, captured: ?*const skills_domain.MessageCapture) ?MessageRefusal {
+fn messageRejection(reach: message_admission.Reach, occupied: bool) ?MessageRefusal {
     switch (reach) {
         .refuse => |code| return switch (code) {
             .invalid_session_reference, .unknown_session => .unknown_session,
@@ -1179,9 +1174,6 @@ fn messageRejection(reach: message_admission.Reach, occupied: bool, captured: ?*
         .admit, .restore_and_admit => {},
     }
     if (occupied) return .command_key_taken;
-    if (failedSkill(captured)) |failure| return switch (failure.code) {
-        inline else => |code| @field(MessageRefusal, @tagName(code)),
-    };
     return null;
 }
 
@@ -1202,7 +1194,6 @@ pub const MessageDelivery = struct {
     key_buf: [idempotency_key.max_bytes]u8 = undefined,
     key: []const u8 = undefined,
     content: content_domain.Import = undefined,
-    skills: skills_domain.SavingBound = .{},
     answer: MessageAnswer = undefined,
     claim: action_domain.claimed_action.Result = null,
     stopped: turn_domain.stopped_turn.Result = null,
@@ -1213,7 +1204,7 @@ pub const MessageDelivery = struct {
         return bytes.len > 0 and bytes[0] == MessageAnswer.wire_tag;
     }
 
-    pub fn stage(self: *MessageDelivery, r: anytype, batch: transport.Batch, ran: ?transport.Stage, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+    pub fn stage(self: *MessageDelivery, r: anytype, batch: transport.Batch, ran: ?transport.Stage) !transport.Stage {
         const head = &batch.items()[0];
         if (head.value != .small or head.value.small != .bytes) return error.CorruptStore;
         const bytes = head.value.small.bytes;
@@ -1222,7 +1213,7 @@ pub const MessageDelivery = struct {
         const target = &address.pair.to;
         if (ran == null) {
             self.request = try codec.decode(r.declarationArena(), bytes, MessagePost);
-            if (head.gone) return self.reply(r, batch, address.id, .unknown_session, null);
+            if (head.gone) return self.reply(r, batch, address.id, .unknown_session);
             self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
             r.read(occupied_key, .{ .key = self.key }, &self.existing);
             r.read(target_session, .{ .session = &target.ref, .birth = target.id, .headed = true }, &self.parent);
@@ -1232,22 +1223,19 @@ pub const MessageDelivery = struct {
             content_domain.lookupRetained(r, &self.content, self.request.content_id);
             return .metadata;
         }
-        if (ran == .metadata) {
-            const reach = reachTarget(&target.ref, self.key, if (self.parent) |*row| row else null);
-            if (messageRejection(reach, self.existing.occupied, captured)) |failure| return self.reply(r, batch, address.id, failure, captured);
-            if (!try self.selection.allowed(self.served)) return self.reply(r, batch, address.id, .model_not_allowed, null);
-            const session = &self.parent.?.session;
-            if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
-            const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
-            if (self.supersession) |pending| try pending.save(r, session.*);
-            self.skills = try admitAgentMessage(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), captured, self.content.sized());
-        } else if (!try self.skills.save(r, r.faults())) return .effects;
-        if (self.skills.lookupNext(r)) return .effects;
-        return self.reply(r, batch, address.id, null, null);
+        const reach = reachTarget(&target.ref, self.key, if (self.parent) |*row| row else null);
+        if (messageRejection(reach, self.existing.occupied)) |failure| return self.reply(r, batch, address.id, failure);
+        if (!try self.selection.allowed(self.served)) return self.reply(r, batch, address.id, .model_not_allowed);
+        const session = &self.parent.?.session;
+        if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
+        const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
+        if (self.supersession) |pending| try pending.save(r, session.*);
+        try admitAgentMessage(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), self.content.sized());
+        return self.reply(r, batch, address.id, null);
     }
 
-    fn reply(self: *MessageDelivery, r: anytype, batch: transport.Batch, id: u64, refusal: ?MessageRefusal, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
-        const value = MessageAnswer.init(self.request.binding, id, refusal, captured);
+    fn reply(self: *MessageDelivery, r: anytype, batch: transport.Batch, id: u64, refusal: ?MessageRefusal) !transport.Stage {
+        const value = MessageAnswer.init(self.request.binding, id, refusal);
         try batch.reply(r, 0, .{ .small = .{ .bytes = try codec.encode(r.declarationArena(), &value) } });
         return .done;
     }
@@ -1446,7 +1434,7 @@ const ResultAdmission = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
         const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
-        _ = try admitAgentMessage(r, sender, &parent.session, key, content_id, &digest, null, t.message.sized());
+        try admitAgentMessage(r, sender, &parent.session, key, content_id, &digest, t.message.sized());
     }
 };
 

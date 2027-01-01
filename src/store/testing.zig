@@ -715,27 +715,22 @@ pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
 pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
     const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending'";
     const before = try queryU64(storage, positioned, .{turn_id});
-    try deliverMail(storage, null, faults);
+    try deliverMail(storage, faults);
     return before < try queryU64(storage, positioned, .{turn_id});
 }
 
-const MessageCapture = @import("domain/skills.zig").MessageCapture;
 const testing_live = @import("testing_live.zig");
 pub const recoverOnRestart = testing_live.recoverOnRestart;
 
-pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
+pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
     if (sent != .queued) return false;
-    try deliverMail(storage, captured, .{});
+    try drainPeerMail(storage);
     return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
 }
 
-pub fn deliverMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
-    return testing_live.deliverCaptured(std.testing.allocator, storage, captured, faults);
-}
-
-pub fn deliverMailReading(storage: *Store, files: @import("domain/mail_capture.zig").Files, faults: store_core.Faults) !void {
-    return testing_live.deliverMail(std.testing.allocator, storage, files, faults);
+pub fn deliverMail(storage: *Store, faults: store_core.Faults) !void {
+    return testing_live.deliverMail(std.testing.allocator, storage, faults);
 }
 
 pub fn drainNoticedMail(storage: *Store) !void {
@@ -743,7 +738,7 @@ pub fn drainNoticedMail(storage: *Store) !void {
 }
 
 pub fn drainPeerMail(storage: *Store) !void {
-    return deliverMail(storage, null, .{});
+    return deliverMail(storage, .{});
 }
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {

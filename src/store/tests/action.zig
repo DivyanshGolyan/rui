@@ -1589,7 +1589,7 @@ const NativePromotion = struct {
 
     fn sendPeer(storage: *Store, tmp: *std.testing.TmpDir, sender: []const u8, target: []const u8, text: []const u8) !u64 {
         const binding = try shared_fixtures.proposeMessageAgent(storage, tmp, sender, target, text);
-        try std.testing.expect(try store_testing.sendMessage(storage, binding, target, null));
+        try std.testing.expect(try store_testing.sendMessage(storage, binding, target));
         return binding.action_id;
     }
 
@@ -2593,7 +2593,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     switch (source) {
                         .person => try submitTestMessage(&storage, &tmp, "late-person", "late-person-key", child.slice(), "Pending person input"),
                         .peer => {
-                            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send.?, child.slice(), null));
+                            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send.?, child.slice()));
                             const continuation = (try storage.admitModelAttempt(if (idle) .open_turn_message else .tool_continuation, .{})).?.permit.binding;
                             try NativePromotion.finishModel(&storage, &tmp, continuation);
                         },
@@ -2793,7 +2793,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration(), watch.staged));
                 const before_message = storage.recordedGeneration();
                 if (peer) {
-                    try std.testing.expect(try store_testing.sendMessage(&storage, sender_action, target.slice(), null));
+                    try std.testing.expect(try store_testing.sendMessage(&storage, sender_action, target.slice()));
                 } else {
                     try submitTestMessage(&storage, &tmp, "person-message", "person-message", target.slice(), "new person message");
                 }
@@ -3469,7 +3469,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
                 const key = try std.fmt.bufPrint(&key_buffer, "visible-person-{d}", .{index});
                 try submitTestMessage(&storage, &tmp, key, key, session.slice(), "visible person");
             }
-            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send, session.slice(), null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send, session.slice()));
             _ = try storage.settleActionAttempt(binding, .succeeded, "visible final", .{});
 
             var queued_request: protocol.ActivityPage = .{ .session = session, .direction = .forward, .kinds = .initOne(.received) };

@@ -63,13 +63,13 @@ This boundary does not define when action permission policy changes take effect;
 Normal defaults load `skill` even with no skills.
 There is no `--skill` option or `/skill` command; there is no active-skill state, body pinning, retention exception, reinjection or baseline rewriting.
 Catalog suggestions are never a frontend filesystem reader or persistent active-skill registry.
-Child answers and failure reports are text. Names such as `/demo` in a result do not load a skill from the parent’s catalog.
+Peer Messages, child answers and failure reports are text. Names such as `/demo` do not load a skill from the recipient’s catalog.
 
 ## AGENTS.md
 
 A path in a Bash command is not a request for guidance. Completing a command does not discover or add instructions from that path.
 A Workspace is not permission to read its instructions. This replaces automatic Workspace guidance ([#2668](https://github.com/DivyanshGolyan/rui/issues/2668)).
-Creating a Session, starting a child, sending a Message or receiving mail does not discover AGENTS.md files. A named skill still binds as a skill, not as project guidance.
+Creating a Session, starting a child, sending a Message or receiving mail does not discover AGENTS.md files. A skill named by the operator still binds as a skill, not as project guidance.
 Previously captured instructions remain part of the conversation. An explicit reload can still refresh files already in that history.
 History floors never drop an `agents_md` entry, so a captured file stays shown for the Session's life.
 

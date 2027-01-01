@@ -258,7 +258,8 @@ printf 'Use /NAME on the failing test\n' | rui session send --store "$STORE" --s
 rui session configure --store "$STORE" --session "$SESSION" --reload-skills
 ```
 
-Each `/NAME` word in a Message's text that names a skill in the receiving Session's catalog invokes it, once, in the order the text names them; other `/words` stay text.
+Messages from `message_agent` and answers from child Sessions do not invoke skills.
+Each `/NAME` word in an operator Message that names a skill in the receiving Session's catalog invokes it, once, in the order the text names them; other `/words` stay text.
 The Message keeps its text as sent, and the model reads each skill's complete current UTF-8 `SKILL.md` plus its absolute path, read at send, as its own input right after it.
 Reload is an idle-safe mutation: it rescans repository and Host-home `.agents/skills`, appends only catalog changes and returns `answer.skills` as `reloaded` or `unchanged` without scheduling model work.
 Do not mix reload with configuration settings or a preset.

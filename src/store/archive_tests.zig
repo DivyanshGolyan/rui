@@ -239,12 +239,12 @@ test "Session archive gates core peer sends and restores only fresh delivered wo
             };
             try fixtures.settleCallsForTesting(&storage, &tmp, model, "archive-core-calls", &calls);
             const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedBlockedCoreWork).action;
-            try std.testing.expect(!try testing.sendMessage(&storage, blocked.binding, receiver.session.slice(), null));
+            try std.testing.expect(!try testing.sendMessage(&storage, blocked.binding, receiver.session.slice()));
             try expectState(&storage, receiver.session.slice(), .archiving);
             try std.testing.expectEqual(action.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
             try expectState(&storage, receiver.session.slice(), .archived);
             const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedFreshCoreWork).action;
-            try std.testing.expect(try testing.sendMessage(&storage, fresh.binding, receiver.session.slice(), null));
+            try std.testing.expect(try testing.sendMessage(&storage, fresh.binding, receiver.session.slice()));
             try expectState(&storage, receiver.session.slice(), .active);
             try std.testing.expect(storage.archiveSession(&archive, .{}).accepted.replayed);
             try expectState(&storage, receiver.session.slice(), .active);

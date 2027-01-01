@@ -2267,7 +2267,7 @@ test "a Session retry resumes its saved peer task and tool result before later i
                 const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
                 try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
                 const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
-                try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice(), null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice()));
                 const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                 try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
 
@@ -2375,7 +2375,7 @@ test "a Session retry sends the model configured after the failure and each earl
             const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
             try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
             const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
-            try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice(), null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice()));
             const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
             try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
             const failed = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;

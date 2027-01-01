@@ -168,8 +168,6 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
 }
 
 pub const host: ?type = if (@import("build_options").bundled_tools) @This() else null;
-pub const mail_files: @FieldType(storage.MailLoop, "files") = if (host != null) readSelected else null;
-
 fn readSelected(allocator: std.mem.Allocator, io: std.Io, selected: []const catalog.Entry) !?storage.MessageCapture {
     if (selected.len == 0) return null;
     const bound = try allocator.alloc(storage.BoundSkill, selected.len);

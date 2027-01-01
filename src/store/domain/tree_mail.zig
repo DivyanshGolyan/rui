@@ -8,7 +8,6 @@ const key = @import("../../idempotency_key.zig");
 
 pub const Hook = struct {
     served: *const @import("../../provider_route.zig").Served = &.{},
-    captured: ?*const @import("skills.zig").MessageCapture = null,
     approval: *@import("mail_activity.zig").Request = undefined,
     message: *commands.MessageDelivery = undefined,
     result: *commands.ReceiveResult = undefined,
@@ -44,7 +43,7 @@ pub const Hook = struct {
                 self.message = try r.declarationArena().create(commands.MessageDelivery);
                 self.message.* = .{ .served = self.served };
             }
-            return self.message.stage(r, batch, ran, self.captured);
+            return self.message.stage(r, batch, ran);
         }
         if (first.kind == .ending or first.kind == .input or first.kind == .event) {
             if (batch.items().len != 1) return error.TooManyLookupKeys;

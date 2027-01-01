@@ -2820,9 +2820,9 @@ test "grouped Activity matches the raw feed across delivered messages, peer admi
             try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
             const target = receiver.slice();
             const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "first" }, .{ .id = target, .text = "second" } });
-            try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, first, target));
             const next = try shared_fixtures.nextMessageAgent(&storage);
-            try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+            try std.testing.expect(try store_testing.sendMessage(&storage, next, target));
             inline for (.{ "peer-one", "peer-two" }) |name| {
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, name, &.{.{ .encoded = "ok", .decoded = "ok" }});
@@ -2852,7 +2852,7 @@ test "grouped Activity applies child endings between steps before limiting eithe
                 const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
                 const target = root.slice();
                 const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "before" }, .{ .id = target, .text = "after" } });
-                try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, first, target));
                 if (completed) {
                     try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
                 } else {
@@ -2860,7 +2860,7 @@ test "grouped Activity applies child endings between steps before limiting eithe
                 }
                 try std.testing.expect(try store_testing.deliverChildEnding(&storage, binding.turn_id, .{}));
                 const next = try shared_fixtures.nextMessageAgent(&storage);
-                try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+                try std.testing.expect(try store_testing.sendMessage(&storage, next, target));
                 const raw = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
                 try std.testing.expectEqual(1, raw.count);
                 try std.testing.expectEqual(completed, raw.items[0].value.turn_ended.ending.sign() == .finished);
