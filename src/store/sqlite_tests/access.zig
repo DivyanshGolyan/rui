@@ -77,7 +77,8 @@ test "a statement that fails after an entry point touched its Session fails and 
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const session = try configureTestSession(&storage, "key-fault-config");
+        const session = try store_testing.createSession(&storage, &try sessionConfiguration("key-fault-config", "", "model-a"));
+        try store_testing.expectNoOrigins(&storage);
         var fault: TestingStatementFault = .{ .sql = switch (route) {
             .configure => configuration_domain.update_session_sql,
             .message => sourced_input.person_sql,

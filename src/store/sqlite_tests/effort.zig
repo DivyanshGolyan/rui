@@ -15,7 +15,6 @@ const ConfigureReply = configuration_domain.ConfigureReply;
 const TestingPage = store_testing.TestingPage;
 const answerTestTurn = store_testing.answerTestTurn;
 const sessionConfiguration = store_testing.sessionConfiguration;
-const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
 const admitRetryForTesting = tests.admitRetryForTesting;
 const testSettings = tests.testSettings;
@@ -102,7 +101,8 @@ test "reasoning effort overrides are model-checked and frozen on each admitted O
     const revision_count = try testingRevisionEfforts(&storage, session.slice(), &revisions);
     try std.testing.expectEqualSlices(?protocol.ReasoningEffort, &.{ .high, .low, .medium, .medium }, revisions[0..revision_count]);
 
-    const unknown = try configureTestSession(&storage, "effort-unknown");
+    const unknown = try store_testing.createSession(&storage, &try sessionConfiguration("effort-unknown", "", "model-a"));
+    try store_testing.expectNoOrigins(&storage);
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), (try storage.inspectSessionForTesting(unknown.slice())).reasoning_effort);
     for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
         var key: [64]u8 = undefined;

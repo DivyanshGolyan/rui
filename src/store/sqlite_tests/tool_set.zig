@@ -17,7 +17,6 @@ const TestingPage = store_testing.TestingPage;
 const sessionConfiguration = store_testing.sessionConfiguration;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
-const configureTestSessionAsk = tests.configureTestSessionAsk;
 const settleCallsForTesting = tests.settleCallsForTesting;
 const testingSessionList = tests.testingSessionList;
 const testingSessionReportWithProfile = tests.testingSessionReportWithProfile;
@@ -38,7 +37,8 @@ test "loaded tools hide configured tools from frozen requests reports and call s
     empty.configuration.tools = try .of(&.{});
     const empty_reply = try storage.configure(&empty, .{});
     try std.testing.expect(empty_reply == .accepted);
-    const session = try configureTestSessionAsk(&storage, "loaded-hidden");
+    const session = try store_testing.createSession(&storage, &try tests.bashConfiguration("loaded-hidden", "ask"));
+    try store_testing.expectNoOrigins(&storage);
     try store_testing.setLoadedToolsForTesting(&storage, session.slice(), empty_reply.accepted.session.slice());
     for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
         const bytes = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);

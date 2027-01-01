@@ -1854,14 +1854,21 @@ pub const testing_absent_model_evidence: protocol.Bounded(775) = .{
     .len = 7,
 };
 
+pub fn expectNoOrigins(storage: *Store) !void {
+    try std.testing.expectEqual(0, try queryU64(storage, "SELECT count(*) FROM session_origin", .{}));
+}
+
 pub fn configureTestSession(
     storage: *Store,
     key: []const u8,
 ) !protocol.Bounded(protocol.max_session_bytes) {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-    var command = try completeConfiguration(key, "", workspace, "model-a");
-    const reply = try storage.configure(&command, .{});
+    return createSession(storage, &try completeConfiguration(key, "", workspace, "model-a"));
+}
+
+pub fn createSession(storage: *Store, command: *const wire_request.ConfigureCommand) !protocol.Bounded(protocol.max_session_bytes) {
+    const reply = try storage.configure(command, .{});
     try std.testing.expect(reply == .accepted);
     return reply.accepted.session;
 }

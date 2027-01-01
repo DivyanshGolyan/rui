@@ -52,8 +52,9 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const good = try configureTestSession(&storage, "intact");
-        const bad = try configureTestSession(&storage, "victim");
+        const good = try store_testing.createSession(&storage, &try sessionConfiguration("intact", "", "model-a"));
+        const bad = try store_testing.createSession(&storage, &try sessionConfiguration("victim", "", "model-a"));
+        try store_testing.expectNoOrigins(&storage);
         var edit: wire_request.ConfigureCommand = .{ .session = bad, .key = try .from("first") };
         edit.configuration.label.state = .value;
         try edit.configuration.label.value.set("new");

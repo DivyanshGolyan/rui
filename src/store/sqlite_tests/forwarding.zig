@@ -306,8 +306,9 @@ test "K4 malformed delivered approval forwards damage their Session on page curs
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const parent = try configureTestSession(&storage, "k4-corrupt-parent");
-        const child = try configureTestSessionAsk(&storage, "k4-corrupt-child");
+        const parent = try store_testing.createSession(&storage, &try store_testing.sessionConfiguration("k4-corrupt-parent", "", "model-a"));
+        const child = try store_testing.createSession(&storage, &try tests.bashConfiguration("k4-corrupt-child", "ask"));
+        try store_testing.expectNoOrigins(&storage);
         var bypass = try store_testing.sessionConfiguration("k4-corrupt-bypass", child.slice(), "model-a");
         bypass.configuration.permission_mode.state = .value;
         try bypass.configuration.permission_mode.value.set("bypass");

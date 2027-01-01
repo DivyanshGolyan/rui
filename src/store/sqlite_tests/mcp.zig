@@ -14,7 +14,6 @@ const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const sessionConfiguration = store_testing.sessionConfiguration;
-const configureTestSession = store_testing.configureTestSession;
 const submitTestMessage = store_testing.submitTestMessage;
 const TestingCall = tests.TestingCall;
 const completeSessionStop = tests.completeSessionStop;
@@ -191,7 +190,8 @@ test "MCP permission and core authorization coexist in one Turn" {
     const configured = try storage.configure(&command, .{});
     try std.testing.expect(configured == .accepted);
     const session = configured.accepted.session;
-    const recipient = try configureTestSession(&storage, "mixed-recipient");
+    const recipient = try store_testing.createSession(&storage, &try sessionConfiguration("mixed-recipient", "", "model-a"));
+    try store_testing.expectNoOrigins(&storage);
     try submitTestMessage(&storage, &tmp, "recipient-input", "recipient-key", recipient.slice(), "stay busy");
     _ = (try storage.admitNextModelAttempt(.{})).?;
     try submitTestMessage(&storage, &tmp, "mixed-input", "mixed-key", session.slice(), "fetch and delegate");
@@ -246,7 +246,7 @@ test "MCP work may settle before receipt of a parent stop" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "mcp-parent");
+    const parent = try store_testing.createSession(&storage, &try sessionConfiguration("mcp-parent", "", "model-a"));
     var configuration = try sessionConfiguration("mcp-child", "", "model-a");
     configuration.configuration.tools = try .of(&.{"fetch_page"});
     configuration.configuration.permission_mode.state = .value;
@@ -255,6 +255,7 @@ test "MCP work may settle before receipt of a parent stop" {
     try std.testing.expect(configured == .accepted);
     const child = configured.accepted.session;
     try store_testing.attach(&storage, parent.slice(), child.slice());
+    try store_testing.expectNoOrigins(&storage);
     try submitTestMessage(&storage, &tmp, "mcp-child-input", "mcp-child-input", child.slice(), "fetch");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(&storage, &tmp, model, "mcp-child-calls", &.{
