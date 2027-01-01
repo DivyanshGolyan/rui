@@ -655,8 +655,9 @@ fn sameIdentitySql(comptime current: []const u8, comptime saved: []const u8) []c
 }
 
 pub fn installedRecordSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
-    return "(SELECT @ordered it.tool_record_id FROM tool_record it WHERE " ++ sameIdentitySql("it", record) ++
-        " AND EXISTS(SELECT 1 FROM tool_set_member im WHERE im.tool_set_id=" ++ host ++ " AND im.tool_record_id=it.tool_record_id))";
+    return "COALESCE((SELECT exact.tool_record_id FROM tool_set_member exact WHERE exact.tool_set_id=" ++ host ++ " AND exact.tool_record_id=" ++ record ++ ".tool_record_id)," ++
+        "(SELECT @ordered im.tool_record_id FROM tool_set_member im CROSS JOIN tool_record it ON it.tool_record_id=im.tool_record_id WHERE im.tool_set_id=" ++ host ++
+        " AND " ++ sameIdentitySql("it", record) ++ "))";
 }
 
 fn uninstalledSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
