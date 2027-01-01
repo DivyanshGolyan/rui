@@ -15,12 +15,28 @@ pub fn pathForReference(comptime reference: []const u8) []const u8 {
     return pathForBirth("(SELECT original.birth_id FROM session original WHERE original.session_ref=" ++ reference ++ ")");
 }
 
-pub const workspace_key = rsql.Read(.{
-    .sql = "SELECT workspace_key FROM session_origin WHERE workspace_digest=?1 AND workspace=?2 ORDER BY created_seq LIMIT 1",
-    .Args = struct { digest: [32]u8, workspace: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive },
-    .cardinality = .optional,
-});
+// No row means this is a new Workspace. A null key means its first publication is damaged.
+fn firstKeySql(comptime digest: []const u8, comptime workspace: []const u8) []const u8 {
+    return "SELECT CASE WHEN initial.workspace_key=initial.created_seq AND published.created_seq=initial.created_seq THEN initial.workspace_key END AS workspace_key " ++
+        "FROM session_origin initial @index(session_workspace_list) LEFT JOIN session published ON published.birth_id=initial.birth_id " ++
+        "WHERE initial.workspace_digest=" ++ digest ++ " AND initial.workspace=" ++ workspace ++ " ORDER BY initial.created_seq LIMIT 1";
+}
+
+pub fn checkedKeySql(comptime origin: []const u8, comptime sequence: []const u8) []const u8 {
+    return "CASE WHEN " ++ origin ++ ".created_seq=" ++ sequence ++ " AND " ++ origin ++ ".workspace_key=(" ++
+        firstKeySql(origin ++ ".workspace_digest", origin ++ ".workspace") ++ ") THEN " ++ origin ++ ".workspace_key END";
+}
+
+pub fn keyRead(comptime cardinality: rsql.Cardinality) type {
+    return rsql.Read(.{
+        .sql = firstKeySql("?1", "?2"),
+        .Args = struct { digest: [32]u8, workspace: []const u8 },
+        .Row = struct { workspace_key: ?rsql.Positive },
+        .cardinality = cardinality,
+    });
+}
+
+pub const workspace_key = keyRead(.optional);
 
 pub const insert = rsql.Write(.{
     .sql = "INSERT INTO session_origin(birth_id,created_seq,workspace,workspace_digest,workspace_key) VALUES(?1,?2,?3,?4,?5)",
@@ -29,7 +45,7 @@ pub const insert = rsql.Write(.{
 });
 
 pub const existing = rsql.Read(.{
-    .sql = "SELECT o.workspace_digest,o.workspace,o.workspace_key FROM session s JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1",
+    .sql = "SELECT o.workspace_digest,o.workspace," ++ checkedKeySql("o", "s.created_seq") ++ " AS workspace_key FROM session s JOIN session_origin o ON o.birth_id=s.birth_id WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = @import("creation.zig").Origin,
     .cardinality = .optional,

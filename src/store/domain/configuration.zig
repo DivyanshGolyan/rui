@@ -1490,8 +1490,11 @@ fn checkSelectedNames(actual: *const Bounded(tool_set.max_names_bytes), expected
 pub const FrozenSelection = struct {
     row: fresh_selection_read.Row = undefined,
     found: store_access.Found = .missing,
+    workspace: session_origin.workspace_key.Result = null,
 
-    pub fn read(self: *FrozenSelection, r: anytype, settings: *const CurrentConfiguration, out: *command_reply.CreationConfiguration) void {
+    pub fn read(self: *FrozenSelection, r: anytype, request: *const creation_domain.Request, out: *command_reply.CreationConfiguration) void {
+        const settings = &request.settings;
+        if (request.origin) |*origin| r.read(session_origin.workspace_key, .{ .digest = origin.workspace_digest, .workspace = origin.workspace.slice() }, &self.workspace);
         prepareFreshSelection(&self.row, out);
         r.readInto(fresh_selection_read, .{ .tools = settings.tool_set_id, .loaded = settings.loaded_tool_set_id orelse settings.tool_set_id }, &self.row, &self.found);
     }
@@ -1500,7 +1503,11 @@ pub const FrozenSelection = struct {
         if (!self.found.get()) return error.CorruptStore;
         try checkSelection(&self.row);
         try receiptSettings(&request.settings, out);
-        if (request.origin) |*origin| out.workspace = origin.workspace;
+        if (request.origin) |*origin| {
+            const row = self.workspace orelse return error.CorruptStore;
+            if ((row.workspace_key orelse return error.CorruptStore).get() != origin.workspace_key) return error.CorruptStore;
+            out.workspace = origin.workspace;
+        }
     }
 };
 
@@ -1786,7 +1793,7 @@ fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *C
 fn publishCreation(a: anytype, reads: *ConfigurationReads) !Applying {
     const creation = &reads.step.applying.creation;
     const sequence = try reads.publication.at(0);
-    if (reads.origin_found.get()) reads.origin.workspace_key = if (reads.step.applying.workspace) |row| row.workspace_key.get() else sequence.value;
+    if (reads.origin_found.get()) reads.origin.workspace_key = if (reads.step.applying.workspace) |row| (row.workspace_key orelse return error.CorruptStore).get() else sequence.value;
     const head = try creation.install(a, sequence);
     try accept(reads, head, &creation.birth.ref);
     return .{ .accepted = &reads.applied };

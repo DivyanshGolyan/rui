@@ -95,14 +95,7 @@ pub const workspace_list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-const workspace_key = rsql.Read(.{
-    .sql = "SELECT o.workspace_key,EXISTS(SELECT 1 FROM session s JOIN session_origin initial ON initial.birth_id=s.birth_id " ++
-        "WHERE s.created_seq=o.workspace_key AND initial.workspace_key=o.workspace_key AND initial.workspace_digest=?1 AND initial.workspace=?2) AS valid " ++
-        "FROM session_origin o @index(session_workspace_list) WHERE o.workspace_digest=?1 AND o.workspace=?2 ORDER BY o.created_seq LIMIT 1",
-    .Args = struct { digest: [32]u8, workspace: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive, valid: bool },
-    .cardinality = .each,
-});
+const workspace_key = legacy.keyRead(.each);
 
 const WorkspaceKey = struct {
     decoded: workspace_key.Row = undefined,
@@ -110,8 +103,8 @@ const WorkspaceKey = struct {
     failed: bool = true,
 
     pub fn visit(self: *WorkspaceKey, row: *const workspace_key.Row) bool {
-        self.key = row.workspace_key.get();
-        self.failed = !row.valid;
+        self.key = (row.workspace_key orelse return false).get();
+        self.failed = false;
         return false;
     }
 

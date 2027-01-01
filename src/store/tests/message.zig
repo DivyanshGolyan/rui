@@ -1540,6 +1540,50 @@ test "creating configure replay reads independently of Session history in rounds
     }.run);
 }
 
+test "creation receipts and new Sessions use the first publication of the exact Workspace" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try tmp.dir.createDir(std.testing.io, "a", .default_dir);
+            try tmp.dir.createDir(std.testing.io, "b", .default_dir);
+            var buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var a = try completeConfiguration("origin-a", "", buffer[0..try tmp.dir.realPathFile(std.testing.io, "a", &buffer)], "model-a");
+            const b = buffer[0..try tmp.dir.realPathFile(std.testing.io, "b", &buffer)];
+            var first = try completeConfiguration("origin-b", "", b, "model-a");
+            var next = try completeConfiguration("origin-b-next", "", b, "model-a");
+            var later = try completeConfiguration("origin-b-later", "", b, "model-a");
+            const foreign = (try storage.configure(&a, .{})).accepted.session;
+            const original = (try storage.configure(&first, .{})).accepted.session;
+            const sibling = (try storage.configure(&next, .{})).accepted.session;
+            const sequence = "SELECT created_seq FROM session WHERE session_ref=?1";
+            const wrong = try store_testing.queryU64(&storage, sequence, .{foreign.slice()});
+            const key = try store_testing.queryU64(&storage, sequence, .{original.slice()});
+            const own = try store_testing.queryU64(&storage, sequence, .{sibling.slice()});
+            try std.testing.expect(wrong < key and key < own);
+            const change = "UPDATE session_origin SET workspace_key=?1 WHERE created_seq=?2";
+            var receipt: @import("../../creation_receipt.zig").Configuration = undefined;
+            for ([_]u64{ wrong, own }) |invalid| {
+                try store_testing.exec(&storage, change, .{ invalid, own });
+                try std.testing.expect((try storage.configureInto(&next, &receipt, .{})) == .session_damaged);
+            }
+            try store_testing.exec(&storage, change, .{ key, own });
+            try std.testing.expect((try storage.configureInto(&next, &receipt, .{})).accepted.replayed);
+            try std.testing.expectEqualStrings(b, receipt.workspace.slice());
+            try store_testing.exec(&storage, change, .{ wrong, key });
+            try std.testing.expect((try storage.configureInto(&first, &receipt, .{})) == .session_damaged);
+            try std.testing.expect((try storage.configure(&later, .{})) == .session_damaged);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expect((try storage.configureInto(&a, &receipt, .{})).accepted.replayed);
+            try store_testing.exec(&storage, change, .{ key, key });
+            try std.testing.expect(!(try storage.configure(&later, .{})).accepted.replayed);
+        }
+    }.run);
+}
+
 test "legacy creation receipts resolve null compaction and replay creating Message without created flag" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
