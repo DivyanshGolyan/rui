@@ -691,7 +691,7 @@ def fixture_main(args):
             elif user_text and "image consent check" in user_text:
                 kind = "image-consent-call"
                 payload = fixture.sse_tool_calls(f"r{n}", [
-                    ("read_image", f"c{n}", json.dumps({"path": "design/checkout.png"}))])
+                    ("read_image", f"c{n}", json.dumps({"path": str(run.project / "design/checkout.png")}))])
             elif user_text and "consent check" in user_text:
                 kind = "consent-call"
                 command = "set -eu\n" + "\n".join(f"printf 'step {k:02d}\\n' >> progress.log" for k in range(1, 31)) + "\nwc -l progress.log"
@@ -3186,7 +3186,7 @@ def seed_cast(run, entries, *, ordered=False):
         (workspace / "README.md").write_text("verify-rui project\n")
         (workspace / "src").mkdir(exist_ok=True)
         if entry.get("image"):
-            picture = workspace / entry["image"]
+            picture = run.project / entry["image"]
             picture.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE.parents[4] / "src/codecs/fixtures/image-input/pixel.png", picture)
         for skill in entry.get("skills", []):

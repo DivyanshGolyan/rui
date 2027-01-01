@@ -53,7 +53,7 @@ def prove_case(root, name):
             cap = re.search(r"max_bytes: u64 = ([0-9_]+)", limits)
             assert cap is not None, "input_media.Limits.max_bytes moved"
             output.truncate(int(cap[1].replace("_", "")) + 1)
-    arguments = json.dumps({"path": source.name})
+    arguments = json.dumps({"path": str(source)})
     call_id = name + "-call"
     responses = [
         fixture.sse_tool_calls(name, [("read_image", call_id, arguments)]),
@@ -229,17 +229,20 @@ def prove_mcp_mixed(root):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.requests.append(request)
+            reply = {"jsonrpc": "2.0", "id": request["id"]}
             if request["method"] == "tools/list":
-                result = {"tools": [{"name": "mixed_image", "inputSchema": {"type": "object"}}]}
+                reply["result"] = {"tools": [{"name": "mixed_image", "inputSchema": {"type": "object"}}]}
             elif request["method"] == "tools/call":
-                result = {"content": [
+                reply["result"] = {"content": [
                     {"type": "text", "text": before},
                     {"type": "image", "mimeType": "image/png", "data": base64.b64encode(image).decode()},
                     {"type": "text", "text": after},
                 ]}
+            elif request["method"] == "subscriptions/listen":
+                reply["error"] = {"code": -32601, "message": "Method not found"}
             else:
                 raise AssertionError(request)
-            body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+            body = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -310,7 +313,7 @@ def prove_unsupported_retained(root):
     image = workspace / "image.png"
     image.write_bytes(PNG.read_bytes())
     endpoint = fixture.SuccessEndpoint([
-        fixture.sse_tool_calls("image", [("read_image", "image-call", json.dumps({"path": image.name}))]),
+        fixture.sse_tool_calls("image", [("read_image", "image-call", json.dumps({"path": str(image)}))]),
         fixture.sse_answer("image-answer", "reasoning", "message", "received")[0],
         fixture.sse_answer("recalled-answer", "reasoning-2", "message-2", "recalled")[0],
     ])

@@ -191,7 +191,7 @@ class VerifyRuiTest(unittest.TestCase):
                              and event.get("item", {}).get("type") == "function_call"]
                     self.assertEqual(len(calls), 1, events)
                     self.assertEqual(calls[0]["name"], "read_image")
-                    self.assertEqual(json.loads(calls[0]["arguments"]), {"path": "design/checkout.png"})
+                    self.assertEqual(json.loads(calls[0]["arguments"]), {"path": str(scratch / "design/checkout.png")})
                     request([user, {"type": "function_call_output", "call_id": calls[0]["call_id"],
                                     "output": "Image read denied."}])
                     records = [json.loads(line) for line in (root / "evidence/provider.jsonl").read_text().splitlines()]

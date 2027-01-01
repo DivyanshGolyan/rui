@@ -4247,7 +4247,7 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try store_module.testingSubmitMessage(&storage, &tmp, "parts-task", "parts-task", session.slice(), "look");
     const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const call: store_module.TestingCall = .{ .item_id = "parts-call", .name = "read_image", .encoded_call_id = "parts-call", .decoded_call_id = "parts-call", .encoded_arguments = "{\\\"path\\\":\\\"image.png\\\"}", .decoded_arguments = "{\"path\":\"image.png\"}" };
+    const call: store_module.TestingCall = .{ .item_id = "parts-call", .name = "read_image", .encoded_call_id = "parts-call", .decoded_call_id = "parts-call", .encoded_arguments = "{\\\"path\\\":\\\"/tmp/image.png\\\"}", .decoded_arguments = "{\"path\":\"/tmp/image.png\"}" };
     try store_module.settleCallsForTesting(&storage, &tmp, attempt, "parts-call", &.{call});
     const selected = (try storage.nextAction(.read_image, .fromFree(1, false))).?;
     const effect = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;

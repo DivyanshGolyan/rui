@@ -269,8 +269,8 @@ const Fixture = struct {
             .name = "read_image",
             .encoded_call_id = "attempt-call",
             .decoded_call_id = "attempt-call",
-            .encoded_arguments = "{\\\"path\\\":\\\"image.png\\\"}",
-            .decoded_arguments = "{\"path\":\"image.png\"}",
+            .encoded_arguments = "{\\\"path\\\":\\\"/image.png\\\"}",
+            .decoded_arguments = "{\"path\":\"/image.png\"}",
         }});
         self.records = @splat(.{});
         self.custody = .initialize(&self.records);

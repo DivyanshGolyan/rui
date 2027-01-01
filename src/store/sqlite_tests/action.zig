@@ -269,7 +269,7 @@ test "local Action execution validates descriptors before runner binding" {
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 var configuration = try completeConfiguration("local-descriptor", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
                 const tool = if (runner == .bash) "bash" else "read_image";
-                const arguments = if (runner == .bash) "{\"cmd\":\"true\",\"description\":\"Run\"}" else "{\"path\":\"image.png\"}";
+                const arguments = if (runner == .bash) "{\"cmd\":\"true\",\"description\":\"Run\"}" else "{\"path\":\"/repo/image.png\"}";
                 const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
                 defer std.testing.allocator.free(encoded);
                 configuration.configuration.tools = try .of(&.{tool});
