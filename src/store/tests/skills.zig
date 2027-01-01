@@ -435,7 +435,7 @@ test "skills reload out of memory in configure or the skill tool rolls back with
     }.run);
 }
 
-test "inline skills a peer Session's Message may list the recipient's skills" {
+test "a peer Message keeps its sender and exact text without binding a skill" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -451,13 +451,11 @@ test "inline skills a peer Session's Message may list the recipient's skills" {
             update.configuration.permission_mode.state = .value;
             try update.configuration.permission_mode.value.set("bypass");
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-            const authored = "check the flaky tests";
+            const authored = "check the flaky tests /demo";
             const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender.slice(), receiver.slice(), authored);
-            const body = "Skill file: \"/receiver/skills/demo/SKILL.md\"\n\nreceiver body";
-            const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = body }} } };
             var activity_request: protocol.ActivityPage = .{ .session = receiver };
             activity_request.position = (try store_core.activityPageForTesting(&storage, activity_request)).end;
-            try std.testing.expect(try store_testing.sendMessage(&storage, action, receiver.slice(), &capture));
+            try std.testing.expect(try store_testing.sendMessage(&storage, action, receiver.slice()));
             const page = try store_core.activityPageForTesting(&storage, activity_request);
             try std.testing.expectEqual(@as(usize, 1), page.count);
             const received = switch (page.items[0].value) {
@@ -466,7 +464,7 @@ test "inline skills a peer Session's Message may list the recipient's skills" {
             };
             try std.testing.expectEqualStrings(sender.slice(), received.origin.peer.session.slice());
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(authored), &received.content.value.text.digest);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id JOIN content c ON c.content_id=k.content_id WHERE m.sender_session_ref=?2 AND k.position=1 AND k.name='demo' AND c.digest=?1", .{ store_testing.Blob{ .bytes = &protocol.contentDigest(body) }, sender.slice() }));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{receiver.slice()}));
         }
     }.run);
 }

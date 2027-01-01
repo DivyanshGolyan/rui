@@ -872,9 +872,11 @@ test "Activity failure details bind refused peer mail to the claimed attempt" {
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try tests.configurePeerSender(&storage, "claimed-peer-page");
-    const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
-    const failed: @import("../domain/skills.zig").MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid" } } };
-    try std.testing.expect(!try store_testing.sendMessage(&storage, binding, session.slice(), &failed));
+    const target = try configureTestSession(&storage, "importing-peer");
+    const import = try storage.beginHistoryImport(target.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = "maps/conversation-1" }, 1, .{});
+    try std.testing.expect(import == .begun);
+    const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), target.slice(), "hello");
+    try std.testing.expect(!try store_testing.sendMessage(&storage, binding, target.slice()));
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
     try std.testing.expectEqual(1, page.count);
     const detail = page.items[0].value.tool_result.diagnostic orelse return error.TestUnexpectedResult;

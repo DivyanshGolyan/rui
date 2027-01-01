@@ -1490,7 +1490,7 @@ pub const testing_parts = if (builtin.is_test) struct {
             const store = self.replies.store;
             const loop = try std.testing.allocator.create(store_module.MailLoop);
             defer std.testing.allocator.destroy(loop);
-            loop.init(store, store.bindTo(&birth.request.parent), .{}, skill_owner.mail_files);
+            loop.init(store, store.bindTo(&birth.request.parent), .{});
             defer std.debug.assert(loop.drain());
             while (!client.ready()) {
                 try std.testing.expect(try loop.advance());

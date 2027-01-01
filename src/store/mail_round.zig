@@ -8,8 +8,7 @@ const mail = @import("domain/mail.zig");
 const tree = @import("domain/tree_mail.zig");
 const creation = @import("domain/creation_mail.zig");
 const commands = @import("domain/command.zig");
-const capture = @import("domain/mail_capture.zig");
-const Id = @import("../change_ring.zig").Id;
+const Prepare = @import("domain/mail_capture.zig").Prepare;
 const initUnfilled = @import("../heap_unfilled.zig").initUnfilled;
 
 const Route = enum { edge, child, peer };
@@ -21,8 +20,7 @@ fn classify(head: anytype) Route {
 
 const Delivery = struct {
     child: creation.Hook = .{},
-    served: *const @import("../provider_route.zig").Served,
-    peer: tree.Hook = undefined,
+    peer: tree.Hook,
     creating: bool = false,
 
     pub fn cleanupGone(_: *Delivery, kind: protocol.Kind) bool {
@@ -61,7 +59,7 @@ fn MailJob(comptime T: type) type {
 
 pub const Hop = struct {
     const Step = union(enum) {
-        prepare: MailJob(capture.Prepare),
+        prepare: MailJob(Prepare),
         pairs: MailJob(mail.Discover),
         held: MailJob(tree.DiscoverHeld),
         drain: MailJob(tree.Drain),
@@ -127,37 +125,20 @@ pub const Hop = struct {
         if (hop.work != .prepare) return false;
         const job = &hop.work.prepare;
         job.run.answer catch return false;
-        const p = job.t.input;
-        const bound = if (p.captured) |*value| value else null;
-        switch (p.source) {
-            .pair => |pair| {
-                const hook = hop.delivery.?;
-                hook.peer = .{ .served = hook.served, .captured = bound };
-                hop.begin(.receive, .{ .keys = pair.key[0..1], .hook = hook, .scratch = pair.scratch });
-            },
+        switch (job.t.input.source) {
+            .pair => |pair| hop.begin(.receive, .{ .keys = pair.key[0..1], .hook = hop.delivery.?, .scratch = pair.scratch }),
             .held => |target| hop.begin(.drain, target),
         }
         return true;
     }
 
     pub fn restart(hop: *Hop) void {
-        switch (hop.work) {
-            .prepare => |*job| {
-                const p = job.t.input;
-                const session = p.reading.session;
-                p.deinit();
-                p.* = .{ .io = p.io, .files = p.files, .source = p.source, .window = p.window };
-                p.start(session);
-            },
-            .receive => |*job| {
-                const hook = job.t.input.hook;
-                hook.* = .{
-                    .served = hook.served,
-                    .child = .{ .installation = hook.child.installation, .projection = hook.child.projection },
-                    .peer = .{ .served = hook.served, .captured = hook.peer.captured },
-                };
-            },
-            else => {},
+        if (hop.work == .receive) {
+            const hook = hop.work.receive.t.input.hook;
+            hook.* = .{
+                .child = .{ .installation = hook.child.installation, .projection = hook.child.projection },
+                .peer = .{ .served = hook.peer.served },
+            };
         }
         switch (hop.work) {
             inline else => |*job| job.t = .{ .input = job.t.input },
@@ -312,14 +293,12 @@ pub const MailLoop = struct {
     key: ?protocol.Key = null,
     hook: Delivery = undefined,
     scratch: mail.Scratch = undefined,
-    window: capture.Window = undefined,
+    window: Prepare.Window = undefined,
     token: mail.DeliveryToken = undefined,
     results: tree.DiscoverHeld.Result = .{ .len = 0 },
     next: usize = 0,
     scanning: bool = false,
     prefer_mail: bool = false,
-    files: capture.Files,
-    preparation: ?capture.Input = null,
 
     home: *Lane,
     page: mail.Discover.Result = .{},
@@ -328,8 +307,8 @@ pub const MailLoop = struct {
     blocked: bool = false,
     left: @import("mail_left_out.zig") = .{},
 
-    pub fn init(loop: *MailLoop, db: *Store, home: *Lane, faults: core.Faults, files: capture.Files) void {
-        initUnfilled(loop, .{ .db = db, .home = home, .faults = faults, .files = files }, &.{ "hop", "hook", "scratch", "window", "token" });
+    pub fn init(loop: *MailLoop, db: *Store, home: *Lane, faults: core.Faults) void {
+        initUnfilled(loop, .{ .db = db, .home = home, .faults = faults }, &.{ "hop", "hook", "scratch", "window", "token" });
     }
 
     fn startBirth(loop: *MailLoop) !bool {
@@ -392,21 +371,16 @@ pub const MailLoop = struct {
     fn receive(loop: *MailLoop) !bool {
         const db = loop.db;
         const key = &loop.key.?;
-        loop.hook = .{ .child = if (loop.birth) |birth| birth.hook() else .{}, .served = db.servedSet() };
-        return loop.prepare(&key.target, .{ .pair = .{ .key = key, .scratch = &loop.scratch } });
+        loop.hook = .{ .child = if (loop.birth) |birth| birth.hook() else .{}, .peer = .{ .served = db.servedSet() } };
+        return loop.prepare(.{ .pair = .{ .key = key, .scratch = &loop.scratch } });
     }
 
-    fn prepare(loop: *MailLoop, session: *const Id, source: @FieldType(capture.Input, "source")) !bool {
-        std.debug.assert(loop.preparation == null);
-        loop.preparation = .{ .io = loop.db.io, .files = loop.files, .source = source, .window = &loop.window };
-        const p = &loop.preparation.?;
-        p.start(session);
-        return loop.post(loop.db.bindTo(session), session, .prepare, p);
-    }
-
-    fn releaseInput(loop: *MailLoop) void {
-        if (loop.preparation) |*p| p.deinit();
-        loop.preparation = null;
+    fn prepare(loop: *MailLoop, source: Prepare.Source) !bool {
+        const target = switch (source) {
+            .pair => |pair| &pair.key.target,
+            .held => |*held| &held.ref,
+        };
+        return loop.post(loop.db.bindTo(target), target, .prepare, Prepare.Input{ .source = source, .window = &loop.window });
     }
 
     fn complete(loop: *MailLoop) !bool {
@@ -428,7 +402,6 @@ pub const MailLoop = struct {
         const db = loop.db;
         const hop = &loop.hop;
         loop.waiting = false;
-        loop.releaseInput();
         hop.loan.result catch |err| {
             if (loop.birth != null) return loop.endBirth(err);
             return err;
@@ -484,7 +457,7 @@ pub const MailLoop = struct {
         loop.prefer_mail = false;
         while (loop.next < loop.results.len) {
             const target = &loop.results.targets[loop.next];
-            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(protocol.Key.results(target.ref))) return loop.prepare(&target.ref, .{ .held = target.* });
+            if (loop.home.homes(&target.ref) and !loop.left.keys.contains(protocol.Key.results(target.ref))) return loop.prepare(.{ .held = target.* });
             loop.next += 1;
         }
         if (loop.results.after) |after| return loop.post(loop.home, "", .held, after);
@@ -513,7 +486,6 @@ pub const MailLoop = struct {
             birth.finish(loop.db, error.StoreFenced);
         }
         if (loop.waiting and !loop.hop.loan.returned()) return false;
-        loop.releaseInput();
         if (loop.birth != null) _ = loop.endBirth(error.StoreFenced);
         loop.key = null;
         loop.left.deinit();

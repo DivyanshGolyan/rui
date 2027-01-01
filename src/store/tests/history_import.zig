@@ -142,14 +142,14 @@ fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !voi
     };
     try fixtures.settleCallsForTesting(&storage, &tmp, model, "import-busy-calls", &calls);
     const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
-    try std.testing.expect(!try store_testing.sendMessage(&storage, blocked.binding, session.slice(), null));
+    try std.testing.expect(!try store_testing.sendMessage(&storage, blocked.binding, session.slice()));
 
     try std.testing.expect(try storage.sealHistoryImport(import.import_id, 0, .{}) == .sealed);
     const replayed = storage.submitMessageWithModel(&early, null, .{});
     try std.testing.expectEqual(protocol.MessageRejection.session_importing, replayed.rejected.code);
     try std.testing.expect(replayed.rejected.replayed);
     const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
-    try std.testing.expect(try store_testing.sendMessage(&storage, fresh.binding, session.slice(), null));
+    try std.testing.expect(try store_testing.sendMessage(&storage, fresh.binding, session.slice()));
     try store_testing.submitTestMessage(&storage, &tmp, "import-busy-later", "import-busy-later", session.slice(), "hello");
     var later_child = try childCommand("import-busy-later-child", session.slice());
     try std.testing.expect(try storage.configure(&later_child, .{}) == .accepted);

@@ -328,7 +328,7 @@ const Idle = struct {
     fn open(idle: *Idle, storage: *Store) !void {
         idle.unit = .{ .lane = idle.lane };
         idle.unit.attach(idle.wake.sender());
-        idle.loop.init(storage, idle.lane, .{}, NamedSkills.fail);
+        idle.loop.init(storage, idle.lane, .{});
         errdefer idle.close();
         try idle.settle();
     }
@@ -780,10 +780,10 @@ test "Session mail Message to self or crossed uses ordinary replies and settles 
     }.run);
 }
 
-test "Session mail Message answers occupied keys, failed skill and unavailable recipients without admission" {
+test "Session mail Message answers occupied keys and unavailable recipients without admission" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            for ([_]enum { occupied, skill, replaced, missing_state }{ .occupied, .skill, .replaced, .missing_state }) |reason| {
+            for ([_]enum { occupied, replaced, missing_state }{ .occupied, .replaced, .missing_state }) |reason| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -794,18 +794,15 @@ test "Session mail Message answers occupied keys, failed skill and unavailable r
                 const binding = try fixtures.proposeMessageAgent(&storage, &tmp, one.slice(), two.slice(), "hello");
                 const claim = try sendNext(&storage);
                 const digest = @import("../../content_string.zig").digest;
-                const failure: @import("../domain/skills.zig").MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = &@as([200]u8, @splat('x')) } } };
-                var tree: Tree = .{ .captured = &failure };
+                var tree: Tree = .{};
                 var buffer: [128]u8 = undefined;
                 const key = try std.fmt.bufPrint(&buffer, "rui.core/message_agent/{d}", .{binding.action_id});
                 switch (reason) {
                     .occupied => try testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, two.slice(), testing.Blob{ .bytes = &digest("taken") } }),
                     .missing_state => try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{two.slice()}),
                     .replaced => try fixtures.replaceSessionBirth(&storage, two.slice()),
-                    .skill => {},
                 }
                 try hop(&storage, one.slice(), two.slice(), &tree, true);
-                tree.captured = null;
                 try hop(&storage, one.slice(), two.slice(), &tree, false);
                 try hop(&storage, two.slice(), one.slice(), &tree, false);
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{two.slice()}));
@@ -813,7 +810,6 @@ test "Session mail Message answers occupied keys, failed skill and unavailable r
                 var text: [128]u8 = undefined;
                 const expected = switch (reason) {
                     .occupied => "Rui could not send this Message: its command key is already taken. Nothing was sent.",
-                    .skill => @as([120]u8, @splat('x')) ++ " Nothing was sent.",
                     .replaced, .missing_state => try std.fmt.bufPrint(&text, "No Session {s} in this Store; nothing was sent.", .{two.slice()}),
                 };
                 try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.peer_outbox_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ claim, testing.Blob{ .bytes = &digest(expected) } }));
@@ -1197,10 +1193,6 @@ const NamedSkills = struct {
         .encoded = "{\"entries\":[{\"name\":\"demo\",\"description\":\"Demo\",\"path\":\"/skills/demo/SKILL.md\"}]}",
         .instruction = "Available skills: demo at /skills/demo/SKILL.md",
     } };
-
-    fn fail(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
-        return error.OutOfMemory;
-    }
 };
 
 fn answerBindings(case: *testing.Case, cross: bool, text: []const u8) !void {
@@ -1220,8 +1212,8 @@ fn answerBindings(case: *testing.Case, cross: bool, text: []const u8) !void {
     const child = try testing.configureTestSessionHomedOn(&storage, if (cross and width > 1) 1 else 0, width, "child");
     try testing.attach(&storage, parent.slice(), child.slice());
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = text, .decoded = text }});
-    try testing.deliverMailReading(&storage, NamedSkills.fail, .{});
-    try testing.deliverMailReading(&storage, NamedSkills.fail, .{});
+    try testing.drainPeerMail(&storage);
+    try testing.drainPeerMail(&storage);
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest(text) } }));
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
 }
@@ -1685,7 +1677,7 @@ const Independent = struct {
             unit.attach(wake.sender());
         }
         for (&self.loops, db.lanes()) |*loop, *lane| {
-            loop.init(db, lane, .{}, null);
+            loop.init(db, lane, .{});
         }
     }
 
@@ -1883,9 +1875,9 @@ pub fn drainPeerWithReceiver(receiver: *Independent.Unit, wake: @import("../../D
     var other: Independent.Unit = .{ .lane = &db.lanes()[1 - receiver.lane.index] };
     other.attach(wake);
     var sender_loop: mail_round.MailLoop = undefined;
-    sender_loop.init(db, other.lane, .{}, null);
+    sender_loop.init(db, other.lane, .{});
     var receiver_loop: mail_round.MailLoop = undefined;
-    receiver_loop.init(db, receiver.lane, .{}, null);
+    receiver_loop.init(db, receiver.lane, .{});
     defer {
         other.stop();
         std.debug.assert(sender_loop.drain());
@@ -2093,13 +2085,8 @@ test "store.mysql cross home relay reaches its leaf once after losing receipt no
     try expectUndelivered(&db, 0);
 }
 
-test "store.mysql cross home guarded peer delivery refuses a replaced birth or failed capture" {
+test "store.mysql cross home guarded peer delivery refuses a replaced birth or denied model" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
-    const Failure = struct {
-        fn bind(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
-            return .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = "capture unavailable" } } };
-        }
-    };
     for ([_]bool{ true, false }) |replace| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2110,12 +2097,17 @@ test "store.mysql cross home guarded peer delivery refuses a replaced birth or f
         const two = try testing.configureTestSessionHomedOn(&db, 1 - db.bindToRef(one.slice()).index, 2, "peer-two");
         const binding = try fixtures.proposeMessageAgent(&db, &tmp, one.slice(), two.slice(), "hello");
         try std.testing.expect((try db.postAgentMessage(binding, two.slice(), "hello", .{})) == .queued);
-        if (replace) try fixtures.replaceSessionBirth(&db, two.slice());
+        var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
+        if (replace) {
+            try fixtures.replaceSessionBirth(&db, two.slice());
+        } else {
+            policy.models.allow = &.{"model-b"};
+            for (db.servedSet().entries[0..db.servedSet().len]) |*entry| entry.formats = .{ .policy = &policy };
+        }
         var homes: Independent = .{};
         homes.attach(&db);
         {
             defer homes.detach();
-            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files = Failure.bind;
             while (try homes.sweep()) {}
         }
         try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{two.slice()}));

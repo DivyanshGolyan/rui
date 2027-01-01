@@ -991,7 +991,7 @@ const Home = struct {
     }
 
     fn startMail(home: *Home, db: *store_module.Store, faults: store_module.Faults) void {
-        home.mail_loop.init(db, home.link.unit.lane, faults, session_skills.mail_files);
+        home.mail_loop.init(db, home.link.unit.lane, faults);
         home.mail = &home.mail_loop;
     }
 
@@ -5673,7 +5673,7 @@ test "Host mail delivers a child answer as text without binding the parent's ski
     try testing.attach(&storage, parent.slice(), child.slice());
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "New instructions" });
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "return", &.{.{ .encoded = "reply /demo", .decoded = "reply /demo" }});
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
@@ -5694,7 +5694,7 @@ test "failed child mail reaches the parent once without capturing project instru
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Check the new instructions." });
     try storage.settleModelAttemptFailure(model, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
@@ -5723,7 +5723,7 @@ test "mail whose text is lost or changed is left out and the next chat still get
         _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, healthy.slice(), .{});
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE " ++ text, .{length}));
         try testing.handDelete(&storage, damage, .{length});
-        try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+        try testing.deliverMail(&storage, .{});
         try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
         try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{healthy.slice()}));
@@ -5752,21 +5752,21 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var dispatch: Run = testing_parts.dispatchOf(&host);
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try runCoreCall(&dispatch);
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     const count = testing.queryU64;
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1", .{}));
-    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
 
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
-    try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
+    try testing.deliverMail(&storage, .{});
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expect(host.lifecycle.launchAllowed());
@@ -5814,13 +5814,8 @@ fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
     try std.testing.expect(std.mem.indexOf(u8, line, detail) != null);
 }
 
-test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
+test "Session mail reconciles a committed Stop despite a damaged message and replays it after repair" {
     const testing = store_module.testing;
-    const Broken = struct {
-        fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("skills.zig").Entry) !?store_module.MessageCapture {
-            return error.OutOfMemory;
-        }
-    };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -5859,13 +5854,18 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     try std.testing.expect(slot.* == .model_preparing);
 
     const before = storage.controlGeneration();
-    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, Broken.capture, .{}));
+    const digest = protocol.contentDigest("hello");
+    const args = .{testing.Blob{ .bytes = &digest }};
+    try testing.handDelete(&storage, "UPDATE content SET payload=zeroblob(byte_length) WHERE digest=?1", args);
+    try testing.deliverMail(&storage, .{});
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     const generation = storage.controlGeneration();
     try std.testing.expect(generation != before);
     try reconcileControlsLive(&dispatch, work.value);
     try std.testing.expect(slot.* == .free);
     try std.testing.expectEqual(generation, storage.controlGeneration());
-    try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
+    try testing.handDelete(&storage, "UPDATE content SET payload=X'68656c6c6f' WHERE digest=?1", args);
+    try testing.deliverMail(&storage, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 

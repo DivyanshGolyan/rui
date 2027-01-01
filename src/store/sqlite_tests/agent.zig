@@ -84,9 +84,8 @@ test "a message_agent call claims, admits from its Session and resolves on ackno
 
     const first = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expectEqualStrings(caller.slice(), first.session.slice());
-    const bound: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo body" }} } };
-    try std.testing.expect(try store_testing.sendMessage(&storage, first.binding, receiver.slice(), &bound));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=1 AND k.name='demo'", .{receiver.slice()}));
+    try std.testing.expect(try store_testing.sendMessage(&storage, first.binding, receiver.slice()));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1", .{receiver.slice()}));
     const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(second.binding.action_id != first.binding.action_id);
     try std.testing.expect(try storage.sendAgentMessage(second.binding, "zzzzzz", .{}) == .failed);
@@ -323,7 +322,7 @@ test "a child's core call selected before its parent stopped can deliver before 
 
     var stop = try completeSessionStop("priority-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    try std.testing.expect(try store_testing.sendMessage(&storage, selected.binding, parent.slice(), null));
+    try std.testing.expect(try store_testing.sendMessage(&storage, selected.binding, parent.slice()));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try expectStoppedEnding(&storage, parent, model.turn_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));

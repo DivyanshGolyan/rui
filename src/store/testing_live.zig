@@ -12,8 +12,6 @@ const admission = @import("domain/model_admission.zig");
 const historical = @import("domain/historical.zig");
 const DispatchWork = admission.DispatchWork;
 const mail_round = @import("mail_round.zig");
-const capture = @import("domain/mail_capture.zig");
-const MessageCapture = @import("domain/skills.zig").MessageCapture;
 
 const Driven = struct { lane: *Lane, unit: Unit, wake: DispatchWake, owner: std.Thread.Id, next: ?*Driven = null };
 
@@ -166,12 +164,6 @@ pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []con
     return storage.publishActionValueFrom(null, handle, key, payload, faults);
 }
 
-fn noCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry) !?MessageCapture {
-    return null;
-}
-
-pub const no_files: capture.Files = noCapture;
-
 fn lockDriver(storage: *Store) void {
     serial.lockUncancelable(storage.io);
     while (heldElsewhere(storage)) freed.waitUncancelable(storage.io, &serial);
@@ -206,7 +198,7 @@ const Homes = struct {
     all: []Home,
     was_driving: bool,
 
-    fn open(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, notices: Notices) !?Homes {
+    fn open(allocator: std.mem.Allocator, storage: *Store, faults: Faults, notices: Notices) !?Homes {
         lockDriver(storage);
         errdefer serial.unlock(storage.io);
         for (storage.lanes()) |*lane| if (lane.unit != null and linkTo(lane).* == null) {
@@ -234,7 +226,7 @@ const Homes = struct {
             const noticed = lane.takeMailNotice();
             home.noticed = notices == .rescan or (notices == .hold and noticed);
             if (notices == .rescan or (notices == .serve and noticed)) lane.noticeMail();
-            home.loop.init(storage, lane, faults, files);
+            home.loop.init(storage, lane, faults);
             opened += 1;
         }
         driving = true;
@@ -275,7 +267,7 @@ const Homes = struct {
 
 pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round.Birth) !bool {
     {
-        const homes = try Homes.open(allocator, storage, no_files, .{}, .hold) orelse return false;
+        const homes = try Homes.open(allocator, storage, .{}, .hold) orelse return false;
         defer homes.deinit(storage);
         std.debug.assert(try pending.enqueue(storage));
         while (!pending.returned()) {
@@ -291,27 +283,16 @@ pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round
     return true;
 }
 
-threadlocal var given: ?*const MessageCapture = null;
-
-fn giveCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry) !?MessageCapture {
-    return if (given) |captured| captured.* else null;
-}
-
-pub fn deliverCaptured(allocator: std.mem.Allocator, storage: *Store, captured: ?*const MessageCapture, faults: Faults) !void {
-    given = captured;
-    return deliverMail(allocator, storage, giveCapture, faults);
-}
-
-pub fn deliverMail(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults) !void {
-    return deliver(allocator, storage, files, faults, .rescan);
+pub fn deliverMail(allocator: std.mem.Allocator, storage: *Store, faults: Faults) !void {
+    return deliver(allocator, storage, faults, .rescan);
 }
 
 pub fn deliverNoticedMail(allocator: std.mem.Allocator, storage: *Store) !void {
-    return deliver(allocator, storage, no_files, .{}, .serve);
+    return deliver(allocator, storage, .{}, .serve);
 }
 
-fn deliver(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults, notices: Homes.Notices) !void {
-    const homes = try Homes.open(allocator, storage, files, faults, notices) orelse return error.StoreAlreadyDriven;
+fn deliver(allocator: std.mem.Allocator, storage: *Store, faults: Faults, notices: Homes.Notices) !void {
+    const homes = try Homes.open(allocator, storage, faults, notices) orelse return error.StoreAlreadyDriven;
     defer homes.deinit(storage);
     while (try homes.sweep() or homes.waiting()) for (homes.all) |*home| home.lane.awaitAnswers();
 }

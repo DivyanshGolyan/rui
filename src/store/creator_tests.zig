@@ -194,10 +194,10 @@ test "session creator names the Session that sent a creatorless Session's first 
             const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, sender, &.{ .{ .id = configured.slice(), .text = "work on this" }, .{ .id = personal.slice(), .text = "work on this too" } });
             try testing.submitTestMessage(&storage, &tmp, "creator-personal-first", "creator-personal-first", personal.slice(), "work on this");
 
-            try std.testing.expect(try testing.sendMessage(&storage, first, configured.slice(), null));
+            try std.testing.expect(try testing.sendMessage(&storage, first, configured.slice()));
             try expectOrigin(&storage, configured.slice(), sender, null, .all, true);
             const second = try fixtures.nextMessageAgent(&storage);
-            try std.testing.expect(try testing.sendMessage(&storage, second, personal.slice(), null));
+            try std.testing.expect(try testing.sendMessage(&storage, second, personal.slice()));
             try expectOrigin(&storage, personal.slice(), null, null, .all, true);
         }
     }.run);
