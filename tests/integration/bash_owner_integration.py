@@ -55,7 +55,8 @@ def prove_pending_restart(state):
         endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         for pending in (first, second):
-            assert bash_fixture.read_pending(store, pending.session, pending.name) == pending, pending.name
+            restored = bash_fixture.wait_for_pending_command(store, pending.session, f"{pending.name}-call", pending.arguments)
+            assert restored == pending.action, pending.name
         assert not marker.exists() and not endpoint.requests
         allow_and_check(state, store, endpoint, first)
         assert marker.read_text() == "a"

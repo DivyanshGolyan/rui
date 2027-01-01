@@ -20,7 +20,7 @@ import model_fixture as fixture
 import host_process
 from host_process import HostDiagnostics, assert_caller_error, PauseGate, canonical_fixture_root, dispose_all, retain_failure_state
 import os_semantics
-from bash_fixture import action_for, actions_for, add_exchange, allow, assert_cleanup_population, assert_command_replay, bash_proposal, configure, execution_custody_idle, process_exists, process_resources, publish_pid, resolution, result_text, rows, source_revision, start_detached_shell, wait_for_command
+from bash_fixture import action_for, actions_for, add_exchange, allow, assert_cleanup_population, assert_command_replay, bash_proposal, configure, execution_custody_idle, pending_command_id, process_exists, process_resources, publish_pid, resolution, result_text, rows, source_revision, start_detached_shell, wait_for_pending_command
 
 
 def action_rows_by_id(store, session):
@@ -101,7 +101,8 @@ def prove_spill_delivery_outcomes(state):
             HostDiagnostics(host)
             session = configure(state, store, f"{name}-config", permission="bypass")
             fixture.message(state, store, f"{name}-message", session, "run")
-            action = wait_for_command(store, session, call_id)["action"]
+            action = fixture.wait_for(lambda: action_for(store, session), f"{call_id} Action")["action"]
+            assert fixture.read_action(store, session, action, "call-id") == call_id.encode(), call_id
             gate.wait(action=action)
             assert len(endpoint.requests) == 1, name
             paths = set((store / "scratch").glob(f"bash-*-{action}-*.tmp"))
@@ -210,20 +211,13 @@ def prove_stdin(state):
                 endpoint.responses.append(fixture.sse_answer(f"{call_id}-answer", f"{call_id}-reason", f"{call_id}-message", "input complete")[0])
             session = configure(state, store, f"stdin-{name}-config", workspace=workspace)
             fixture.message(state, store, f"stdin-{name}-request", session, "read the input")
-
-            def pending_action():
-                pending = wait_for_command(store, session, call_id)
-                assert pending["authorization"] == "pending", pending
-                identity = pending["action"]
-                assert fixture.read_action(store, session, identity, "arguments") == descriptor.encode(), call_id
-                return identity
-
-            action = pending_action()
+            action = wait_for_pending_command(store, session, call_id, descriptor)
             if name == "large":
                 fixture.stop_host(host)
                 host = None
                 host = fixture.start_host(store, url, call_ceiling=2)
-                assert pending_action() == action, "restarted Action changed identity"
+                restored = wait_for_pending_command(store, session, call_id, descriptor)
+                assert restored == action, "restarted Action changed identity"
             assert len(endpoint.requests) == before + 1, call_id
             fixture.wait_for(lambda: execution_custody_idle(store, session), f"{name} model custody release")
             baseline = int(fixture.command("session", "inspect", "--store", store, "--session", session)
@@ -386,17 +380,8 @@ def prove_reused_session(state):
         )
         actions_by_ordinal = {action["call_ordinal"]: action for action in actions}
         assert set(actions_by_ordinal) == {"0", "2"}, actions
-
-        def pending_id(ordinal, call_id, arguments):
-            pending = actions_by_ordinal[ordinal]
-            assert pending["authorization"] == "pending", pending
-            identity = pending["action"]
-            assert fixture.read_action(store, session, identity, "call-id") == call_id.encode(), call_id
-            assert fixture.read_action(store, session, identity, "arguments") == arguments.encode(), call_id
-            return identity
-
-        slow = pending_id("0", "reuse-slow-call", slow_args)
-        fast = pending_id("2", "reuse-fast-call", fast_args)
+        slow = pending_command_id(store, session, actions_by_ordinal["0"], "reuse-slow-call", slow_args)
+        fast = pending_command_id(store, session, actions_by_ordinal["2"], "reuse-fast-call", fast_args)
         queued = fixture.observe(store, "reuse-queued")
         assert queued["state"] == "waiting_for_permission" and "binding" not in queued, queued
         assert queued["work"]["state"]["kind"] == "approval", queued

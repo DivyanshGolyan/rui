@@ -164,10 +164,17 @@ def bash_proposal(response_id, call_id, arguments):
     return fixture.sse_tool_calls(response_id, [("bash", call_id, arguments)])
 
 
-def wait_for_command(store, session, call_id):
-    action = fixture.wait_for(lambda: action_for(store, session), f"{call_id} Action")
-    assert fixture.read_action(store, session, action["action"], "call-id") == call_id.encode(), call_id
+def pending_command_id(store, session, pending, call_id, arguments):
+    assert pending["authorization"] == "pending", pending
+    action = pending["action"]
+    assert fixture.read_action(store, session, action, "call-id") == call_id.encode(), call_id
+    assert fixture.read_action(store, session, action, "arguments") == arguments.encode(), call_id
     return action
+
+
+def wait_for_pending_command(store, session, call_id, arguments):
+    pending = fixture.wait_for(lambda: action_for(store, session), f"{call_id} Action")
+    return pending_command_id(store, session, pending, call_id, arguments)
 
 
 def assert_command_replay(request, call_id, arguments, result):
@@ -229,25 +236,16 @@ class PendingCommand(NamedTuple):
     arguments: str
 
 
-def read_pending(store, session, name):
-    pending = wait_for_command(store, session, f"{name}-call")
-    assert pending["authorization"] == "pending", pending
-    action = pending["action"]
-    arguments = fixture.read_action(store, session, action, "arguments").decode()
-    return PendingCommand(name, session, action, arguments)
-
-
 def propose_command(state, store, endpoint, name, command, stdin=None):
     with endpoint.lock:
         before = len(endpoint.requests)
         arguments = add_proposal(endpoint.responses, name, command, stdin=stdin)
     session = configure(state, store, f"{name}-config")
     fixture.message(state, store, f"{name}-message", session, "execute")
-    pending = read_pending(store, session, name)
-    assert pending.arguments == arguments, name
+    action = wait_for_pending_command(store, session, f"{name}-call", arguments)
     fixture.wait_for(lambda: execution_idle(store, session), f"{name} Action creation cleanup")
     assert len(endpoint.requests) == before + 1, name
-    return pending
+    return PendingCommand(name, session, action, arguments)
 
 
 def stage_action(state, store, name, command, stdin=None):
