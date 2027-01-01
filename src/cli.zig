@@ -5113,7 +5113,7 @@ fn presentMutationReply(writer: *std.Io.Writer, reply: protocol_reply.MutationRe
 }
 
 const StartConfiguration = struct {
-    provider: ?[]const u8,
+    provider: []const u8,
     parent: ?[]const u8 = null,
     model: []const u8,
     reasoning_effort: ?[]const u8,
@@ -5122,7 +5122,7 @@ const StartConfiguration = struct {
     fn observed(input: configure_input.ConfigureInput, admitted: *const @import("creation_receipt.zig").Configuration) StartConfiguration {
         const effort = admitted.reasoning_effort;
         return .{
-            .provider = if (input.parent.present) null else admitted.connection.slice(),
+            .provider = admitted.connection.slice(),
             .parent = if (input.parent.present) input.parent.value else null,
             .model = admitted.model.slice(),
             .reasoning_effort = if (effort) |value| @tagName(value) else null,
@@ -5241,8 +5241,14 @@ test "CLI-6 start_receipt_configuration" {
     var attached = input;
     attached.parent = .{ .present = true, .value = "k7m2qx" };
     const child = StartConfiguration.observed(attached, &admitted);
-    try std.testing.expect(child.provider == null);
-    try std.testing.expectEqualStrings("k7m2qx", child.parent.?);
+    writer = .fixed(&bytes);
+    try writeMutationJson(&writer, reply, child);
+    const child_json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+    defer child_json.deinit();
+    const child_receipt = child_json.value.object.get("configuration").?.object;
+    try std.testing.expect(child_receipt.get("connection").? == .string);
+    try std.testing.expectEqualStrings("codex", child_receipt.get("connection").?.string);
+    try std.testing.expectEqualStrings("k7m2qx", child_receipt.get("parent").?.string);
 
     const Effort = model_capability.ReasoningEffort;
     const Case = struct {

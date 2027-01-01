@@ -176,6 +176,8 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert saved["compaction_trigger"] == expected, saved
             assert saved["compaction_trigger_override"] == expected, saved
             if door == "start":
+                assert created["configuration"]["connection"] == saved["connection"], created
+                assert created["configuration"]["parent"] == saved["parent"], created
                 ended = value("request", "wait", "--store", directory, "--key", created["context"]["key"],
                               "--timeout-seconds", "25")
                 assert ended["observation"]["state"] == "completed", ended
@@ -261,7 +263,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
 
         direct = value("session", "start", "--store", directory, "--parent", parent,
                        *spec, input="attached start receipt evidence")
-        assert direct["configuration"]["connection"] is None and direct["configuration"]["parent"] == parent, direct
+        assert direct["configuration"]["connection"] == "codex" and direct["configuration"]["parent"] == parent, direct
         direct_child = direct["context"]["session"]
         wait(direct["context"]["key"])
         assert configuration(direct_child)["parent"] == parent
