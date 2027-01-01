@@ -39,7 +39,9 @@ pub fn renderConfigureReply(
 ) !void {
     const shapes = protocol.configuration_reply;
     try switch (result) {
-        .accepted => |value| if (value.configuration) |config| response.appendShape(shapes.accepted_create, .{ value.replayed, value.session.slice(), value.revision, value.created, config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), @import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }, @import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger }) else if (value.skills) |status|
+        .accepted => |value| if (value.configuration) |config|
+            renderCreation(response, shapes, .{ value.replayed, value.session.slice(), value.revision, value.created }, config, .{})
+        else if (value.skills) |status|
             response.appendShape(shapes.accepted_skills, .{ value.replayed, value.session.slice(), value.revision, status })
         else if (!value.created and value.choice != null)
             response.appendShape(shapes.accepted_choice, .{ value.replayed, value.session.slice(), value.revision, protocol.ChatChoiceJson{ .value = value.choice.? } })
@@ -60,7 +62,14 @@ pub fn renderMessageReply(
 ) !void {
     const shapes = protocol.message_reply;
     try switch (result) {
-        .accepted => |value| if (value.configuration) |config| response.appendShape(shapes.accepted_create, .{ value.replayed, value.session.slice(), value.admission_id, config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), @import("creation_receipt_wire.zig").NamesJson{ .value = config.tools.slice() }, @import("creation_receipt_wire.zig").NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger, protocol.MessageInputJson{ .value = value.content }, value.admission_id }) else response.appendShape(shapes.accepted, .{ value.replayed, value.session.slice(), value.admission_id, protocol.MessageInputJson{ .value = value.content }, value.admission_id }),
+        .accepted => |value| accepted: {
+            const head = .{ value.replayed, value.session.slice(), value.admission_id };
+            const tail = .{ protocol.MessageInputJson{ .value = value.content }, value.admission_id };
+            break :accepted if (value.configuration) |config|
+                renderCreation(response, shapes, head, config, tail)
+            else
+                response.appendShape(shapes.accepted, head ++ tail);
+        },
         .rejected => |value| switch (value.form) {
             .bytes => renderToolRejection(response, session, value, shapes.rejected),
             .parts => renderToolRejection(response, session, value, shapes.rejected_parts),
@@ -69,6 +78,12 @@ pub fn renderMessageReply(
         .session_damaged => renderStatic(response, .observation_error, "SessionDamaged"),
         .infrastructure_failure => renderStatic(response, .invocation_error, "canonical_store_failure"),
     };
+}
+
+fn renderCreation(response: protocol.JsonOut, comptime shapes: type, head: anytype, config: *const command_reply.CreationConfiguration, tail: anytype) !void {
+    try response.appendShape(shapes.accepted_create_head, head);
+    protocol.writeCreationConfiguration(response.writer, config) catch return error.BufferTooLarge;
+    try response.appendShape(shapes.accepted_create_tail, tail);
 }
 
 noinline fn renderToolRejection(response: protocol.JsonOut, session: []const u8, value: anytype, comptime shape: anytype) !void {

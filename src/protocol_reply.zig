@@ -2174,11 +2174,11 @@ fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(Accepte
             try protocol.writeShape(writer, shapes.revision, .{ value.revision, value.created });
             if (value.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
             if (value.skills) |status| try protocol.writeShape(writer, protocol.configuration_reply.skills, .{status});
-            if (value.configuration) |*config| try writeConfiguration(writer, config);
+            if (value.configuration) |*config| try protocol.writeCreationConfiguration(writer, config);
         },
         .message => {
             try protocol.writeShape(writer, protocol.message_reply.admission, .{value.admission});
-            if (value.configuration) |*config| try writeConfiguration(writer, config);
+            if (value.configuration) |*config| try protocol.writeCreationConfiguration(writer, config);
         },
         .session_stop => try protocol.writeShape(writer, shapes.selection, .{ value.turn, value.admission_cutoff }),
         .session_archive => try protocol.writeShape(writer, shapes.archived, .{value.archived}),
@@ -2188,11 +2188,6 @@ fn writeAcceptedJson(writer: *std.Io.Writer, comptime kind: std.meta.Tag(Accepte
         .action_background => try protocol.writeShape(writer, shapes.action_selection, .{ value.kind, value.position }),
         .model_interruption, .permission_decision => {},
     }
-}
-
-fn writeConfiguration(writer: *std.Io.Writer, config: *const @import("creation_receipt.zig").Configuration) !void {
-    const NamesJson = @import("creation_receipt_wire.zig").NamesJson;
-    try protocol.writeShape(writer, protocol.creation_configuration_shape, .{ config.connection.slice(), config.model.slice(), config.reasoning_effort, config.workspace.slice(), NamesJson{ .value = config.tools.slice() }, NamesJson{ .value = config.loaded_tools.slice() }, config.permission_mode, config.compaction_trigger });
 }
 
 pub fn validateInvocationDiagnostic(status: u16, version: []const u8, diagnostic: InvocationDiagnostic) error{InvalidResponse}!void {
@@ -3385,6 +3380,60 @@ fn decodeMutationAnswer(reply: CommandReply, session: []const u8, target: Mutati
     var storage: [capacity]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
     return mutation_answer.decode(protocol, @import("command_reply.zig"), fixed.allocator(), reply.body, reply.status, session, target, diagnostic, resolved_session);
+}
+
+test "Configure and first Message preserve creation receipt bytes through the client" {
+    const host_reply = @import("host_reply.zig");
+    const command_reply = @import("command_reply.zig");
+    const session = try protocol.Bounded(protocol.max_session_bytes).from("k7m2qx");
+    const config: command_reply.CreationConfiguration = .{
+        .connection = connection.Name.parse("codex").?,
+        .model = try .from("model/\"quoted\""),
+        .reasoning_effort = .high,
+        .workspace = try .from("/work/one\\two"),
+        .tools = try .from("bash,find_tools"),
+        .loaded_tools = try .from("bash"),
+        .permission_mode = .ask,
+        .compaction_trigger = 100,
+    };
+    const configuration =
+        \\,"configuration":{"connection":"codex","model":"model/\"quoted\"","reasoning_effort":"high","workspace":"/work/one\\two","tools":["bash","find_tools"],"loaded_tools":["bash"],"permission_mode":"ask","compaction_trigger":"100"}}
+    ;
+    const input = ",\"input\":{\"type\":\"text\",\"bytes\":\"3\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"queue\":{\"status\":\"queued\",\"admission\":\"7\"}";
+    inline for (.{ false, true }) |message| {
+        var direct: protocol.ResponseBuffer = .{};
+        if (message) {
+            try direct.render(host_reply.renderMessageReply, .{ "", command_reply.MessageReply{ .accepted = .{
+                .replayed = true,
+                .session = session,
+                .configuration = &config,
+                .admission_id = 7,
+                .content = .{ .text = .{ .length = 3, .digest = @splat(0) } },
+            } } });
+        } else {
+            try direct.render(host_reply.renderConfigureReply, .{ "", command_reply.ConfigureReply{ .accepted = .{
+                .replayed = false,
+                .session = session,
+                .configuration = &config,
+                .revision = 1,
+                .created = true,
+            } } });
+        }
+        const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ (if (message) "message_reply" else "configuration_reply") ++ "\"";
+        const expected = ",\"answer\":{\"status\":\"accepted\",\"replayed\":" ++ if (message)
+            "true,\"session\":\"k7m2qx\",\"admission\":\"7\"" ++ configuration ++ input
+        else
+            "false,\"session\":\"k7m2qx\",\"revision\":\"1\",\"created\":true" ++ configuration;
+        const execution = if (message) ",\"execution\":{\"status\":\"queued\"}}" else ",\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
+        try std.testing.expectEqualStrings(prefix ++ expected ++ execution, direct.slice());
+        const target: MutationTarget = if (message) .{ .message = .{ .bytes = 3, .digest = @splat(0), .creates_session = true } } else .configure;
+        const decoded = decodeMutationReply(.{ .status = 200, .body = direct.slice() }, "", target);
+        const answer = try decoded.answer;
+        var bytes: [expected.len]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        try writeMutationAnswerJson(&writer, &answer, decoded.context.session.slice(), target);
+        try std.testing.expectEqualStrings(expected, writer.buffered());
+    }
 }
 
 test "mutation decoder bounds reply bytes and rejects trailing input" {
