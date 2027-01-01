@@ -189,8 +189,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
         defer entry.release();
         var saving = try @import("../domain/content_parts.zig").Saving.init(.{ .text = .{ .slice = "A result the guard refuses." } });
         var stopped: @import("../domain/content_parts.zig").Saving = undefined;
-        var captures: @import("../domain/agents_md.zig").Saving = .{};
-        var interposed: Interposed = .{ .inner = .{ .input = .{ .binding = open, .code = .failed, .result = "A result the guard refuses.", .saving = &saving, .stopped = &stopped, .captures = &captures, .io = storage.io } }, .storage = &storage };
+        var interposed: Interposed = .{ .inner = .{ .input = .{ .binding = open, .code = .failed, .result = "A result the guard refuses.", .saving = &saving, .stopped = &stopped, .io = storage.io } }, .storage = &storage };
         try std.testing.expectError(error.StaleActionAttemptBinding, entry.finishTransaction(error{StaleActionAttemptBinding}, .{}, transition.run(&entry, Interposed, &interposed, .{})));
     }
     try std.testing.expect(!storage.isFenced());

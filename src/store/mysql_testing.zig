@@ -1480,10 +1480,8 @@ test "store.mysql independent actions retain stopped and successful results thro
             .after_commit_answer => .after_commit_answer,
             else => .none,
         };
-        var first = settleLaneItem(pair.actions[0], "Lane A result.");
-        var second = settleLaneItem(pair.actions[1], "Lane B result.");
-        first.result.agents_md = &action_tests.test_agents_md;
-        if (!stopped) second.result.agents_md = &action_tests.test_agents_md;
+        const first = settleLaneItem(pair.actions[0], "Lane A result.");
+        const second = settleLaneItem(pair.actions[1], "Lane B result.");
         try a.settleAction(first, false);
         const ticket: store_core.Ticket = .{ .lane = a.lane.index, .serial = a.lane.syncer.askHeld() };
         try b.settleAction(second, false);
@@ -1501,13 +1499,13 @@ test "store.mysql independent actions retain stopped and successful results thro
         try std.testing.expectEqual(before_b + @as(u64, @intFromBool(case == .before_commit or case == .stopped_before_commit or case == .after_commit_answer)), state_b.testing_shape.reconnects);
         try std.testing.expectEqual(.none, state_b.testing_drop);
         try action_tests.expectResolution(&storage, pair.actions[0].action_id, "succeeded", "Lane A result.");
-        try std.testing.expectEqual(@as(u64, 1), try action_tests.sessionCaptures(&storage, pair.sessions[0].slice()));
+        try std.testing.expectEqual(@as(u64, 0), try action_tests.sessionCaptures(&storage, pair.sessions[0].slice()));
         if (stopped) {
             try action_tests.expectResolution(&storage, pair.actions[1].action_id, "cancelled", "Cancelled by Session stop.");
         } else {
             try action_tests.expectResolution(&storage, pair.actions[1].action_id, "succeeded", "Lane B result.");
         }
-        try std.testing.expectEqual(@as(u64, @intFromBool(!stopped)), try action_tests.sessionCaptures(&storage, pair.sessions[1].slice()));
+        try std.testing.expectEqual(@as(u64, 0), try action_tests.sessionCaptures(&storage, pair.sessions[1].slice()));
     }
 }
 
@@ -4027,11 +4025,11 @@ test "store.mysql independent lane proves or replaces a ticket on either side of
         try std.testing.expect(unit.held());
         const ticket = unit.retained.ticket.?;
         engineOf(unit.lane).mysql.state.testing_drop = drop;
-        var second = settleLaneItem(binding, "uncertain");
-        if (poison) {
-            second.result.agents_md = &action_tests.test_agents_md;
-            second.faults.before_commit = true;
-        }
+        const streamed = if (poison) try std.testing.allocator.alloc(u8, wire.batch_bytes + 1) else null;
+        defer if (streamed) |bytes| std.testing.allocator.free(bytes);
+        if (streamed) |bytes| @memset(bytes, 'a');
+        var second = settleLaneItem(binding, streamed orelse "uncertain");
+        if (poison) second.faults.before_commit = true;
         try unit.settleAction(second, false);
         const state = engineOf(unit.lane).mysql.state;
         const initial = state.testing_shape.reconnects;

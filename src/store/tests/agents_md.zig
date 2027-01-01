@@ -166,7 +166,7 @@ fn runningBash(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !Bash
     return owned;
 }
 
-test "agents md files a Bash call reached commit with its result, once per directory, after it in the continuation" {
+test "agents md pending during a Bash call follows the result once without being rewritten" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -177,23 +177,21 @@ test "agents md files a Bash call reached commit with its result, once per direc
             const call = try runningBash(&storage, &tmp, "agents-bash-config");
             defer std.testing.allocator.free(call.session);
             const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
-            const sub = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
             try submit(&storage, &tmp, call.session, .{ .key = "agents-bash-meanwhile", .text = "meanwhile", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
-            const reached = [_]@import("../domain/agents_md.zig").Candidate{ .{ .directory = "/repo", .text = root }, .{ .directory = "/repo/sub", .text = sub }, .{ .directory = "/repo/sub", .text = sub } };
-            _ = try storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{});
-            try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
-            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(call.action, .failed, .{ .value = .{ .text = "late" }, .agents_md = &.{.{ .directory = "/repo/late", .text = sub }} }, .{}));
-            try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
+            _ = try storage.settleActionAttempt(call.action, .succeeded, "x.zig", .{});
+            try std.testing.expectEqual(@as(u64, 1), try captures(&storage, call.session));
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(call.action, .failed, "late", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try captures(&storage, call.session));
 
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const result_position = try store_testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{call.action.action_id});
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
-                "WHERE e.session_ref=?1 AND e.entry_kind=5 AND e.session_position>?2 AND c.digest=?3", .{ call.session, result_position, store_testing.Blob{ .bytes = &protocol.contentDigest(sub) } }));
+                "WHERE e.session_ref=?1 AND e.entry_kind=5 AND e.session_position>?2 AND c.digest=?3", .{ call.session, result_position, store_testing.Blob{ .bytes = &protocol.contentDigest(root) } }));
         }
     }.run);
 }
 
-test "agents md files a Bash call reached roll back with its result" {
+test "agents md no capture or result appears after an injected Bash settlement failure" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -203,8 +201,7 @@ test "agents md files a Bash call reached roll back with its result" {
             defer storage.close() catch unreachable;
             const call = try runningBash(&storage, &tmp, "agents-bash-rollback-config");
             defer std.testing.allocator.free(call.session);
-            const reached = [_]@import("../domain/agents_md.zig").Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
-            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{ .before_commit = true }));
+            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttempt(call.action, .succeeded, "x.zig", .{ .before_commit = true }));
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(@as(u64, 0), try captures(&storage, call.session));

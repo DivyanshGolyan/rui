@@ -37,7 +37,6 @@ const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWith
 const transition = @import("../transition.zig");
 const InputCapture = @import("../../InputCapture.zig");
 const content_parts = @import("../domain/content_parts.zig");
-const agents_md_domain = @import("../domain/agents_md.zig");
 
 const expectActionEvidence = store_testing.expectActionEvidence;
 
@@ -322,8 +321,6 @@ test "earlier Action settlement remains authoritative after Session stop" {
 const test_bash_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}";
 const test_bash_decoded = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
 const test_part_texts = [_][]const u8{ "Result part one.", "Result part two." };
-pub const test_agents_md = [_]agents_md_domain.Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
-
 pub fn queueTestBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !void {
     try submitTestMessage(storage, tmp, label ++ "-message", label ++ "-message", session, "run");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -473,14 +470,12 @@ test "stopped action attempt through transition keeps the caller's saving and st
             const reference = saving.reference;
             const source = saving.source;
             var stopped: content_parts.Saving = undefined;
-            var captures: agents_md_domain.Saving = .{ .candidates = &.{} };
             const settled = try transition.apply(storage.testingLane(), action_domain.SettleAttempt, .{
                 .binding = action,
                 .code = .succeeded,
                 .result = "The tool finished.",
                 .saving = &saving,
                 .stopped = &stopped,
-                .captures = &captures,
                 .io = std.testing.io,
             }, .{});
             try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, settled.outcome);
@@ -522,7 +517,7 @@ test "lane action settlement matches the single path" {
     }.run);
 }
 
-test "lane action settlement matches the single path for parts and AGENTS.md captures" {
+test "lane action settlement matches the single path for parts without adding guidance" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -545,13 +540,13 @@ test "lane action settlement matches the single path for parts and AGENTS.md cap
             defer batch_capture.close();
             try appendTextParts(&batch_capture, &test_part_texts);
 
-            const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .parts = try single_capture.seal() }, .agents_md = &test_agents_md }, .{});
-            const result = settleActionUnit(&storage, .{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .parts = try batch_capture.seal() }, .agents_md = &test_agents_md }, .faults = .{} });
+            const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .parts = try single_capture.seal() } }, .{});
+            const result = settleActionUnit(&storage, .{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .parts = try batch_capture.seal() } }, .faults = .{} });
             try std.testing.expectEqual(single_settled, try result);
             try expectPartRows(&storage, single.action_id, &test_part_texts);
             try expectPartRows(&storage, batch.action_id, &test_part_texts);
-            try std.testing.expectEqual(@as(u64, 1), try sessionCaptures(&storage, single_session.slice()));
-            try std.testing.expectEqual(@as(u64, 1), try sessionCaptures(&storage, batch_session.slice()));
+            try std.testing.expectEqual(@as(u64, 0), try sessionCaptures(&storage, single_session.slice()));
+            try std.testing.expectEqual(@as(u64, 0), try sessionCaptures(&storage, batch_session.slice()));
         }
     }.run);
 }
