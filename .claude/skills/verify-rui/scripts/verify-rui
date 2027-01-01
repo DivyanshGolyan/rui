@@ -1120,18 +1120,19 @@ def cmd_new(args):
     run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{build_run_tag(args.sha)}-{os.getpid()}"
     root = CACHE / "runs" / run_id
     scratch = SCRATCH_PARENT / f"vr.{os.getpid()}.{int(time.time()) % 100000}"
-    for path in (root / "evidence", scratch / "home", scratch / "project", scratch / "tmp", scratch / "tmux"):
+    for path in (root / "evidence", scratch / "home", scratch / "tmp", scratch / "tmux"):
         path.mkdir(parents=True, exist_ok=False if path == root / "evidence" else True)
     os.chmod(scratch, 0o700)
     os.chmod(scratch / "home", 0o700)
     os.chmod(scratch / "tmux", 0o700)
     scratch = scratch.resolve()
-    (scratch / "project/README.md").write_text("verify-rui project\n")
-    (scratch / "project/src").mkdir()
+    project = scratch / getattr(args, "project_dir", "project")
+    (project / "src").mkdir(parents=True)
+    (project / "README.md").write_text("verify-rui project\n")
     meta = {"id": run_id, "sha": args.sha, "tree": build["tree"], "binary": build["binary"],
             "binary_sha256": build["files_sha256"]["rui"], "source": build["source"],
             "scratch": str(scratch), "home": str(scratch / "home"), "store": str(scratch / "store"),
-            "project": str(scratch / "project"), "created": wall(), "label": args.label,
+            "project": str(project), "created": wall(), "label": args.label,
             "helper_sha256": sha256(HERE), "answers": getattr(args, "answers", "echo"),
             "no_sessions": args.no_sessions, "frame_env": getattr(args, "frame_env", {})}
     (root / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
@@ -4444,7 +4445,7 @@ def frame_run(args, scenario, chain):
                 cmd_new(argparse.Namespace(sha=args.sha, seed=0, no_sessions=True, answers="realistic", label="frames",
                                            default_model=FRAME_MODEL,
                                            active_capacity=scenario.get("active_capacity", 2), host_setenv=[],
-                                           frame_env=fixture_env))
+                                           frame_env=fixture_env, project_dir="home/code/rui"))
         except BaseException:
             candidates = sorted((CACHE / "runs").glob(f"*-{build_run_tag(args.sha)}-{os.getpid()}"))
             if candidates and not args.keep:
@@ -4452,12 +4453,6 @@ def frame_run(args, scenario, chain):
             raise
         run = Run(output.getvalue().strip())
         run._shot_clock = shot_clock
-        run.project = run.home / "code/rui"
-        run.project.mkdir(parents=True, exist_ok=True)
-        (run.project / "README.md").write_text("verify-rui project\n")
-        (run.project / "src").mkdir(exist_ok=True)
-        run.meta["project"] = str(run.project)
-        atomic_write(run.root / "run.json", json.dumps(run.meta, indent=1) + "\n")
         run.cleanup_failed = False
         try:
             yield run, shot_clock
