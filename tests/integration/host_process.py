@@ -101,8 +101,12 @@ READINESS_LIMIT = 16 * 1024
 BUILT_IN_CONNECTIONS = ("codex", "openai", "chatgpt")
 
 
+def connection_routes(capabilities):
+    return {entry["name"]: entry["route"] for entry in capabilities["connections"]}
+
+
 def capability_routes(capabilities):
-    served = {entry["name"]: entry["route"] for entry in capabilities["connections"]}
+    served = connection_routes(capabilities)
     return {name: served.get(name, "unserved") for name in BUILT_IN_CONNECTIONS}
 STDERR_TAIL_LIMIT = 16 * 1024
 OBSERVATION_STARTUP_CREDIT = 10 * 3 * 512

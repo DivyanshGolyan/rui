@@ -22,8 +22,10 @@ class HostServeDialect:
     def serve(self):
         return ("host", "serve") if self.resource_first else ("serve",)
 
-    def host_arguments(self, store, endpoint=None, *, retry_waits=True):
-        if self.newest:
+    def host_arguments(self, store, endpoint=None, *, retry_waits=True, restartable=False):
+        if restartable and self.host_settings:
+            settings = ["--set", "providers={}"]
+        elif self.newest:
             settings = ["--test-call-ceiling", "1", "--set", "providers={}"]
         elif self.host_settings:
             settings = ["--set", "execution.activeCapacity=1", "--set", "providers={}"]
@@ -34,4 +36,4 @@ class HostServeDialect:
                           "--set", "providers.codex.unauthenticated=true"] if self.host_settings else
                          ["--provider-endpoint", endpoint])
         return [str(self.binary), *self.serve(), "--store", str(store), *settings,
-                *(["--test-retry-waits-ms", "50,100,150"] if endpoint is not None and retry_waits else [])]
+                *(["--test-retry-waits-ms", "50,100,150"] if endpoint is not None and retry_waits and not restartable else [])]

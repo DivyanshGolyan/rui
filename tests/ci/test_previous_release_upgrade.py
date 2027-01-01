@@ -254,13 +254,18 @@ class RunningUpgradeTest(unittest.TestCase):
     def check_activation(self, *, status="ready", instance="candidate-instance", store="/store",
                          pid=12, executable=Path("/candidate/bin/rui"), version="0.88.0",
                          output="/store: restarted on 0.88.0\n", retired=True,
-                         capacity="1", paused=False, bash=True, providers=None):
+                         capacity="1", paused=False, bash=True, providers=None, connections=None,
+                         reused=None, previous_wire=upgrade.host_process.WIRE_VERSION):
         binary = Path("/candidate/bin/rui")
-        previous = {"store": "/store", "instance": "previous-instance", "paused": False,
+        previous = {"store": "/store", "instance": "previous-instance", "paused": False, "version": previous_wire,
                     "capabilities": {"bash": True, "providers": {"codex": "endpoint", "openai": "unserved"}}}
+        if connections is not None:
+            previous["capabilities"] = {"bash": True, "connections": [
+                {"name": name, "route": route} for name, route in connections.items()]}
         dialect = Mock()
         dialect.host_status.return_value = status, json.dumps({
             "store": store, "instance": instance, "active_capacity": capacity, "paused": paused,
+            "version": upgrade.host_process.WIRE_VERSION,
             "capabilities": {"bash": bash, "connections": [
                 {"name": name, "route": route} for name, route in (providers if providers is not None else
                 {"codex": "endpoint", "openai": "unserved", "chatgpt": "unserved"}).items() if route != "unserved"]},
@@ -280,11 +285,64 @@ class RunningUpgradeTest(unittest.TestCase):
             stack.enter_context(patch.object(upgrade, "wait_for", side_effect=wait))
             stack.enter_context(patch.object(upgrade.subprocess, "run", side_effect=AssertionError("no explicit restart")))
             upgrade.assert_running_upgrade(dialect, binary, Path("/store"), seed,
-                {"socket": "/host.sock"}, previous, "0.88.0", output)
+                previous, "0.88.0", output, reused=reused)
         dialect.host_status.assert_called_once_with(binary, Path("/store"), 5)
 
     def test_candidate_instance_image_version_and_restart_report(self):
         self.check_activation()
+
+    def test_peer_status_requires_the_right_wire_and_the_serving_instance(self):
+        host = {"instance": "serving", "version": "aabbccdd"}
+
+        def check(wire, status, code, *, instance="serving", version=None):
+            reply = {"status": status, "version": version or wire, "type": "host_status"}
+            if status == "ready":
+                reply.update(instance=instance, store="/store")
+            result = subprocess.CompletedProcess([], code, json.dumps(reply), "")
+            upgrade.assert_peer_status(result, wire, Path("/store"), host)
+
+        check(host["version"], "ready", 0)
+        check("22", "incompatible", 6)
+        for wire, status, code in (("22", "ready", 0), ("22", "incompatible", 0),
+                                   ("22", "owned_unavailable", 0), (host["version"], "incompatible", 6)):
+            with self.subTest(wire=wire, status=status, code=code), self.assertRaises(AssertionError):
+                check(wire, status, code)
+        with self.assertRaises(AssertionError):
+            check(host["version"], "ready", 0, instance="retired")
+        with self.assertRaises(AssertionError):
+            check("22", "incompatible", 6, version=host["version"])
+
+    def test_history_and_fresh_operation_have_independent_offers(self):
+        saved = ["bash"]
+
+        def check(*, original=saved, fresh=(), loaded=saved, current=()):
+            revision = {"command_key": "upgrade-configure", "tools": saved, "loaded_tools": loaded}
+            operations = [{"offered_tools": original}, {"offered_tools": list(fresh)}]
+            report = {"session": {"tools": list(current), "loaded_tools": []},
+                      "full": {"session_revisions": [revision], "model_operations": operations}}
+            upgrade.assert_tool_history(report, saved, [])
+
+        check()
+        for change in ({"original": []}, {"fresh": saved}, {"loaded": []}, {"current": saved}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                check(**change)
+
+    def test_previous_connections_keep_every_served_route(self):
+        routes = {"codex": "endpoint", "local": "key_file"}
+        self.check_activation(connections=routes, providers=routes)
+        for changed in ({"codex": "endpoint"}, {**routes, "local": "endpoint"}, {**routes, "extra": "key_file"}):
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                self.check_activation(connections=routes, providers=changed)
+
+    def test_compatible_plain_start_must_reuse_the_live_previous_host(self):
+        previous = Path("/previous/bin/rui")
+        reuse = dict(reused=previous, output=None, instance="previous-instance", pid=11,
+                     executable=previous, retired=False)
+        self.check_activation(**reuse)
+        for change in ({"instance": "new"}, {"pid": 12}, {"executable": Path("/candidate/bin/rui")},
+                       {"retired": True}, {"previous_wire": "22"}, {"output": "installer restarted"}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                self.check_activation(**(reuse | change))
 
     def test_rejects_installer_leaving_previous_instance_running(self):
         with self.assertRaisesRegex(AssertionError, "left the old Host running"):
@@ -315,9 +373,15 @@ class RunningUpgradeTest(unittest.TestCase):
         dialect.host_settings = False
         dialect.binary = Path("/previous/bin/rui")
         with patch.object(upgrade.fixture, "RUI", Path("/previous/bin/rui")):
-            args = dialect.host_arguments(Path("/store"), "http://127.0.0.1/responses", retry_waits=False)
+            args = dialect.host_arguments(Path("/store"), "http://127.0.0.1/responses", restartable=True)
         self.assertEqual(args, ["/previous/bin/rui", "host", "serve", "--store", "/store",
                                "--active-capacity", "1", "--provider-endpoint", "http://127.0.0.1/responses"])
+
+        dialect.host_settings = True
+        args = dialect.host_arguments(Path("/store"), "http://127.0.0.1/responses", restartable=True)
+        self.assertEqual(args, ["/previous/bin/rui", "host", "serve", "--store", "/store",
+                                "--set", "providers={}", "--set", "providers.codex.endpoint=http://127.0.0.1/responses",
+                                "--set", "providers.codex.unauthenticated=true"])
 
     def test_candidate_host_uses_call_ceiling_flag_and_generic_settings(self):
         dialect = upgrade.Dialect.__new__(upgrade.Dialect)
