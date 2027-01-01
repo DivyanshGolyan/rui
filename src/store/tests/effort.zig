@@ -21,8 +21,7 @@ const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
 const answerTestTurn = store_testing.answerTestTurn;
-const canonicalCwd = store_testing.canonicalCwd;
-const completeConfiguration = store_testing.completeConfiguration;
+const sessionConfiguration = store_testing.sessionConfiguration;
 const completeMessage = store_testing.completeMessage;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
 const submitTestMessage = store_testing.submitTestMessage;
@@ -36,10 +35,9 @@ test "explicit null effort resets mixed updates while omitted legacy null remain
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("effort-null-spec", "", workspace, if (model_revision) "model-a" else "gpt-6.1-sol");
+                var create = try sessionConfiguration("effort-null-spec", "", if (model_revision) "model-a" else "gpt-6.1-sol");
                 const session = (try storage.configure(&create, .{})).accepted.session;
+                try store_testing.expectNoOrigins(&storage);
                 if (model_revision) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
                 var patch: wire_request.ConfigureCommand = .{};
                 patch.session = session;
@@ -99,9 +97,7 @@ test "session-fixed effort can only be selected at creation and survives unrelat
             try served.put(protocol.servedEntry(.openai, .key_file));
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var refused = try completeConfiguration("persistent-unlisted", "", workspace, "unlisted-effort-model");
+            var refused = try sessionConfiguration("persistent-unlisted", "", "unlisted-effort-model");
             refused.configuration.reasoning_effort.state = .value;
             try refused.configuration.reasoning_effort.value.set("persistent");
             const result = try storage.configure(&refused, .{});
@@ -109,7 +105,7 @@ test "session-fixed effort can only be selected at creation and survives unrelat
             try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, result.rejected.code);
 
             for ([_]protocol.ReasoningEffort{ .high, .persistent }) |initial| {
-                var create = try completeConfiguration(@tagName(initial), "", workspace, "gpt-6.3-astra");
+                var create = try sessionConfiguration(@tagName(initial), "", "gpt-6.3-astra");
                 create.configuration.reasoning_effort.state = .value;
                 try create.configuration.reasoning_effort.value.set(@tagName(initial));
                 const session = (try storage.configure(&create, .{})).accepted.session;
@@ -167,9 +163,7 @@ test "unlisted effort passes configure preset Message creation and update unchan
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("unlisted-create", "", workspace, "unlisted-effort-model");
+                var create = try sessionConfiguration("unlisted-create", "", "unlisted-effort-model");
                 create.configuration.reasoning_effort.state = .value;
                 try create.configuration.reasoning_effort.value.set(@tagName(effort));
                 const session = switch (surface) {
@@ -199,7 +193,7 @@ test "unlisted effort passes configure preset Message creation and update unchan
                     },
                 };
                 try std.testing.expectEqual(@as(?protocol.ReasoningEffort, effort), (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
-                var empty = try completeConfiguration("unlisted-empty", "", workspace, "unlisted-effort-model");
+                var empty = try sessionConfiguration("unlisted-empty", "", "unlisted-effort-model");
                 empty.configuration.reasoning_effort.state = .explicit_null;
                 const target = (try storage.configure(&empty, .{})).accepted.session;
                 var update: wire_request.ConfigureCommand = .{ .session = target };
@@ -272,9 +266,7 @@ test "effort refusal requires an emitted Operation update across configure cycle
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("wire-effort-create", "", workspace, "unlisted-effort");
+                var create = try sessionConfiguration("wire-effort-create", "", "unlisted-effort");
                 create.configuration.reasoning_effort.state = if (initial == null) .explicit_null else .value;
                 if (initial) |value| try create.configuration.reasoning_effort.value.set(@tagName(value));
                 const session = (try storage.configure(&create, .{})).accepted.session;
@@ -341,12 +333,12 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
             tmp: std.testing.TmpDir = undefined,
             session: ?Session = null,
 
-            fn build(prefix: *Prefix, case: *store_testing.Case, workspace: []const u8, effort: ?protocol.ReasoningEffort) !void {
+            fn build(prefix: *Prefix, case: *store_testing.Case, effort: ?protocol.ReasoningEffort) !void {
                 prefix.tmp = std.testing.tmpDir(.{});
                 errdefer prefix.tmp.cleanup();
                 try store_testing.testingStore(case, &prefix.storage, &prefix.tmp, std.testing.io);
                 errdefer prefix.storage.close() catch unreachable;
-                prefix.session = try firstTurn(&prefix.storage, &prefix.tmp, workspace, effort);
+                prefix.session = try firstTurn(&prefix.storage, &prefix.tmp, effort);
             }
 
             fn deinit(prefix: *Prefix) void {
@@ -356,8 +348,8 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
             }
         };
 
-        fn firstTurn(storage: *Store, tmp: *std.testing.TmpDir, workspace: []const u8, effort: ?protocol.ReasoningEffort) !Session {
-            var create = try completeConfiguration("provenance-create", "", workspace, "unlisted-effort-model");
+        fn firstTurn(storage: *Store, tmp: *std.testing.TmpDir, effort: ?protocol.ReasoningEffort) !Session {
+            var create = try sessionConfiguration("provenance-create", "", "unlisted-effort-model");
             if (effort) |value| {
                 create.configuration.reasoning_effort.state = .value;
                 try create.configuration.reasoning_effort.value.set(@tagName(value));
@@ -379,17 +371,15 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
 
         fn run(case: *store_testing.Case) !void {
             const efforts = [_]?protocol.ReasoningEffort{ null, .none, .low, .medium, .high, .xhigh, .max };
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             for (efforts) |effort| {
                 var prefix: Prefix = .{};
                 defer prefix.deinit();
-                if (case.engine == .mysql) try prefix.build(case, workspace, effort);
-                try runCases(case, &prefix, workspace, effort);
+                if (case.engine == .mysql) try prefix.build(case, effort);
+                try runCases(case, &prefix, effort);
             }
         }
 
-        fn runCases(case: *store_testing.Case, prefix: *Prefix, workspace: []const u8, effort: ?protocol.ReasoningEffort) !void {
+        fn runCases(case: *store_testing.Case, prefix: *Prefix, effort: ?protocol.ReasoningEffort) !void {
             const Before = enum { none, before_admission, after_admission };
             const After = enum { none, label, no_op };
             for ([_]bool{ false, true }) |legacy| for (std.enums.values(Before)) |before| for (std.enums.values(After)) |after| {
@@ -400,7 +390,7 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
                     try store_testing.StoreFork.openCurrent(case, &prefix.storage, &prefix.tmp, &storage, &tmp);
                 } else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                const session = prefix.session orelse try firstTurn(&storage, &tmp, workspace, effort);
+                const session = prefix.session orelse try firstTurn(&storage, &tmp, effort);
                 if (legacy) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
                 const override = if (legacy) null else effort;
                 const rejected: protocol.ReasoningEffort = if (effort == .high) .max else .high;
@@ -523,9 +513,7 @@ test "admitted effort follows the replay recipe across specified and unspecified
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("carry-create", "", workspace, "unlisted-A");
+                var create = try sessionConfiguration("carry-create", "", "unlisted-A");
                 if (top) |value| {
                     create.configuration.reasoning_effort.state = .value;
                     try create.configuration.reasoning_effort.value.set(@tagName(value));
@@ -581,9 +569,7 @@ test "effort refusal eligibility excludes a source refused by any Operation" {
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            var create = try completeConfiguration("eligible-create", "", workspace, "unlisted-effort-model");
+            var create = try sessionConfiguration("eligible-create", "", "unlisted-effort-model");
             create.configuration.reasoning_effort.state = .value;
             try create.configuration.reasoning_effort.value.set("low");
             const session = (try storage.configure(&create, .{})).accepted.session;
@@ -624,8 +610,7 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
                 var efforts: catalog.Efforts = .{};
                 if (initial) |effort| efforts.insert(effort);
                 try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 1000, .efforts = efforts, .provider = "openai" }}, null, null);
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                var create = try completeConfiguration("sparse-catalog-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "runtime-default");
+                var create = try sessionConfiguration("sparse-catalog-create", "", "runtime-default");
                 create.configuration.tools.state = .omitted;
                 create.configuration.permission_mode.state = .omitted;
                 create.configuration.reasoning_effort.state = state;
@@ -731,8 +716,7 @@ const CallEffort = struct {
     changes: u32 = 0,
 
     fn create(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8, effort: ?protocol.ReasoningEffort) !CallEffort {
-        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var command = try completeConfiguration(name, "", try canonicalCwd(std.testing.io, &workspace_buffer), "unlisted-A");
+        var command = try sessionConfiguration(name, "", "unlisted-A");
         command.configuration.reasoning_effort.state = if (effort == null) .explicit_null else .value;
         if (effort) |value| try command.configuration.reasoning_effort.value.set(@tagName(value));
         return .{ .storage = storage, .tmp = tmp, .session = (try storage.configure(&command, .{})).accepted.session };
