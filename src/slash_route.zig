@@ -101,7 +101,7 @@ pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) L
 }
 
 pub fn route(text: []const u8, facts: Facts) Do {
-    if (slash_commands.retired(text)) return .{ .say = .attention("/reload-skills is no longer available.") };
+    if (slash_commands.retired(text)) return .{ .say = .attention("/reload-skills was removed.") };
     const command = parse(text);
     switch (command) {
         .archive, .unarchive, .pin => {},
@@ -155,8 +155,8 @@ test "a typed command runs here, queues for the Host, or names its usage" {
     const Case = struct { []const u8, Do };
     for ([_]Case{
         .{ "/foo bar", .unknown },
-        .{ "/reload-skills", .{ .say = .attention("/reload-skills is no longer available.") } },
-        .{ "/reload-skills extra", .{ .say = .attention("/reload-skills is no longer available.") } },
+        .{ "/reload-skills", .{ .say = .attention("/reload-skills was removed.") } },
+        .{ "/reload-skills extra", .{ .say = .attention("/reload-skills was removed.") } },
         .{ "/reload-skills-extra", .unknown },
         .{ "/\x1b[2J", .unknown },
         .{ "/result", .{ .usage = .result } },

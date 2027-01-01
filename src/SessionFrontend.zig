@@ -3610,7 +3610,7 @@ test "retired /reload-skills stays local with or without arguments" {
         _ = try held.draw();
         try std.testing.expect(self.menu.drawnPick() == null);
         try held.keys("\r");
-        try std.testing.expectEqualStrings("! /reload-skills is no longer available.", try barShows(held));
+        try std.testing.expectEqualStrings("! /reload-skills was removed.", try barShows(held));
         try std.testing.expect(self.pending.admitsCommand());
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);

@@ -3985,6 +3985,7 @@ test "/effort and /rename decode to typed configuration arguments" {
     const cases = [_]struct { text: []const u8, option: []const u8, value: []const u8 }{
         .{ .text = "/rename \"lane four\"", .option = "label", .value = "lane four" },
         .{ .text = "/rename lane four", .option = "label", .value = "lane four" },
+        .{ .text = "/rename lane --reload-skills", .option = "label", .value = "lane --reload-skills" },
         .{ .text = "/effort high", .option = "reasoning-effort", .value = "high" },
         .{ .text = "/effort \"high\"", .option = "reasoning-effort", .value = "high" },
     };
@@ -4007,6 +4008,17 @@ test "/effort and /rename decode to typed configuration arguments" {
         try std.testing.expectError(error.InvalidInteractiveArguments, liveArguments(command.name, line[text.len - command.argument.len .. text.len], &arguments));
         try std.testing.expect(std.mem.indexOf(u8, liveUsage(command.name), text[0..7]) != null);
     }
+}
+
+test "/effort cannot request a skill reload through extra arguments" {
+    var line = "/effort low --reload-skills".*;
+    const command = slash_commands.parse(&line).command;
+    var arguments: [live_capacity][]const u8 = undefined;
+    const spelled = try liveArguments(command.name, line[line.len - command.argument.len ..], &arguments);
+    var nothing = std.heap.FixedBufferAllocator.init(&.{});
+    var problem: cli_args.Refusal = undefined;
+    try std.testing.expectError(error.UnknownArgument, cli_args.live_configure.parse(spelled, nothing.allocator(), &problem));
+    try std.testing.expectEqualStrings("--reload-skills", problem.token);
 }
 
 test "a conversation's /setup says it left the active Session alone, and the overview's, which has none, does not" {

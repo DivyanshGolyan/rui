@@ -7527,7 +7527,7 @@
       "steps": [
         {"text": "/reload-skills"},
         {"keys": ["Enter"]},
-        {"wait": "/reload-skills is no longer available."},
+        {"wait": "/reload-skills was removed."},
         {
           "text": "/effort \"\""
         },
@@ -7541,7 +7541,10 @@
         },
         {"text": "/reload-skills extra"},
         {"keys": ["Enter"]},
-        {"wait": "/reload-skills is no longer available."},
+        {"wait": "/reload-skills was removed."},
+        {"text": "/effort low --reload-skills"},
+        {"keys": ["Enter"]},
+        {"wait": "Usage: /effort"},
         {
           "text": "/requests extra"
         },
