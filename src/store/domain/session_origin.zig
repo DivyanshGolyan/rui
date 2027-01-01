@@ -1,4 +1,11 @@
+const std = @import("std");
 const rsql = @import("../rsql.zig");
+const workspace_path = @import("../../workspace_path.zig");
+
+pub fn validate(workspace: []const u8, saved: [32]u8, key: u64, sequence: u64) error{CorruptStore}!void {
+    if (key == 0 or key > sequence or workspace.len == 0 or !workspace_path.validOrigin(workspace)) return error.CorruptStore;
+    if (!std.mem.eql(u8, &saved, &@import("../Store.zig").workspaceDigest(workspace))) return error.CorruptStore;
+}
 
 pub fn pathForBirth(comptime birth: []const u8) []const u8 {
     return "coalesce((SELECT origin.workspace FROM session_origin origin WHERE origin.birth_id=" ++ birth ++ "),'')";

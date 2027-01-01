@@ -1546,7 +1546,8 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            try tmp.dir.createDir(std.testing.io, "project", .default_dir);
+            const workspace = workspace_buffer[0..try tmp.dir.realPathFile(std.testing.io, "project", &workspace_buffer)];
             var create = try completeConfiguration("legacy-receipt-config", "", workspace, "model-a");
             create.configuration.compaction_trigger.state = .explicit_null;
             var settings = try completeConfiguration("legacy-receipt-message", "", workspace, "model-a");
@@ -1578,6 +1579,7 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{message_session.slice()});
                 try store_testing.exec(&storage, "UPDATE command SET created=0 WHERE command_key=?1", .{message.key.slice()});
             }
+            try tmp.dir.deleteDir(std.testing.io, "project");
             {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -1593,6 +1595,21 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try std.testing.expect(submitted == .accepted and submitted.accepted.replayed and submitted.accepted.configuration != null);
                 try std.testing.expectEqualStrings(message_session.slice(), submitted.accepted.session.slice());
                 try std.testing.expectEqual(@as(?u64, expected), submitted.accepted.configuration.?.compaction_trigger);
+                try std.testing.expectEqualStrings(workspace, configured_receipt.workspace.slice());
+                try std.testing.expectEqualStrings(workspace, submitted_receipt.workspace.slice());
+
+                try store_testing.exec(&storage, "UPDATE session_origin SET workspace='/different' WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{configured_session.slice()});
+                try store_testing.exec(&storage, "UPDATE session_origin SET workspace_key=99 WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)", .{message_session.slice()});
+                try std.testing.expect((try storage.configureInto(&create, &configured_receipt, .{})) == .session_damaged);
+                try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &submitted_receipt, .{}) == .session_damaged);
+                try std.testing.expect(!storage.isFenced());
+
+                var no_origin = try completeConfiguration("no-origin-receipt", "", workspace, "model-a");
+                no_origin.configuration.workspace.state = .omitted;
+                try std.testing.expect((try storage.configure(&no_origin, .{})) == .accepted);
+                const replay = try storage.configureInto(&no_origin, &configured_receipt, .{});
+                try std.testing.expect(replay == .accepted and replay.accepted.replayed and replay.accepted.configuration != null);
+                try std.testing.expectEqualStrings("", configured_receipt.workspace.slice());
             }
         }
     }.run);

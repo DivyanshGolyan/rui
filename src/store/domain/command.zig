@@ -191,13 +191,14 @@ const choice_read = rsql.Read(.{
 });
 
 const creation_receipt_read = rsql.Read(.{
-    .sql = "SELECT r.provider,r.model,r.reasoning_effort," ++ legacy.pathForReference("?1") ++ " AS workspace," ++
+    .sql = "SELECT r.provider,r.model,r.reasoning_effort,coalesce(origin.workspace,'') AS workspace,origin.workspace_digest,origin.workspace_key,original.created_seq," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
         "coalesce(" ++ configuration_domain.receiptNamesSql(tool_set.offeredSetSql("r")) ++ ",'') AS loaded_tools," ++
         "r.permission_mode,r.compaction_trigger,configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++
         configuration_domain.receiptRowsSql("r.tool_set_id") ++ " AS tools_rows," ++ configuration_domain.receiptRowsSql(tool_set.offeredSetSql("r")) ++ " AS loaded_rows," ++
         configuration_domain.receiptInvalidOrdinalSql("r.tool_set_id") ++ " AS tools_invalid," ++ configuration_domain.receiptInvalidOrdinalSql(tool_set.offeredSetSql("r")) ++ " AS loaded_invalid " ++
-        "FROM session_revision r JOIN tool_set configured ON configured.tool_set_id=r.tool_set_id " ++
+        "FROM session_revision r JOIN session original ON original.session_ref=r.session_ref LEFT JOIN session_origin origin ON origin.birth_id=original.birth_id " ++
+        "JOIN tool_set configured ON configured.tool_set_id=r.tool_set_id " ++
         "JOIN tool_set loaded ON loaded.tool_set_id=" ++ tool_set.offeredSetSql("r") ++
         " WHERE r.session_ref=?1 AND r.revision=1 AND r.command_key=?2",
     .Args = struct { session: []const u8, key: []const u8 },
@@ -206,6 +207,9 @@ const creation_receipt_read = rsql.Read(.{
         model: *Bounded(@import("../../model_capability.zig").max_model_bytes),
         reasoning_effort: ?@import("../../model_capability.zig").ReasoningEffort,
         workspace: *Bounded(workspace_path.max_bytes),
+        workspace_digest: ?[32]u8,
+        workspace_key: ?u64,
+        created_seq: u64,
         tools: *Bounded(tool_set.max_names_bytes),
         loaded_tools: *Bounded(tool_set.max_names_bytes),
         permission_mode: u8,
@@ -226,6 +230,9 @@ fn prepareReceipt(row: *creation_receipt_read.Row, out: *command_reply.CreationC
         .model = &out.model,
         .reasoning_effort = undefined,
         .workspace = &out.workspace,
+        .workspace_digest = undefined,
+        .workspace_key = undefined,
+        .created_seq = undefined,
         .tools = &out.tools,
         .loaded_tools = &out.loaded_tools,
         .permission_mode = undefined,
@@ -241,6 +248,9 @@ fn prepareReceipt(row: *creation_receipt_read.Row, out: *command_reply.CreationC
 
 fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.CreationConfiguration) !void {
     if (row.tools_invalid or row.loaded_invalid or row.tools_count != row.tools_rows or row.loaded_count != row.loaded_rows) return error.CorruptStore;
+    if (row.workspace_digest) |digest| {
+        try legacy.validate(row.workspace.slice(), digest, row.workspace_key orelse return error.CorruptStore, row.created_seq);
+    } else if (row.workspace.len != 0 or row.workspace_key != null) return error.CorruptStore;
     out.connection = row.provider;
     out.reasoning_effort = row.reasoning_effort;
     try configuration_domain.receiptNames(row.tools, row.tools_count, &out.tools);
