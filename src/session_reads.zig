@@ -201,7 +201,7 @@ pub fn run(raw: *anyopaque, task: *Task) !void {
         .recall => |step| try recall(work, task, step),
         .hint => |first| try readTitleHint(work, task, first),
         .inspection => |*inspection| switch (inspection.*) {
-            .command => |command| try runCommand(job, task, job.request.text[0..command.length], command.slash),
+            .command => |command| try runCommand(job, task, job.request.text[0..command.length], command.configure != null),
             .edit => try runCommand(job, task, &.{}, false),
             .copy_message => |message| try copyMessage(work, task, message),
             .copy_answer => |copy| try copyAnswer(work, task, copy),

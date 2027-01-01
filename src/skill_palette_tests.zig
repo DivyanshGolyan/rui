@@ -69,7 +69,7 @@ test "the Palette bolds each row's match, in both its name and its description, 
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 5 }, .cell_size = .{} };
             const surface = try palette.widget().draw(ctx);
             var text: [240]u8 = undefined;
-            const column = 15;
+            const column = 16;
             try std.testing.expect(std.mem.startsWith(u8, rowText(surface, 0, &text), "/review-help"));
             try std.testing.expect(std.mem.startsWith(u8, rowText(surface, 1, &text), "/triage"));
             const selected_plain = widget_style.of(caps, .{ .background = .selection });
@@ -191,7 +191,7 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = case.width, .height = 4 }, .cell_size = .{} };
             const surface = try palette.widget().draw(ctx);
             try std.testing.expectEqual(@as(u16, 4), surface.size.height);
-            const gap = if (draft[0] == '/' and case.width == 46) "          " else "  ";
+            const gap = if (draft[0] == '/' and case.width == 46) "           " else "  ";
             var text: [184]u8 = undefined;
             for (shown.list.shown(), 0..) |entry, row| {
                 const expected = if (std.mem.eql(u8, entry.shown, "/interface-craft")) case.long else if (std.mem.eql(u8, entry.shown, "/craft-alone")) "/craft-alone" else if (std.mem.eql(u8, entry.shown, "/help"))

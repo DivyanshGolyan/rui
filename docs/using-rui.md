@@ -513,6 +513,6 @@ Optional metadata cannot grant permissions or tools; `disable-model-invocation` 
 Write `/NAME` anywhere in a Message to invoke that skill: the model reads its full current `SKILL.md` and absolute path right after your text, which stays as you typed it. A `/word` that names no skill, such as a path, stays text; see [scripting](scripting.md#invoke-and-reload-skills).
 The model can invoke the `skill` tool when your chosen tool set includes it.
 Skills run nothing on load and do not bypass approvals.
-The `/reload-skills` chat command is no longer available. Use [the CLI reload option](scripting.md#invoke-and-reload-skills) to refresh this Session's advertised names, descriptions and paths without starting a model turn.
+Use `/reload-skills` in chat or [the CLI reload option](scripting.md#invoke-and-reload-skills) to refresh this Session's advertised names, descriptions and paths without starting a model turn.
 Only changes append a new catalog instruction; editing only a body needs no reload before the next invocation.
 Earlier catalog instructions and invocation results stay unchanged, and skills receive no special retention during compaction.

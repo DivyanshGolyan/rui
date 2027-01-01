@@ -20,7 +20,7 @@ The `draft-chat-skill-suggestions` frame shows workspace skill completion before
 
 The `draft-image-skill-menu` and `draft-image-skill-completed` frames show the pasted image before and after taking a suggestion. The `chat-draft-image-after-command` frame shows the attachment after `/copy code` runs.
 
-In `misused-command`, check that `/reload-skills` with or without an argument shows a retirement notice and sends no request. `appcmds-agent-commands` loads a skill with the retired name. Only `/review` should appear beside the built-in commands.
+In `misused-command`, `/reload-skills` shows the catalog result. Extra arguments show usage without sending another request. `appcmds-agent-commands` loads a skill with the same name. The leading command wins, while the inline skill remains available.
 
 ## Gotchas
 

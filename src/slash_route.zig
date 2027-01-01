@@ -39,7 +39,7 @@ pub fn parse(text: []const u8) Command {
         .unpin => .{ .pin = false },
         .requests => .{ .inspection = .requests },
         .copy => .{ .inspection = .{ .copy = if (command.argument.len == 0) .answer else std.meta.stringToEnum(slash_commands.Copy, command.argument).? } },
-        .setup, .result, .rename, .effort, .@"reload-tools" => .{ .inspection = .command },
+        .setup, .result, .rename, .effort, .@"reload-skills", .@"reload-tools" => .{ .inspection = .command },
         .recover => .{ .recover = command.argument },
         .discard => .discard,
     };
@@ -67,13 +67,14 @@ pub const Do = union(enum) {
     unknown,
 };
 
-pub const Configure = struct { remember: bool };
+pub const Configure = enum { remember_effort, refresh_skills, session_only };
 
 pub fn configures(text: []const u8) ?Configure {
     return switch (conversation.parse(text)) {
         .command => |command| switch (command.name) {
-            .effort => .{ .remember = true },
-            .rename => .{ .remember = false },
+            .effort => .remember_effort,
+            .rename => .session_only,
+            .@"reload-skills" => .refresh_skills,
             else => null,
         },
         else => null,
@@ -101,7 +102,6 @@ pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) L
 }
 
 pub fn route(text: []const u8, facts: Facts) Do {
-    if (slash_commands.retired(text)) return .{ .say = .attention("/reload-skills was removed.") };
     const command = parse(text);
     switch (command) {
         .archive, .unarchive, .pin => {},
@@ -155,8 +155,8 @@ test "a typed command runs here, queues for the Host, or names its usage" {
     const Case = struct { []const u8, Do };
     for ([_]Case{
         .{ "/foo bar", .unknown },
-        .{ "/reload-skills", .{ .say = .attention("/reload-skills was removed.") } },
-        .{ "/reload-skills extra", .{ .say = .attention("/reload-skills was removed.") } },
+        .{ "/reload-skills", .queue },
+        .{ "/reload-skills extra", .{ .usage = .@"reload-skills" } },
         .{ "/reload-skills-extra", .unknown },
         .{ "/\x1b[2J", .unknown },
         .{ "/result", .{ .usage = .result } },
@@ -199,7 +199,7 @@ test "a typed command runs here, queues for the Host, or names its usage" {
 }
 
 test "an update holds every command but archive and pin, and an unsent chat has nothing to inspect" {
-    const lines = [_][]const u8{ "/new", "/mcp", "/model", "/archive", "/unarchive", "/pin", "/unpin", "/requests", "/copy", "/effort high", "/discard", "/foo" };
+    const lines = [_][]const u8{ "/new", "/mcp", "/model", "/archive", "/unarchive", "/pin", "/unpin", "/requests", "/copy", "/effort high", "/reload-skills", "/discard", "/foo" };
     for (std.enums.values(session_upgrade.Phase)) |phase| for ([_]bool{ false, true }) |first_pending| for (lines) |line| {
         errdefer std.debug.print("phase={s} first={} line={s}\n", .{ @tagName(phase), first_pending, line });
         const facts: Facts = .{ .upgrade = phase, .first_pending = first_pending, .archive_state = .archived };
@@ -240,10 +240,10 @@ test "every listed chat command dispatches to its existing owner" {
         .{ "/copy code", Command{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Command{ .inspection = .{ .copy = .file } } },
         .{ "/effort high", Command{ .inspection = .command } },         .{ "/setup", Command{ .inspection = .command } },
         .{ "/requests", Command{ .inspection = .requests } },           .{ "/result key", Command{ .inspection = .command } },
-        .{ "/reload-tools", Command{ .inspection = .command } },        .{ "/new", Command.new_session },
-        .{ "/clear", Command.new_session },                             .{ "/model", Command.model },
-        .{ "/pin", Command{ .pin = true } },                            .{ "/unpin", Command{ .pin = false } },
-        .{ "/configurex", Command.unknown },
+        .{ "/reload-skills", Command{ .inspection = .command } },       .{ "/reload-tools", Command{ .inspection = .command } },
+        .{ "/new", Command.new_session },                               .{ "/clear", Command.new_session },
+        .{ "/model", Command.model },                                   .{ "/pin", Command{ .pin = true } },
+        .{ "/unpin", Command{ .pin = false } },                         .{ "/configurex", Command.unknown },
     };
     inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
 }
@@ -278,9 +278,9 @@ test "recovering acts on the held send, a settled message or a drawn retry, and 
 test "a configuring line waits for a save that awaits Current, and an Upgrade hold keeps any line in the draft" {
     const Case = struct { text: []const u8, configure: ?Configure };
     for ([_]Case{
-        .{ .text = "/effort high", .configure = .{ .remember = true } },
-        .{ .text = "/rename lane four", .configure = .{ .remember = false } },
-        .{ .text = "/reload-skills", .configure = null },
+        .{ .text = "/effort high", .configure = .remember_effort },
+        .{ .text = "/rename lane four", .configure = .session_only },
+        .{ .text = "/reload-skills", .configure = .refresh_skills },
         .{ .text = "/reload-skills extra", .configure = null },
         .{ .text = "/archive", .configure = null },
         .{ .text = "/requests", .configure = null },
@@ -300,10 +300,12 @@ test "a configuring line's save ends once its command ran or failed, unless a co
     for ([_]Case{
         .{ .configure = null, .waits = false, .ends = false },
         .{ .configure = null, .waits = true, .ends = false },
-        .{ .configure = .{ .remember = true }, .waits = false, .ends = true },
-        .{ .configure = .{ .remember = true }, .waits = true, .ends = false },
-        .{ .configure = .{ .remember = false }, .waits = false, .ends = true },
-        .{ .configure = .{ .remember = false }, .waits = true, .ends = false },
+        .{ .configure = .remember_effort, .waits = false, .ends = true },
+        .{ .configure = .remember_effort, .waits = true, .ends = false },
+        .{ .configure = .session_only, .waits = false, .ends = true },
+        .{ .configure = .session_only, .waits = true, .ends = false },
+        .{ .configure = .refresh_skills, .waits = false, .ends = true },
+        .{ .configure = .refresh_skills, .waits = true, .ends = false },
     }) |case| {
         errdefer std.debug.print("case {any}\n", .{case});
         const run: Line.Run = .{ .configure = case.configure, .clears = true };

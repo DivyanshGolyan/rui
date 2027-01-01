@@ -3650,13 +3650,7 @@ pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destin
         .edit => |edit| {
             var tools_buffer: InfoTools = undefined;
             const input = try infoConfiguration(destination, reference, &edit, &tools_buffer);
-            const parsed: cli_args.Parsed = .{ .definition = cli_args.live_configure };
-            var step: ?client.Step = .store;
-            _ = configureCaptured(init, read.requests(), &parsed, .{ .store = destination, .session = reference }, input, &step, &completion.outcome) catch |err| {
-                if (err == error.CanonicalStoreFailure) return err;
-                stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
-                return completion;
-            };
+            try configureInteractive(init, read.requests(), input, &completion);
             return completion;
         },
         .slash => |line| {
@@ -3667,6 +3661,17 @@ pub fn sessionConfigure(init: std.process.Init, read: client.ReadContext, destin
             return completion;
         },
     }
+}
+
+fn configureInteractive(init: std.process.Init, requester: client.Requests, input: configure_input.ConfigureInput, observed: ?*configure_outcome.Completion) !void {
+    const parsed: cli_args.Parsed = .{ .definition = cli_args.live_configure };
+    const live: LiveAddress = .{ .store = input.store, .session = input.session.named };
+    var step: ?client.Step = .store;
+    _ = configureCaptured(init, requester, &parsed, live, input, &step, if (observed) |completion| &completion.outcome else null) catch |err| {
+        if (err == error.CanonicalStoreFailure) return err;
+        stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
+        return;
+    };
 }
 
 const InfoTools = struct {
@@ -3743,6 +3748,11 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
                 stderr.diagnostic("rui: result: {s}\n", .{@tagName(caller_error.of(err))});
             };
         },
+        .@"reload-skills" => try configureInteractive(init, requests_context, .{
+            .store = destination,
+            .session = .{ .named = reference },
+            .reload_skills = true,
+        }, observed),
         .@"reload-tools" => try reloadToolsNotice(init, requests_context, destination),
         .effort, .rename => {
             const typed_usage = liveUsage(command.name);
@@ -5076,7 +5086,10 @@ fn writeMutationField(writer: *std.Io.Writer, label: []const u8, value: []const 
 
 fn presentMutationReply(writer: *std.Io.Writer, reply: protocol_reply.MutationReply, presentation: MutationPresentation) !void {
     if (presentation == .interactive_configuration and reply.isAccepted()) {
-        try writer.writeAll("Rui: Configured.\n");
+        const receipt = (try reply.answer).result.accepted;
+        if (receipt == .configure and receipt.configure.skills != null) {
+            try writer.print("Rui: Skills {s}.\n", .{@tagName(receipt.configure.skills.?)});
+        } else try writer.writeAll("Rui: Configured.\n");
         return writer.flush();
     }
     if (presentation == .json) {
@@ -5399,6 +5412,17 @@ test "mutation presentation complete modes preserve escaped original context" {
             try std.testing.expectError(error.WriteFailed, presentMutationReply(&flush_failure, reply, mode));
             try std.testing.expectEqualStrings(if (failed) failed_expected[index] else accepted_expected[index], flush_failure.buffered());
         }
+    }
+}
+
+test "interactive skill reload reports the Host outcome" {
+    inline for (.{ "reloaded", "unchanged" }) |status| {
+        const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\",\"answer\":{\"status\":\"accepted\",\"replayed\":false,\"session\":\"k7m2qx\",\"revision\":\"7\",\"created\":false,\"skills\":\"" ++ status ++ "\"},\"execution\":{\"status\":\"unavailable\",\"reason\":\"direct_reply_does_not_wait_for_model_processing\"}}";
+        const reply = protocol_reply.decodeMutationReply(.{ .status = 200, .body = wire }, "k7m2qx", .configure);
+        var buffer: [64]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try presentMutationReply(&writer, reply, .interactive_configuration);
+        try std.testing.expectEqualStrings("Rui: Skills " ++ status ++ ".\n", writer.buffered());
     }
 }
 
