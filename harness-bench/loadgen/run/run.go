@@ -102,7 +102,7 @@ func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr i
 			return nil, err
 		}
 	}
-	if err := plan.Check(prof); err != nil {
+	if err := plan.Prepare(prof); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(out, 0o755); err != nil {

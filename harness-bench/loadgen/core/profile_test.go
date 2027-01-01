@@ -84,7 +84,7 @@ func TestRenderShell(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := shell.Render(mustAction(t, tt.action))
+			got, err := shell.Render(mustAction(t, tt.action), "")
 			if err != nil {
 				t.Fatalf("Render: %v", err)
 			}
@@ -97,7 +97,7 @@ func TestRenderShell(t *testing.T) {
 
 func TestRenderLiteralAndNumber(t *testing.T) {
 	p := loadRuiProfile(t)
-	got, err := p.Tools["skill"].Render(mustAction(t, `{"kind":"skill","sleep_ns":0,"output_bytes":0}`))
+	got, err := p.Tools["skill"].Render(mustAction(t, `{"kind":"skill","sleep_ns":0,"output_bytes":0}`), "")
 	if err != nil {
 		t.Fatalf("Render skill: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestRenderLiteralAndNumber(t *testing.T) {
 		t.Errorf("skill Render = %s, want %s", got, want)
 	}
 	number := Tool{Name: "n", Arguments: `{"n":${n}}`}
-	got, err = number.Render(mustAction(t, `{"kind":"n","n":12345678901234567890,"sleep_ns":0,"output_bytes":0}`))
+	got, err = number.Render(mustAction(t, `{"kind":"n","n":12345678901234567890,"sleep_ns":0,"output_bytes":0}`), "")
 	if err != nil {
 		t.Fatalf("Render number: %v", err)
 	}
@@ -122,13 +122,13 @@ func TestRenderErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := shell.Render(mustAction(t, tt.action))
+			_, err := shell.Render(mustAction(t, tt.action), "")
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("Render error = %v, want %q", err, tt.want)
 			}
 		})
 	}
-	if _, err := shell.Render(nil); err == nil || !strings.Contains(err.Error(), "no action to render") {
+	if _, err := shell.Render(nil, ""); err == nil || !strings.Contains(err.Error(), "no action to render") {
 		t.Errorf("Render(nil) error = %v, want no action to render", err)
 	}
 }
@@ -241,7 +241,7 @@ func TestOpenCodeToolDirectories(t *testing.T) {
 				continue
 			}
 			kind := row.Action.Kind
-			args, err := profile.Tools[kind].Render(row.Action)
+			args, err := profile.Tools[kind].Render(row.Action, "")
 			var got map[string]string
 			if err != nil || json.Unmarshal([]byte(args), &got) != nil || !reflect.DeepEqual(got, want[kind]) {
 				t.Errorf("%s: arguments %q, %v, want %v", kind, args, err, want[kind])
@@ -250,7 +250,7 @@ func TestOpenCodeToolDirectories(t *testing.T) {
 	}
 }
 
-func TestPlanCheck(t *testing.T) {
+func TestPlanPrepare(t *testing.T) {
 	profile := loadRuiProfile(t)
 	full := `{"kind":"shell","command":"true","description":"d","sleep_ns":0,"output_bytes":0}`
 	noDescription := `{"kind":"shell","command":"true","sleep_ns":0,"output_bytes":0}`
@@ -269,15 +269,15 @@ func TestPlanCheck(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.plan.Check(tt.profile)
+			err := tt.plan.Prepare(tt.profile)
 			if tt.want == "" {
 				if err != nil {
-					t.Fatalf("Check: %v", err)
+					t.Fatalf("Prepare: %v", err)
 				}
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("Check error = %v, want %q", err, tt.want)
+				t.Fatalf("Prepare error = %v, want %q", err, tt.want)
 			}
 		})
 	}
@@ -285,7 +285,7 @@ func TestPlanCheck(t *testing.T) {
 
 func TestRenderRaw(t *testing.T) {
 	tool := Tool{Name: "n", Arguments: `{"cmd":"cat ${path|raw}"}`}
-	got, err := tool.Render(mustAction(t, `{"kind":"n","path":"a \"b\" <c>\n\\","sleep_ns":0,"output_bytes":0}`))
+	got, err := tool.Render(mustAction(t, `{"kind":"n","path":"a \"b\" <c>\n\\","sleep_ns":0,"output_bytes":0}`), "")
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}
@@ -293,10 +293,10 @@ func TestRenderRaw(t *testing.T) {
 		t.Errorf("Render = %s, want %s", got, want)
 	}
 	number := mustAction(t, `{"kind":"n","path":1,"sleep_ns":0,"output_bytes":0}`)
-	if _, err := tool.Render(number); err == nil || !strings.Contains(err.Error(), "needs a string") {
+	if _, err := tool.Render(number, ""); err == nil || !strings.Contains(err.Error(), "needs a string") {
 		t.Errorf("Render error = %v, want needs a string", err)
 	}
-	if err := tool.check(number); err == nil {
+	if _, err := tool.check(number); err == nil {
 		t.Error("check accepted a number for a raw placeholder")
 	}
 }
@@ -322,7 +322,7 @@ func TestHarnessProfilesRender(t *testing.T) {
 			continue
 		}
 		for kind, action := range actions {
-			got, err := p.Tools[kind].Render(action)
+			got, err := p.Tools[kind].Render(action, "")
 			if err != nil || !json.Valid([]byte(got)) {
 				t.Errorf("%s %s: rendered %q, %v", path, kind, got, err)
 			}

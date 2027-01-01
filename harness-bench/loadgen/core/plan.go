@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -141,7 +142,7 @@ func (p *Plan) HistoryTurns() int {
 	n := 0
 	for _, rows := range p.Agents {
 		for _, s := range rows {
-			if s.History {
+			if s.History && s.Call == 0 {
 				n++
 			}
 		}
@@ -559,24 +560,82 @@ func (p *Plan) SetWorkDir(workDir string) error {
 	return nil
 }
 
-func (p *Plan) Check(profile *Profile) error {
+func (p *Plan) Prepare(profile *Profile) error {
 	if profile == nil {
 		return errors.New("no harness profile")
 	}
-	for _, rows := range p.Agents {
-		for _, s := range rows {
+	for agent, rows := range p.Agents {
+		firstShell := -1
+		for index, s := range rows {
 			if s.Action == nil {
 				continue
+			}
+			if s.Action.Kind == "shell_open" {
+				return fmt.Errorf("agent %d turn %d call %d: shell_open is reserved for profile setup", agent, s.Turn, s.Call)
 			}
 			tool, ok := profile.Tools[s.Action.Kind]
 			if !ok {
 				return fmt.Errorf("agent %d turn %d call %d: action kind %q has no mapping in profile %q",
 					s.Agent, s.Turn, s.Call, s.Action.Kind, profile.Name)
 			}
-			if err := tool.check(s.Action); err != nil {
+			needsShell, err := tool.check(s.Action)
+			if err != nil {
 				return fmt.Errorf("agent %d turn %d call %d: %w", s.Agent, s.Turn, s.Call, err)
 			}
+			if needsShell && firstShell < 0 {
+				firstShell = index
+			}
 		}
+		if firstShell < 0 {
+			continue
+		}
+		open, err := shellOpen(profile, rows[firstShell].Action)
+		if err != nil {
+			return fmt.Errorf("agent %d: %w", agent, err)
+		}
+		start := firstShell - rows[firstShell].Call
+		if rows[0].History {
+			start = 0
+		}
+		first := &rows[start]
+		setup := Step{Agent: agent, Turn: first.Turn, Prompt: first.Prompt, OffsetNs: first.OffsetNs,
+			History: first.History, HasFinish: true, Action: open}
+		first.Prompt, first.OffsetNs = "", 0
+		for i := start; i < len(rows) && rows[i].Turn == setup.Turn; i++ {
+			rows[i].Call++
+		}
+		p.Agents[agent] = slices.Insert(rows, start, setup)
 	}
 	return nil
+}
+
+func shellOpen(profile *Profile, first *Action) (*Action, error) {
+	tool, ok := profile.Tools["shell_open"]
+	if !ok {
+		return nil, errors.New("shell_id needs a shell_open mapping")
+	}
+	var dir string
+	if decodeField(first.Fields, "agent_dir", &dir) != nil || !filepath.IsAbs(dir) {
+		return nil, errors.New("shell_id needs an absolute agent_dir")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve shell directory: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("stat shell directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("shell path %q is not a directory", resolved)
+	}
+	encoded, err := json.Marshal(resolved)
+	if err != nil {
+		return nil, err
+	}
+	open := &Action{Kind: "shell_open", Fields: map[string]json.RawMessage{"agent_dir": encoded}}
+	if _, err := tool.Render(open, ""); err != nil {
+		return nil, fmt.Errorf("shell_open: %w", err)
+	}
+	return open, nil
 }
