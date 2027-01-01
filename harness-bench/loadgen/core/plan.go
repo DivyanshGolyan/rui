@@ -622,6 +622,13 @@ func shellOpen(profile *Profile, first *Action) (*Action, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve shell directory: %w", err)
 	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("stat shell directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("shell path %q is not a directory", resolved)
+	}
 	encoded, err := json.Marshal(resolved)
 	if err != nil {
 		return nil, err

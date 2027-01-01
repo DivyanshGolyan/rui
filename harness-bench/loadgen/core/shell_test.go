@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -202,5 +203,27 @@ func TestShellSetupStartsTheFirstDependentTurn(t *testing.T) {
 		if s.Turn != 1 || s.Call != call || got != kind {
 			t.Fatalf("want call %d of kind %q, got %+v", call, kind, s)
 		}
+	}
+}
+
+func TestShellSetupRejectsRegularFile(t *testing.T) {
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "agent-0"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	plan := oneTool(shellAct("pwd", 0))
+	if err := plan.SetWorkDir(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Prepare(explicitShellProfile(t)); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected to reject a regular file as the shell directory, got %v", err)
+	}
+}
+
+func TestShellOpenIsReservedForProfileSetup(t *testing.T) {
+	plan := oneTool(mustAction(t, `{"kind":"shell_open","sleep_ns":0,"output_bytes":0}`))
+	shellDirectories(t, plan)
+	if err := plan.Prepare(explicitShellProfile(t)); err == nil || !strings.Contains(err.Error(), "shell_open is reserved") {
+		t.Fatalf("expected to reject workload-supplied shell_open, got %v", err)
 	}
 }
