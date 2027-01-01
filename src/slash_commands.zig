@@ -338,6 +338,8 @@ pub const Entry = struct {
 pub const Span = struct { start: usize, len: usize };
 pub const MatchSpans = struct { name: fuzzy.Marked = .empty, description: ?Span = null };
 
+const requests_limit = 39;
+
 pub const List = struct {
     typed: []const u8,
     entries: [capacity]Entry = undefined,
@@ -347,7 +349,7 @@ pub const List = struct {
 
     column: ?usize = null,
 
-    pub const capacity = conversation.listed_count + skill_suggestions.capacity;
+    pub const capacity = @max(conversation.listed_count + skill_suggestions.capacity, requests_limit + 1);
 
     pub fn exactWord(self: *const List) ?Span {
         _ = self.exact orelse return null;
@@ -474,7 +476,7 @@ pub fn Requests(comptime max_key_bytes: usize) type {
         count: usize = 0,
 
         const Self = @This();
-        pub const capacity = List.capacity - 1;
+        pub const capacity = requests_limit;
         const result_command = "/" ++ @tagName(ConversationName.result);
         const line_bytes = result_command.len + " ".len + max_key_bytes;
         const description = "read this Message's saved answer";
@@ -541,22 +543,20 @@ pub fn Requests(comptime max_key_bytes: usize) type {
     };
 }
 
-test "a /requests list keeps the newest saved Messages, after the original's /recover row" {
-    const Saved = Requests(128);
+test "a /requests list keeps the newest 39 saved Messages and offers the original first, once" {
     const key = "01234567-89ab-4cde-8012-0123456789ab";
-    var requests: Saved = .{};
-    const total = Saved.capacity + 5;
+    var requests: Requests(128) = .{};
+    const total = 44;
     var keys: [total][36]u8 = undefined;
     for (0..total) |index| {
         const order = if (index % 2 == 0) index / 2 else total - 1 - index / 2;
         _ = std.fmt.bufPrint(&keys[order], "{x:0>8}-89ab-4cde-8012-0123456789ab", .{order}) catch unreachable;
         requests.offer(.{ .nanoseconds = @as(i96, @intCast(order)) * 60_000_000_000 }, "12:34", &keys[order]);
     }
-    requests.offer(.{ .nanoseconds = 1 << 60 }, null, key);
-    try std.testing.expectEqual(Saved.capacity, requests.count);
     var recover_line: [recover_line_bytes]u8 = undefined;
-    const shown = requests.list(recoverEntry(&recover_line, key)).?;
-    try std.testing.expectEqual(Saved.capacity, shown.count);
+    const original = recoverEntry(&recover_line, key);
+    const shown = requests.list(original).?;
+    try std.testing.expectEqual(40, shown.count);
     try std.testing.expectEqualStrings("/recover " ++ key, shown.entries[0].word);
     try std.testing.expectEqualStrings("retry this unconfirmed original, as ctrl+r does", shown.entries[0].description);
     try std.testing.expectEqualStrings(key, conversation.parse(shown.entries[0].word).command.argument);
@@ -570,8 +570,15 @@ test "a /requests list keeps the newest saved Messages, after the original's /re
         try std.testing.expect(shown.enter(index).runs);
         try std.testing.expectEqualStrings(newest, conversation.parse(entry.word).command.argument);
     }
+    requests.offer(.{ .nanoseconds = 1 << 60 }, null, key);
+    const matching = requests.list(original).?;
+    try std.testing.expectEqual(39, matching.count);
+    try std.testing.expectEqualStrings(original.word, matching.entries[0].word);
+    for (matching.shown()[1..], 1..) |entry, index| {
+        try std.testing.expectEqualStrings(&keys[total - index], conversation.parse(entry.word).command.argument);
+    }
     const without = requests.list(null).?;
-    try std.testing.expectEqual(Saved.capacity, without.count);
+    try std.testing.expectEqual(39, without.count);
     try std.testing.expectEqualStrings("/result " ++ key, without.entries[0].word);
     try std.testing.expectEqualStrings("read this Message's saved answer", without.entries[0].description);
 }
