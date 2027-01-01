@@ -7213,7 +7213,7 @@ test "CM-66 request preparation streams one neutral frame across models, provide
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.bytes, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(model, parsed.value.object.get("model").?.string);
-        const expected = try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nWhen given directory instructions, use the latest version for each directory and its descendants. Deeper directories take precedence. The user's own messages override all directory instructions.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
         defer std.testing.allocator.free(expected);
         const instructions = requestSystemPrompt(parsed.value);
         try std.testing.expectEqualStrings(expected, instructions);
@@ -7243,6 +7243,38 @@ test "CM-66 request preparation streams one neutral frame across models, provide
             for (requestHistory(request)) |item| try std.testing.expect(!item.object.contains("tools"));
         }
     };
+}
+
+test "neutral frame explains nested and replaced directory guidance without authorizing a search" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("guidance");
+    const root = "# AGENTS.md instructions for /gone\n\n<INSTRUCTIONS>\nroot rules\n</INSTRUCTIONS>";
+    const sub = "# AGENTS.md instructions for /gone/sub\n\n<INSTRUCTIONS>\nold rules\n</INSTRUCTIONS>";
+    const updated = "# AGENTS.md instructions for /gone/sub\n\n<INSTRUCTIONS>\nnew rules\n</INSTRUCTIONS>";
+    try store.testing.captureAgentsMd(&setup.storage, session.slice(), "/gone", root);
+    try store.testing.captureAgentsMd(&setup.storage, session.slice(), "/gone/sub", sub);
+    try store.testing.captureAgentsMd(&setup.storage, session.slice(), "/gone/sub", updated);
+    try setup.submit("input", "message", session.slice(), "follow my rules");
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const request = try prepareMemoForTesting(&setup, binding, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    const prompt = requestSystemPrompt(parsed.value);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Deeper directories take precedence.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "/gone") == null);
+    const expected = [_][]const u8{ root, sub, updated, "follow my rules" };
+    var seen: usize = 0;
+    for (requestHistory(parsed.value)) |entry| {
+        const role = entry.object.get("role") orelse continue;
+        if (!std.mem.eql(u8, role.string, "user")) continue;
+        try std.testing.expect(seen < expected.len);
+        try std.testing.expectEqualStrings(expected[seen], entry.object.get("content").?.array.items[0].object.get("text").?.string);
+        seen += 1;
+    }
+    try std.testing.expectEqual(expected.len, seen);
 }
 
 fn pinnedRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptBinding, session: []const u8, byte_allowance: usize, item_allowance: usize) ![]u8 {

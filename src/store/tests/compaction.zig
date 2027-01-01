@@ -1143,7 +1143,7 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
 test "the neutral frame counts once without eligible usage across model switches" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const frame = "You are Rui.\nThis Session's ID is 000000.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n";
+            const frame = "You are Rui.\nThis Session's ID is 000000.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nWhen given directory instructions, use the latest version for each directory and its descendants. Deeper directories take precedence. The user's own messages override all directory instructions.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n";
             const unanchored = ("seed".len + frame.len) / 4;
             const cases = .{
                 .{ "model-a", "model-a" },

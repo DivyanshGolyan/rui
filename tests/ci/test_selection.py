@@ -1836,7 +1836,7 @@ fi
     def test_macos_type_check_runs_only_for_what_it_compiles(self):
         for path in ("src/TerminalText.zig", "build.zig", "build/darwin.zig", "build.zig.zon", "src/host_launch.c",
                      "src/vaxis-parser.patch", "src/fetch_dependencies.sh", ".github/actions/setup/action.yml",
-                     "src/model_instructions.txt", "src/store/migration_baseline_rows.sql", "openapi.json"):
+                     "src/model_instructions/neutral.txt", "src/store/migration_baseline_rows.sql", "openapi.json"):
             self.assertTrue(select([path], "review", AVAILABLE)["typecheck_macos"], path)
         for path in ("tests/integration/terminal_leader.py", "tests/ci/quarantine.json", "tests/ci/select_tests.py",
                      ".github/workflows/check.yml", "clients/ts/src/wire.ts", "README.md"):

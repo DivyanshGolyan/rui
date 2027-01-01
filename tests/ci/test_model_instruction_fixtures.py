@@ -12,6 +12,7 @@ class ModelInstructionFixtureTest(unittest.TestCase):
         baseline = 'Caller rules {} "quoted"\n雪'
         frame = ("You are Rui.\nThis Session's ID is k7m2qx.\n\n"
                  "Link Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\n"
+                 "When given directory instructions, use the latest version for each directory and its descendants. Deeper directories take precedence. The user's own messages override all directory instructions.\n\n"
                  "Always end with a non-empty final answer. Continue the current task after context compaction.\n\n"
                  "Session instructions:\n")
         prompt = model_fixture.model_instructions("k7m2qx", baseline)

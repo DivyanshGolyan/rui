@@ -3,6 +3,8 @@ This Session's ID is {}.
 
 Link Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.
 
+When given directory instructions, use the latest version for each directory and its descendants. Deeper directories take precedence. The user's own messages override all directory instructions.
+
 Always end with a non-empty final answer. Continue the current task after context compaction.
 
 Session instructions:
