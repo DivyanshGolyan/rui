@@ -3753,9 +3753,6 @@ fn sessionCommandWithOutcome(init: std.process.Init, read: client.ReadContext, d
                 stderr.diagnostic("rui: result: {s}\n", .{@tagName(caller_error.of(err))});
             };
         },
-        .@"reload-skills" => {
-            _ = try liveConfigure(init, requests_context, live, &.{"--reload-skills"}, "Usage: /reload-skills\n", observed);
-        },
         .@"reload-tools" => try reloadToolsNotice(init, requests_context, destination),
         .effort, .rename => {
             const typed_usage = liveUsage(command.name);

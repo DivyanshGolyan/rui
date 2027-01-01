@@ -3548,6 +3548,9 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
         .{ .text = "/copy", .list = true, .cancel_takes = true, .plain = .command, .row = .command },
         .{ .text = "/effort", .list = true, .cancel_takes = true, .plain = .command, .row = .{ .draft = "/effort " } },
         .{ .text = "/discard", .plain = .command },
+        .{ .text = "/reload-skills", .plain = .command },
+        .{ .text = "/reload-skills extra", .plain = .command },
+        .{ .text = "/reload-skills-extra", .plain = .{ .message = "/reload-skills-extra" } },
         .{ .text = "/new extra", .plain = .command },
         .{ .text = "/re", .list = true, .cancel_takes = true, .plain = .{ .message = "/re" }, .row = .command },
         .{ .text = "/review", .list = true, .cancel_takes = true, .plain = .{ .message = "/review" }, .row = .{ .draft = "/review " } },
@@ -3598,50 +3601,20 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
     }
 }
 
-test "a Session's /reload-skills drops the skills it listed, and the next read lists the reloaded catalog" {
-    const Fake = struct {
-        var reloaded = false;
-        var calls: usize = 0;
-        fn read(_: client.ReadContext, gpa: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
-            calls += 1;
-            const entries = try gpa.alloc(skill_suggestions.Entry, 1);
-            entries[0] = .{ .name = try gpa.dupe(u8, if (reloaded) "release" else "recap"), .description = try gpa.dupe(u8, "") };
-            return .{ .entries = entries, .total = 1 };
-        }
-        fn done(self: *Self) bool {
-            return self.skill_task.completed();
-        }
-        fn command(_: *anyopaque, _: *Task) !void {}
-    };
-    Fake.reloaded = false;
-    Fake.calls = 0;
-    const io = std.testing.io;
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    held.self.skill_read = Fake.read;
-    try held.keys("use /r");
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
-    try held.settle();
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/recap") != null);
-    Fake.reloaded = true;
-    const reply = try held.tmp.dir.createFile(io, "reloaded", .{ .read = true });
-    defer reply.close(io);
-    try reply.writePositionalAll(io, "Skills reloaded.\n", 0);
-    held.self.files.inspection = reply;
-    held.self.chat.inspection.update(.{ .chose = .command });
-    held.self.chat.inspection.update(.launched);
-    held.self.job.request.read = .{ .inspection = .{ .command = .{ .length = "/reload-skills".len } } };
-    held.self.job.request.holdCommand("/reload-skills");
-    try held.self.launchWith(&held.self.job, Fake.command);
-    while (!held.self.reader.completed()) std.Thread.yield() catch {};
-    try held.self.settleReader();
-    try held.settle();
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &held.self, Fake.done);
-    try held.settle();
-    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
-    const shown = try held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "/release") != null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") == null);
+test "retired /reload-skills stays local with or without arguments" {
+    for ([_][]const u8{ "/reload-skills", "/reload-skills extra" }) |text| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        _ = self.input.append(text);
+        _ = try held.draw();
+        try std.testing.expect(self.menu.drawnPick() == null);
+        try held.keys("\r");
+        try std.testing.expectEqualStrings("! /reload-skills is no longer available.", try barShows(held));
+        try std.testing.expect(self.pending.admitsCommand());
+        try std.testing.expect(self.submission.core.intent == null);
+        try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    }
 }
 
 test "frontend consumed canonical reader and admission failures survive external interruption" {
@@ -4706,7 +4679,6 @@ fn settleReader(self: *Self) !void {
         .copied = self.job.result.copied == .clipboard,
         .status_read = request.read.activityOrIdle().reads_status,
         .inspection = self.readInspection(),
-        .reloads_skills = request.reloadsSkills(),
         .quiescing = self.upgradePhase() == .quiescing,
         .inspection_queued = self.inspectionQueued(),
         .watch = self.watch(report.end),
@@ -4741,7 +4713,7 @@ fn settleReader(self: *Self) !void {
             .install => |accepted| _ = try self.resumeReveal(accepted),
         },
         .show => |show| {
-            switch (show.shows) {
+            switch (show) {
                 .none => {},
                 .tool => if (settlement.opened) |shown| switch (shown.target) {
                     .tool => |one| try self.showTool(one.key, one.open, one.parts),
@@ -4754,7 +4726,6 @@ fn settleReader(self: *Self) !void {
                 .page => try self.showInspection(),
             }
             if (settlement.acknowledge) |ticket| self.chat.update(.{ .presented = ticket });
-            if (show.reload_skills) if (self.dropSkills()) |err| return err;
             try self.presentRead(end, settlement.applied);
         },
     }
@@ -6040,7 +6011,7 @@ fn testReply(self: *Self, end: ReadEnd) chat_core.Settlement {
 
 fn applyReader(self: *Self, end: ReadEnd) !void {
     const result = self.testReply(end);
-    if (result.plan.then == .show and result.plan.then.show.shows == .staged) try self.showStaged();
+    if (result.plan.then == .show and result.plan.then.show == .staged) try self.showStaged();
     try self.presentRead(result.plan.end, result.applied);
 }
 
@@ -7781,7 +7752,8 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
     };
     const cases = [_]Case{
         .{ .text = "/eff", .draft = "/effort " },
-        .{ .text = "/r", .down = true, .draft = "", .command = "/reload-tools" },
+        .{ .text = "/r", .draft = "", .command = "/reload-tools" },
+        .{ .text = "/r", .down = true, .draft = "/rename " },
         .{ .text = "/set", .draft = "", .command = "/setup" },
         .{ .text = "/eff later", .caret = "/eff".len, .cursor = "/effort".len, .draft = "/effort later" },
     };
@@ -14029,8 +14001,8 @@ test "App Session palette total budget stays between input rules and reserves fe
         }
     };
     for ([_]struct { width: u16, height: u16, more: []const u8 }{
-        .{ .width = 140, .height = 40, .more = "3 more" },
-        .{ .width = 46, .height = 30, .more = "6 more" },
+        .{ .width = 140, .height = 40, .more = "2 more" },
+        .{ .width = 46, .height = 30, .more = "5 more" },
     }) |case| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();

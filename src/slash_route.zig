@@ -39,7 +39,7 @@ pub fn parse(text: []const u8) Command {
         .unpin => .{ .pin = false },
         .requests => .{ .inspection = .requests },
         .copy => .{ .inspection = .{ .copy = if (command.argument.len == 0) .answer else std.meta.stringToEnum(slash_commands.Copy, command.argument).? } },
-        .setup, .result, .rename, .effort, .@"reload-skills", .@"reload-tools" => .{ .inspection = .command },
+        .setup, .result, .rename, .effort, .@"reload-tools" => .{ .inspection = .command },
         .recover => .{ .recover = command.argument },
         .discard => .discard,
     };
@@ -73,7 +73,7 @@ pub fn configures(text: []const u8) ?Configure {
     return switch (conversation.parse(text)) {
         .command => |command| switch (command.name) {
             .effort => .{ .remember = true },
-            .rename, .@"reload-skills" => .{ .remember = false },
+            .rename => .{ .remember = false },
             else => null,
         },
         else => null,
@@ -101,6 +101,7 @@ pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) L
 }
 
 pub fn route(text: []const u8, facts: Facts) Do {
+    if (slash_commands.retired(text)) return .{ .say = .attention("/reload-skills is no longer available.") };
     const command = parse(text);
     switch (command) {
         .archive, .unarchive, .pin => {},
@@ -154,6 +155,9 @@ test "a typed command runs here, queues for the Host, or names its usage" {
     const Case = struct { []const u8, Do };
     for ([_]Case{
         .{ "/foo bar", .unknown },
+        .{ "/reload-skills", .{ .say = .attention("/reload-skills is no longer available.") } },
+        .{ "/reload-skills extra", .{ .say = .attention("/reload-skills is no longer available.") } },
+        .{ "/reload-skills-extra", .unknown },
         .{ "/\x1b[2J", .unknown },
         .{ "/result", .{ .usage = .result } },
         .{ "/rename", .{ .usage = .rename } },
@@ -236,10 +240,10 @@ test "every listed chat command dispatches to its existing owner" {
         .{ "/copy code", Command{ .inspection = .{ .copy = .code } } }, .{ "/copy file", Command{ .inspection = .{ .copy = .file } } },
         .{ "/effort high", Command{ .inspection = .command } },         .{ "/setup", Command{ .inspection = .command } },
         .{ "/requests", Command{ .inspection = .requests } },           .{ "/result key", Command{ .inspection = .command } },
-        .{ "/reload-skills", Command{ .inspection = .command } },       .{ "/reload-tools", Command{ .inspection = .command } },
-        .{ "/new", Command.new_session },                               .{ "/clear", Command.new_session },
-        .{ "/model", Command.model },                                   .{ "/pin", Command{ .pin = true } },
-        .{ "/unpin", Command{ .pin = false } },                         .{ "/configurex", Command.unknown },
+        .{ "/reload-tools", Command{ .inspection = .command } },        .{ "/new", Command.new_session },
+        .{ "/clear", Command.new_session },                             .{ "/model", Command.model },
+        .{ "/pin", Command{ .pin = true } },                            .{ "/unpin", Command{ .pin = false } },
+        .{ "/configurex", Command.unknown },
     };
     inline for (cases) |case| try std.testing.expectEqualDeep(case[1], parse(case[0]));
 }
@@ -276,7 +280,8 @@ test "a configuring line waits for a save that awaits Current, and an Upgrade ho
     for ([_]Case{
         .{ .text = "/effort high", .configure = .{ .remember = true } },
         .{ .text = "/rename lane four", .configure = .{ .remember = false } },
-        .{ .text = "/reload-skills", .configure = .{ .remember = false } },
+        .{ .text = "/reload-skills", .configure = null },
+        .{ .text = "/reload-skills extra", .configure = null },
         .{ .text = "/archive", .configure = null },
         .{ .text = "/requests", .configure = null },
         .{ .text = "/foo", .configure = null },
