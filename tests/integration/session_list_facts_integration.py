@@ -167,8 +167,8 @@ def main():
                 if mode == "unknown":
                     page["wire_only"] = {"nested": ["discard-me", None]}
                     page["sessions"][0]["wire_only"] = "discard-me"
-                elif mode == "scope":
-                    page["sessions"][0]["workspace"] = str(root) + "-other"
+                elif mode == "relative-workspace":
+                    page["sessions"][0]["workspace"] = "relative/path"
                 elif mode == "version":
                     page["version"] = "zzzzzzzz"
                 elif mode == "cursor":
@@ -190,7 +190,7 @@ def main():
                 return (head.split(b"\r\n", 1)[0] + b"\r\nContent-Type: application/json\r\n"
                     b"X-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\nConnection: close\r\nContent-Length: "
                     + str(len(encoded)).encode() + b"\r\n\r\n" + encoded)
-            for mode in ("exhausted", "unknown", "scope", "version", "cursor", "delta", "duplicate", "failure"):
+            for mode in ("exhausted", "unknown", "relative-workspace", "version", "cursor", "delta", "duplicate", "failure"):
                 proxy = ReplyProxy(host, "/v1/list-sessions", rewrite)
                 try:
                     result = invoke("session", "list", "--store", store)
@@ -251,7 +251,7 @@ def main():
                 assert listed["delta"] == "full" and listed["since"] == full_first["since"], listed
                 assert [row["reference"] for row in listed["sessions"]] == allocated[::-1], listed
                 assert [row["label"] for row in listed["sessions"]] == [f"Watched {index}" for index in reversed(range(len(allocated)))], listed
-            print("Session-list facts: actual producer, all pages, one JSON value, discarded extensions, exact scope/version/canonical cursor/duplicate rejection; synthetic busy diagnostics; "
+            print("Session-list facts: actual producer, all pages, one JSON value, discarded extensions, relative path/version/canonical cursor/duplicate rejection; synthetic busy diagnostics; "
                 "a failed later page prints nothing; a changed listing restarted as full prints each Session once")
         finally:
             fixture.stop_host(host)
