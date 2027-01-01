@@ -87,7 +87,6 @@ const ConversationName = enum {
     new,
     pin,
     recover,
-    @"reload-skills",
     @"reload-tools",
     rename,
     requests,
@@ -108,7 +107,6 @@ pub const conversation = Commands(ConversationName, .{
     .new = .{ .description = "start a new chat" },
     .pin = .{ .description = "" },
     .recover = .{ .argument = .{ .required = "KEY" }, .listed = false },
-    .@"reload-skills" = .{ .description = "" },
     .@"reload-tools" = .{ .description = "" },
     .rename = .{ .description = "", .argument = .{ .required = "NAME" } },
     .requests = .{ .description = "recover a lost request" },
@@ -124,6 +122,13 @@ pub fn conversationArchiveEligible(name: conversation.Name, state: ?ArchiveState
         .unarchive => state != null and state.? == .archived,
         else => true,
     };
+}
+
+pub const retired_name = "reload-skills";
+
+pub fn retired(text: []const u8) bool {
+    const end = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
+    return std.mem.eql(u8, text[0..end], "/" ++ retired_name);
 }
 
 fn slashed(text: []const u8) bool {
@@ -233,6 +238,7 @@ pub fn Commands(comptime N: type, comptime commands: std.enums.EnumFieldStruct(N
 
         pub fn draftOf(text: []const u8) Draft {
             if (!slashed(text)) return .message;
+            if (retired(text)) return .command;
             const end = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
             if (nameOf(text[1..end]) != null) return .command;
             return if (std.mem.indexOfAny(u8, text, " \t\n") == null) .word else .message;
@@ -710,7 +716,7 @@ test "command matches prefer a word start and keep catalog order for equal score
 }
 
 test "a draft is a command line, one unfinished slash word, or a Message, by the whole grammar" {
-    const names = [_][]const u8{ "archive", "clear", "copy", "discard", "effort", "mcp", "model", "new", "pin", "recover", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
+    const names = [_][]const u8{ "archive", "clear", "copy", "discard", "effort", "mcp", "model", "new", "pin", "recover", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
     try std.testing.expectEqual(std.enums.values(conversation.Name).len, names.len);
     const Draft = conversation.Draft;
     for (names) |name| {
@@ -744,6 +750,9 @@ test "a draft is a command line, one unfinished slash word, or a Message, by the
         .{ "plain text", .message },
         .{ "/", .word },
         .{ "//", .message },
+        .{ "/reload-skills", .command },
+        .{ "/reload-skills extra", .command },
+        .{ "/reload-skills-extra", .word },
         .{ "/review", .word },
         .{ "/review this change", .message },
         .{ "/review\tthis", .message },
@@ -808,7 +817,6 @@ test "a command's list names the choices its word starts, and Tab puts the highl
         .{ .draft = "/copy f", .shown = &.{"file"}, .first = "ile" },
         .{ .draft = "/copy file ", .shown = null },
         .{ .draft = "/rename ", .shown = null },
-        .{ .draft = "/reload-skills ", .shown = null },
         .{ .draft = "/reload-tools ", .shown = null },
         .{ .draft = "/status ", .shown = null },
         .{ .draft = "/nope ", .shown = null },
@@ -892,7 +900,6 @@ test "the list order is the names' order and usage retains argument shapes" {
     try std.testing.expectEqualStrings("/copy [code|file]", conversation.usage.get(.copy));
     try std.testing.expectEqualStrings("/rename NAME", conversation.usage.get(.rename));
     try std.testing.expectEqualStrings("/effort LEVEL", conversation.usage.get(.effort));
-    try std.testing.expectEqualStrings("/reload-skills", conversation.usage.get(.@"reload-skills"));
     try std.testing.expectEqualStrings("/reload-tools", conversation.usage.get(.@"reload-tools"));
 }
 
@@ -1024,7 +1031,7 @@ test "SUI-131 the first-word catalogue and exact archive eligibility agree" {
         .{ .state = .archiving },
         .{ .state = .archived, .unarchive = true },
     };
-    const inventory = [_][]const u8{ "archive", "clear", "copy ", "effort ", "mcp", "model", "new", "pin", "reload-skills", "reload-tools", "rename ", "requests", "result ", "setup ", "unarchive", "unpin" };
+    const inventory = [_][]const u8{ "archive", "clear", "copy ", "effort ", "mcp", "model", "new", "pin", "reload-tools", "rename ", "requests", "result ", "setup ", "unarchive", "unpin" };
     for (cases) |case| {
         try std.testing.expectEqual(case.archive, conversationArchiveEligible(.archive, case.state));
         try std.testing.expectEqual(case.unarchive, conversationArchiveEligible(.unarchive, case.state));
@@ -1036,7 +1043,7 @@ test "SUI-131 the first-word catalogue and exact archive eligibility agree" {
             try std.testing.expect(index < list.count);
             const entry = list.shown()[index];
             try std.testing.expectEqualStrings(word, entry.word);
-            if (std.mem.eql(u8, word, "reload-skills") or std.mem.eql(u8, word, "reload-tools")) try std.testing.expect(entry.runs);
+            if (std.mem.eql(u8, word, "reload-tools")) try std.testing.expect(entry.runs);
             index += 1;
         }
         try std.testing.expectEqual(index, list.count);
