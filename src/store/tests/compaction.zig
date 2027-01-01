@@ -3,7 +3,6 @@ const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
-const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const product_defaults = @import("../../product_defaults.zig");
 const store_core = @import("../Store.zig");
@@ -1141,9 +1140,11 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
     }.run);
 }
 
-test "built-in instructions contribute to unanchored pressure but not eligible usage" {
+test "the neutral frame counts once without eligible usage across model switches" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            const frame = "You are Rui.\nThis Session's ID is 000000.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n";
+            const unanchored = ("seed".len + frame.len) / 4;
             const cases = .{
                 .{ "model-a", "model-a" },
                 .{ "gpt-6-luna", "gpt-6-luna" },
@@ -1182,7 +1183,7 @@ test "built-in instructions contribute to unanchored pressure but not eligible u
                         try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                     }
                     const anchored = usage and std.mem.eql(u8, models[0], models[1]);
-                    const expected: u64 = if (anchored) 0 else (4 + model_catalog.builtinInstructions(models[1]).bytes().len) / 4;
+                    const expected: u64 = if (anchored) 0 else unanchored;
                     try std.testing.expectEqual(@as(?u64, expected), try testingContextEstimate(&storage, &tmp, session.slice()));
                     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try std.testing.expectEqual(if (expected >= 1000) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(next));

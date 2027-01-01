@@ -95,8 +95,8 @@ def prove_timeout_feedback(state):
             outputs = [item["output"] for item in replay["input"] if item.get("type") == "function_call_output"]
             assert outputs == [result], replay
             instructions = fixture.request_system_prompt(replay)
-            assert instructions == fixture.model_instructions(workspace, store=store, session=session, model="gpt-6-sol"), instructions
-            assert fixture.instructions_workspace(instructions) == str(workspace), instructions
+            assert instructions == fixture.model_instructions(session), instructions
+            assert str(workspace) not in instructions, instructions
             if effective is None:
                 assert result == f"Bash succeeded. Exit code: 0.\nstdout:\n{workspace}", result
             else:
@@ -112,7 +112,7 @@ def prove_timeout_feedback(state):
                 assert marker.read_text() == "x" * (index + 1)
                 assert bash_fixture.result_text(store, session) == result
         print("Bash timeout feedback: default 500 ms, override 800 ms, saved/model result identity and success control passed")
-        print("Workspace framing: quoted path round-trip, one instruction section and exact native Bash cwd passed")
+        print("Bash ran in the requested directory without putting the path in the system prompt")
     finally:
         dispose_owner_case(host, endpoint)
 
