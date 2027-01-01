@@ -294,8 +294,9 @@ pub fn suggestions(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allo
 
 pub fn selectSuggestions(allocator: std.mem.Allocator, found: catalog.Catalog, prefix: []const u8) !@import("skill_suggestions.zig").Page {
     const suggestion = @import("skill_suggestions.zig");
+    const commands = @import("slash_commands.zig");
     const completion = @import("skill_completion.zig");
-    const Selected = struct { entry: catalog.Entry, matched: completion.Match };
+    const Selected = struct { entry: catalog.Entry, matched: commands.Match };
     var selected: [suggestion.capacity]Selected = undefined;
     var retained: usize = 0;
     var count: usize = 0;
@@ -308,7 +309,7 @@ pub fn selectSuggestions(allocator: std.mem.Allocator, found: catalog.Catalog, p
             revision.update(&size);
             revision.update(field);
         }
-        const matched = completion.match(prefix, entry.name, entry.description) orelse continue;
+        const matched = commands.match(prefix, entry.name, entry.description) orelse continue;
         total += 1;
         var at: usize = 0;
         while (at < retained and completion.order(selected[at].matched, selected[at].entry.name, matched, entry.name) != .gt) : (at += 1) {}

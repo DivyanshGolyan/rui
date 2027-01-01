@@ -5345,6 +5345,7 @@ test "keyed observation requires valid delta since and shape-specific facts" {
 
 pub fn decodeSkillSuggestions(gpa: std.mem.Allocator, bytes: []const u8, query: []const u8) !@import("skill_suggestions.zig").Page {
     const suggestion = @import("skill_suggestions.zig");
+    const commands = @import("slash_commands.zig");
     const completion = @import("skill_completion.zig");
     const Text = @import("json_scalar.zig").Text;
     const Entry = struct { name: Text, description: Text };
@@ -5373,10 +5374,10 @@ pub fn decodeSkillSuggestions(gpa: std.mem.Allocator, bytes: []const u8, query: 
     const revision = std.fmt.parseInt(u64, wire.revision.slice(), 10) catch return error.InvalidResponse;
     const total = std.fmt.parseInt(usize, wire.total.slice(), 10) catch return error.InvalidResponse;
     if (total > 4096 or wire.entries.values.len != @min(total, suggestion.capacity)) return error.InvalidResponse;
-    var previous: ?struct { name: []const u8, matched: completion.Match } = null;
+    var previous: ?struct { name: []const u8, matched: commands.Match } = null;
     for (wire.entries.values) |entry| {
         const name = entry.name.slice;
-        const matched = completion.match(query, name, entry.description.slice) orelse return error.InvalidResponse;
+        const matched = commands.match(query, name, entry.description.slice) orelse return error.InvalidResponse;
         if (previous) |last| {
             if (completion.order(last.matched, last.name, matched, name) != .lt) return error.InvalidResponse;
         }
