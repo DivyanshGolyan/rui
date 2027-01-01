@@ -15,27 +15,31 @@ pub fn pathForReference(comptime reference: []const u8) []const u8 {
     return pathForBirth("(SELECT original.birth_id FROM session original WHERE original.session_ref=" ++ reference ++ ")");
 }
 
-fn firstKeySql(comptime digest: []const u8, comptime workspace: []const u8) []const u8 {
-    return "SELECT CASE WHEN initial.workspace_key=initial.created_seq AND published.created_seq=initial.created_seq THEN initial.workspace_key END AS workspace_key " ++
-        "FROM session_origin initial @index(session_workspace_list) LEFT JOIN session published ON published.birth_id=initial.birth_id " ++
+const first_key = "CASE WHEN initial.workspace_key=initial.created_seq AND (published.birth_id IS NULL OR published.birth_id=initial.birth_id) THEN initial.workspace_key END";
+
+fn firstOriginSql(comptime digest: []const u8, comptime workspace: []const u8) []const u8 {
+    return " FROM session_origin initial @index(session_workspace_list) LEFT JOIN session published ON published.created_seq=initial.created_seq " ++
         "WHERE initial.workspace_digest=" ++ digest ++ " AND initial.workspace=" ++ workspace ++ " ORDER BY initial.created_seq LIMIT 1";
 }
 
 pub fn checkedKeySql(comptime origin: []const u8, comptime sequence: []const u8) []const u8 {
-    return "CASE WHEN " ++ origin ++ ".created_seq=" ++ sequence ++ " AND " ++ origin ++ ".workspace_key=(" ++
-        firstKeySql(origin ++ ".workspace_digest", origin ++ ".workspace") ++ ") THEN " ++ origin ++ ".workspace_key END";
+    return "CASE WHEN " ++ origin ++ ".created_seq=" ++ sequence ++ " AND " ++ origin ++ ".workspace_key=(SELECT " ++
+        first_key ++ firstOriginSql(origin ++ ".workspace_digest", origin ++ ".workspace") ++ ") THEN " ++ origin ++ ".workspace_key END";
 }
 
-pub fn keyRead(comptime cardinality: rsql.Cardinality) type {
-    return rsql.Read(.{
-        .sql = firstKeySql("?1", "?2"),
-        .Args = struct { digest: [32]u8, workspace: []const u8 },
-        .Row = struct { workspace_key: ?rsql.Positive },
-        .cardinality = cardinality,
-    });
-}
+pub const workspace_key = rsql.Read(.{
+    .sql = "SELECT " ++ first_key ++ " AS workspace_key" ++ firstOriginSql("?1", "?2"),
+    .Args = struct { digest: [32]u8, workspace: []const u8 },
+    .Row = struct { workspace_key: ?rsql.Positive },
+    .cardinality = .optional,
+});
 
-pub const workspace_key = keyRead(.optional);
+pub const refresh_key = rsql.Read(.{
+    .sql = "SELECT " ++ first_key ++ " AS workspace_key,published.birth_id IS NOT NULL AS published" ++ firstOriginSql("?1", "?2"),
+    .Args = workspace_key.Args,
+    .Row = struct { workspace_key: ?rsql.Positive, published: bool },
+    .cardinality = .each,
+});
 
 pub const insert = rsql.Write(.{
     .sql = "INSERT INTO session_origin(birth_id,created_seq,workspace,workspace_digest,workspace_key) VALUES(?1,?2,?3,?4,?5)",

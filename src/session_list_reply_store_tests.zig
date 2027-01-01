@@ -365,9 +365,12 @@ test "a chat with a negative creation number leaves every page and the Host keep
     defer storage.close() catch unreachable;
     const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
     const damaged = try configureTestSession(&storage, "negative-damaged");
+    const key_sql = "SELECT workspace_key FROM session_origin WHERE birth_id=(SELECT birth_id FROM session WHERE session_ref=?1)";
+    const original = try store_testing.queryU64(&storage, key_sql, .{damaged.slice()});
     try damage(&storage, "UPDATE session SET created_seq=-1 WHERE session_ref=?1", .{damaged.slice()});
     try std.testing.expectEqual(0, (try readScopedPage(&storage, &tmp, null, .{})).count);
     const healthy = try configureTestSession(&storage, "negative-healthy");
+    try std.testing.expectEqual(original, try store_testing.queryU64(&storage, key_sql, .{healthy.slice()}));
     var changed = try readScopedPage(&storage, &tmp, null, .{ .since = since });
     if (changed.delta == .changed) changed = try readScopedPage(&storage, &tmp, null, changed.next.?);
     try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);

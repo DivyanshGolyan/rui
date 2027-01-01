@@ -95,7 +95,7 @@ pub const workspace_list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-const workspace_key = legacy.keyRead(.each);
+const workspace_key = legacy.refresh_key;
 
 const WorkspaceKey = struct {
     decoded: workspace_key.Row = undefined,
@@ -104,7 +104,7 @@ const WorkspaceKey = struct {
 
     pub fn visit(self: *WorkspaceKey, row: *const workspace_key.Row) bool {
         self.key = (row.workspace_key orelse return false).get();
-        self.failed = false;
+        self.failed = !row.published;
         return false;
     }
 
