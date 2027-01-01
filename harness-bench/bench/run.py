@@ -586,16 +586,31 @@ def measurement_rows(ledger, measured):
 
 
 def call_rows(lines, agents, expected):
+    opened, answered = set(), set()
     count = 0
     for count, line in enumerate(lines, 1):
         row = json.loads(line)
-        if (not isinstance(row, dict) or row.get('kind', '') not in (None, 'shell', 'read', 'edit') or
+        if (not isinstance(row, dict) or row.get('kind', '') not in (None, 'shell', 'read', 'edit', 'shell_open') or
                 row.get('proof') not in ('none', 'unproven', 'verified') or
                 type(row.get('cutoff', False)) is not bool or
                 any(type(row.get(key)) is not int or row[key] < 0 for key in ('agent', 'turn', 'call')) or
                 row['agent'] >= agents):
             raise ValueError(f'invalid call at row {count}')
+        agent = row['agent']
+        if row['kind'] == 'shell_open':
+            if (agent in opened or row.get('history') is not True or row['turn'] or row['call'] or
+                    row.get('cutoff') or row['proof'] != 'verified'):
+                raise ValueError(f'invalid shell setup at row {count}')
+            opened.add(agent)
+            continue
+        if row.get('history') is True and row['call']:
+            if (agent in answered or row['turn'] or row['call'] != 1 or row['kind'] is not None or
+                    row.get('cutoff') or row['proof'] != 'none'):
+                raise ValueError(f'invalid shell setup answer at row {count}')
+            answered.add(agent)
         yield row
+    if opened != answered:
+        raise ValueError('shell setup and history answers do not match')
     if count != expected:
         raise ValueError(f'found {count} calls, the load generator reported {expected}')
 

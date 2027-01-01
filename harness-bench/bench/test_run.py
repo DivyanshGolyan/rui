@@ -142,6 +142,38 @@ class PiecesTest(unittest.TestCase):
             contents = {name: data for _, name, data in workload.files(1, 'edits', latest)}
             self.assertEqual(workload.first_line(contents['files/f0.txt']), str(count - 10))
 
+    def test_shell_setup_counts_for_the_seal_but_not_the_planned_edit_position(self):
+        setup = dict(agent=0, turn=0, call=0, kind='shell_open', history=True, proof='verified')
+        history = dict(setup, call=1, kind=None, proof='none')
+        read = dict(agent=0, turn=1, call=0, kind='read', proof='verified')
+        edit = dict(read, call=1, kind='edit')
+
+        def latest(*rows, sealed=None):
+            edits = {(0, 1, 1): workload.PlannedEdit(3, 'file', 'after')}
+            calls = run.call_rows(map(json.dumps, rows), 1, len(rows) if sealed is None else sealed)
+            return workload.latest_edits(edits, calls)
+
+        self.assertEqual(latest(setup, history, read), {})
+        self.assertEqual(latest(edit, read, history, setup), {(0, 'file'): ((0, 1, 1), 'after')})
+        with self.assertRaisesRegex(ValueError, 'missing planned edit'):
+            latest(setup, history, read, read)
+        with self.assertRaisesRegex(ValueError, 'found 3 calls'):
+            latest(setup, history, read, sealed=2)
+
+    def test_shell_setup_requires_one_verified_open_in_history(self):
+        setup = dict(agent=0, turn=0, call=0, kind='shell_open', history=True, proof='verified')
+        history = dict(setup, call=1, kind=None, proof='none')
+        timed = dict(agent=0, turn=0, call=1, kind='edit', proof='verified')
+        no_history = dict(agent=0, turn=0, call=0, kind='shell_open', proof='verified')
+        for rows in ([setup, history, setup], [setup, history, history], [setup], [history],
+                     [no_history, timed], [setup, timed], [dict(setup, history=False), timed],
+                     [dict(setup, history=1), history], [setup, dict(history, proof='verified')],
+                     [dict(setup, proof='unproven'), history], [dict(setup, cutoff=True), history],
+                     [dict(setup, turn=1), history], [dict(setup, call=1), history],
+                     [setup, dict(history, agent=1)]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                list(run.call_rows(map(json.dumps, rows), 2, len(rows)))
+
     def test_only_the_planned_replacement_may_change_the_file(self):
         seed = 'edits'
         originals = dict(workload.agent_files(seed, 0))
