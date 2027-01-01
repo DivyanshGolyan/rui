@@ -713,13 +713,9 @@ pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
 }
 
 pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
-    return deliverChildEndingBound(storage, turn_id, null, faults);
-}
-
-pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
     const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending'";
     const before = try queryU64(storage, positioned, .{turn_id});
-    try deliverMail(storage, captured, faults);
+    try deliverMail(storage, null, faults);
     return before < try queryU64(storage, positioned, .{turn_id});
 }
 

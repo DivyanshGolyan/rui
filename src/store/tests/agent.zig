@@ -825,15 +825,14 @@ test "core call writes roll back on injected faults and save every bound skill" 
             try submitTestMessage(&storage, &tmp, "faults-child-task", "faults-child-task", child.slice(), "answer");
             const child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleItemsForTesting(&storage, &tmp, child_model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
-            const ending_bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "third", .bytes = "third body" }, .{ .name = "fourth", .bytes = "fourth body" } } } };
-            for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &ending_bound }) |captured| {
-                try std.testing.expectError(fault[1], store_testing.deliverChildEndingBound(&storage, child_model.turn_id, captured, fault[0]));
+            for (injected) |fault| {
+                try std.testing.expectError(fault[1], store_testing.deliverChildEnding(&storage, child_model.turn_id, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-            };
-            try std.testing.expect(try store_testing.deliverChildEndingBound(&storage, child_model.turn_id, &ending_bound, .{}));
-            try expectSkills(&storage, parent.slice(), &.{ "third", "fourth" });
-            try std.testing.expect(!try store_testing.deliverChildEndingBound(&storage, child_model.turn_id, &ending_bound, .{}));
+            }
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, child_model.turn_id, .{}));
+            try expectSkills(&storage, parent.slice(), &.{});
+            try std.testing.expect(!try store_testing.deliverChildEnding(&storage, child_model.turn_id, .{}));
         }
     }.run);
 }

@@ -166,15 +166,11 @@ pub fn publishActionValueFaulted(storage: *Store, handle: []const u8, key: []con
     return storage.publishActionValueFrom(null, handle, key, payload, faults);
 }
 
-fn noDirectories(_: std.mem.Allocator, _: std.Io, _: []const u8) ![]const []const u8 {
-    return &.{};
-}
-
-fn noCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry, _: []const []const u8) !?MessageCapture {
+fn noCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry) !?MessageCapture {
     return null;
 }
 
-pub const no_files: capture.Files = .{ .directories = noDirectories, .capture = noCapture };
+pub const no_files: capture.Files = noCapture;
 
 fn lockDriver(storage: *Store) void {
     serial.lockUncancelable(storage.io);
@@ -297,13 +293,13 @@ pub fn birth(allocator: std.mem.Allocator, storage: *Store, pending: *mail_round
 
 threadlocal var given: ?*const MessageCapture = null;
 
-fn giveCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry, _: []const []const u8) !?MessageCapture {
+fn giveCapture(_: std.mem.Allocator, _: std.Io, _: []const @import("../skills.zig").Entry) !?MessageCapture {
     return if (given) |captured| captured.* else null;
 }
 
 pub fn deliverCaptured(allocator: std.mem.Allocator, storage: *Store, captured: ?*const MessageCapture, faults: Faults) !void {
     given = captured;
-    return deliverMail(allocator, storage, .{ .directories = noDirectories, .capture = giveCapture }, faults);
+    return deliverMail(allocator, storage, giveCapture, faults);
 }
 
 pub fn deliverMail(allocator: std.mem.Allocator, storage: *Store, files: capture.Files, faults: Faults) !void {

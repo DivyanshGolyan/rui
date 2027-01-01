@@ -138,7 +138,7 @@ pub fn prepareMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.A
             .replay, .session_gone => return prepared,
             .fresh => {},
         }
-        prepared.captured = try bindAt(allocator, io, store, command.session.slice(), &.{workspace.slice()}, text);
+        prepared.captured = try bindAt(allocator, io, store, command.session.slice(), text);
     }
     return prepared;
 }
@@ -148,25 +148,16 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
     const initial_value = try allocator.create(storage.InitialSkills);
     initial_value.* = try prepareInitial(allocator, scratch_allocator, io, workspace, home, &found);
     if (initial_value.* == .unavailable) return .{ .initial = initial_value };
-    return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agents_md_chain.candidates(allocator, io, &.{workspace}, .{})) };
+    return .{ .initial = initial_value, .captured = try bind(allocator, io, text, found) };
 }
 
-fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, places: ?[]const []const u8, text: Text) !?storage.MessageCapture {
-    const agents_md = try agents_md_chain.unshown(allocator, io, store, session, places, .{}) orelse return null;
-    if (!try hasReferences(allocator, io, text)) return with(null, agents_md);
+fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.MessageCapture {
+    if (!try hasReferences(allocator, io, text)) return null;
     const skills = store.readSkills(allocator, session) catch |err| switch (err) {
         error.SessionNotFound => return null,
         else => return err,
     };
-    return with(try bind(allocator, io, text, skills.catalog), agents_md);
-}
-
-pub fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMdCandidate) ?storage.MessageCapture {
-    const value = skills orelse return if (agents_md.len == 0) null else .{ .bound = .{ .agents_md = agents_md } };
-    return switch (value) {
-        .failed => |failed| .{ .failed = .{ .skill = failed.skill, .bound = .{ .agents_md = agents_md } } },
-        .bound => |bound| .{ .bound = .{ .skills = bound.skills, .agents_md = agents_md } },
-    };
+    return bind(allocator, io, text, skills.catalog);
 }
 
 pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog.Catalog) !?storage.MessageCapture {
@@ -177,16 +168,7 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
 }
 
 pub const host: ?type = if (@import("build_options").bundled_tools) @This() else null;
-pub const bundled_mail_files: @FieldType(storage.MailLoop, "files") = .{ .directories = mailDirectories, .capture = mailCapture };
-pub const mail_files = if (host != null) bundled_mail_files else null;
-
-fn mailDirectories(arena: std.mem.Allocator, io: std.Io, workspace: []const u8) ![]const []const u8 {
-    return agents_md_chain.directoriesWithFiles(arena, io, &.{workspace});
-}
-
-fn mailCapture(arena: std.mem.Allocator, io: std.Io, entries: []const catalog.Entry, unseen: []const []const u8) !?storage.MessageCapture {
-    return with(try readSelected(arena, io, entries), try agents_md_chain.read(arena, io, unseen, .{}));
-}
+pub const mail_files: @FieldType(storage.MailLoop, "files") = if (host != null) readSelected else null;
 
 fn readSelected(allocator: std.mem.Allocator, io: std.Io, selected: []const catalog.Entry) !?storage.MessageCapture {
     if (selected.len == 0) return null;
@@ -865,52 +847,28 @@ fn messageText(command: *const wire_request.MessageCommand, parts: ?@import("Inp
     return if (parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
 }
 
-pub const MessagePreparation = struct {
-    scan: agents_md_chain.Unshown,
-    candidates: []const storage.AgentsMdCandidate = &.{},
+fn submit(request: *storage.ClientRequest, read: storage.ClientRequest.Read) !?PreparedMessage {
+    try request.submitRead(read);
+    return null;
+}
 
-    pub fn init(allocator: std.mem.Allocator) MessagePreparation {
-        return .{ .scan = .init(allocator) };
+pub fn messageStep(request: *storage.ClientRequest, scratch: std.mem.Allocator, io: std.Io, home: ?[]const u8, command: *wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan, result: storage.ClientRequest.Result) !?PreparedMessage {
+    const alloc = request.arena();
+    const session = command.session.slice();
+    const text = try messageText(command, parts);
+    if (host == null) return PreparedMessage{};
+    var input: PreparedMessage = .{};
+    switch (result) {
+        .start => {
+            if (namesMalformed(session, if (command.configuration) |*conf| conf else null)) return input;
+            return submit(request, initialRead(command.key.slice(), session, if (command.configuration) |*conf| conf else null, false));
+        },
+        .child, .exists => if (initialWorkspace(result, &command.configuration.?)) |workspace| {
+            input = try prepareCreation(alloc, scratch, io, workspace, home, text);
+        },
+        .preflight => if (result.preflight and try hasReferences(alloc, io, text)) return submit(request, .{ .skills = session }),
+        .skills => input.captured = try bind(alloc, io, text, result.skills.catalog),
+        else => unreachable,
     }
-
-    pub fn deinit(self: *MessagePreparation) void {
-        self.scan.deinit();
-    }
-
-    fn submit(request: *storage.ClientRequest, read: storage.ClientRequest.Read) !?PreparedMessage {
-        try request.submitRead(read);
-        return null;
-    }
-
-    pub fn advance(self: *MessagePreparation, request: *storage.ClientRequest, scratch: std.mem.Allocator, io: std.Io, home: ?[]const u8, command: *wire_request.MessageCommand, parts: ?@import("InputCapture.zig").Loan, result: storage.ClientRequest.Result) !?PreparedMessage {
-        const alloc = request.arena();
-        const session = command.session.slice();
-        const text = try messageText(command, parts);
-        if (host == null) return PreparedMessage{};
-        var input: PreparedMessage = .{};
-        switch (result) {
-            .start => {
-                if (namesMalformed(session, if (command.configuration) |*conf| conf else null)) return input;
-                return submit(request, initialRead(command.key.slice(), session, if (command.configuration) |*conf| conf else null, false));
-            },
-            .child, .exists => if (initialWorkspace(result, &command.configuration.?)) |workspace| {
-                input = try prepareCreation(alloc, scratch, io, workspace, home, text);
-            },
-            .preflight, .agents => {
-                if (result == .preflight) {
-                    const workspace = result.preflight orelse return input;
-                    _ = try self.scan.prepare(io, &.{workspace}, .{});
-                }
-                switch (try self.scan.next()) {
-                    .query => |query| return submit(request, .{ .agents = .{ .session = session, .query = query } }),
-                    .files => |files| self.candidates = files,
-                }
-                if (try hasReferences(alloc, io, text)) return submit(request, .{ .skills = session });
-                input.captured = with(null, self.candidates);
-            },
-            .skills => input.captured = with(try bind(alloc, io, text, result.skills.catalog), self.candidates),
-            else => unreachable,
-        }
-        return input;
-    }
-};
+    return input;
+}

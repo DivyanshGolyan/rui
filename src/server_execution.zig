@@ -5661,7 +5661,7 @@ fn configureSkillTarget(storage: *store_module.Store, tmp: *std.testing.TmpDir) 
     return (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
 }
 
-test "Host mail guidance follows the installed pack even with a saved catalog" {
+test "Host mail delivers a child answer as text without binding the parent's skill" {
     const testing = store_module.testing;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5675,13 +5675,11 @@ test "Host mail guidance follows the installed pack even with a saved catalog" {
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "return", &.{.{ .encoded = "reply /demo", .decoded = "reply /demo" }});
     try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-    const expected: u64 = @intFromBool(@import("build_options").bundled_tools);
-    for ([_][]const u8{ "skill", "agents_md" }) |kind| {
-        try std.testing.expectEqual(expected, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind=?2", .{ parent.slice(), kind }));
-    }
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
 }
 
-test "failed child mail captures the parent's new Workspace instructions once" {
+test "failed child mail reaches the parent once without capturing project instructions" {
     const testing = store_module.testing;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5699,7 +5697,7 @@ test "failed child mail captures the parent's new Workspace instructions once" {
     try testing.deliverMailReading(&storage, session_skills.mail_files, .{});
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
-    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
 }
 
 test "mail whose text is lost or changed is left out and the next chat still gets its message" {
@@ -5819,12 +5817,10 @@ fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
 test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
     const testing = store_module.testing;
     const Broken = struct {
-        fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("skills.zig").Entry, _: []const []const u8) !?store_module.MessageCapture {
+        fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("skills.zig").Entry) !?store_module.MessageCapture {
             return error.OutOfMemory;
         }
     };
-    var broken = session_skills.bundled_mail_files.?;
-    broken.capture = Broken.capture;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -5863,7 +5859,7 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     try std.testing.expect(slot.* == .model_preparing);
 
     const before = storage.controlGeneration();
-    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, broken, .{}));
+    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, Broken.capture, .{}));
     const generation = storage.controlGeneration();
     try std.testing.expect(generation != before);
     try reconcileControlsLive(&dispatch, work.value);
@@ -10820,6 +10816,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
     try tmp.dir.createDirPath(io, ".git");
     var workspace: [protocol.max_workspace_bytes]u8 = undefined;
     const path = workspace[0..try tmp.dir.realPath(io, &workspace)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Never requested by this child" });
     const name: []const u8 = switch (case) {
         .message, .message_unknown => "message_agent",
         else => "start_agent",
@@ -10940,6 +10937,7 @@ fn exerciseAgentTool(engine: *const store_module.testing.Case, case: AgentCase) 
         try std.testing.expectEqual(@intFromBool(case == .fork_attached), try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2", .{ child.slice(), session.slice() }));
         try std.testing.expectEqual(@intFromBool(!forked), try testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN session_origin o ON s.birth_id=o.birth_id WHERE s.session_ref=?1", .{child.slice()}));
         if (forked) try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill' AND name='home-only'", .{child.slice()}));
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{child.slice()}));
     }
 }
 

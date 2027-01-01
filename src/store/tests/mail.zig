@@ -328,7 +328,7 @@ const Idle = struct {
     fn open(idle: *Idle, storage: *Store) !void {
         idle.unit = .{ .lane = idle.lane };
         idle.unit.attach(idle.wake.sender());
-        idle.loop.init(storage, idle.lane, .{}, Independent.files);
+        idle.loop.init(storage, idle.lane, .{}, NamedSkills.fail);
         errdefer idle.close();
         try idle.settle();
     }
@@ -513,8 +513,7 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 const child = try testing.configureTestSession(&storage, "child");
                 try testing.attach(&storage, root.slice(), parent.slice());
                 try testing.attach(&storage, parent.slice(), child.slice());
-                const capture: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "example", .bytes = "bound at admission" }} } };
-                var tree: Tree = .{ .captured = &capture };
+                var tree: Tree = .{};
                 try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "answer");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const sessions = [_][]const u8{ root.slice(), parent.slice(), child.slice() };
@@ -543,7 +542,7 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 }
                 const wakes: u64 = @intFromBool(scenario != .quiet);
                 try std.testing.expectEqual(wakes, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-                try std.testing.expectEqual(wakes, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{root.slice()}));
                 try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND source_id=?2 AND position IS NOT NULL", .{ child.slice(), model.turn_id }));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
@@ -661,7 +660,7 @@ fn drain(storage: *Store, target: protocol.Birth, faults: @import("../Store.zig"
             return transition.apply(lane, Drain, input, inject);
         }
     };
-    return storage.queue().write(Job.commit, storage.testingLane(), .{ Drain.Input{ .target = target }, faults });
+    return storage.queue().write(Job.commit, storage.testingLane(), .{ target, faults });
 }
 
 test "Session mail claimed Message reply completes archive while the child ending stays in custody, and the loop delivers it once an import lets go" {
@@ -673,11 +672,15 @@ test "Session mail claimed Message reply completes archive while the child endin
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
-            const parent = try fixtures.configurePeerSender(&storage, "claim");
+            var workspace: [wire_protocol.max_workspace_bytes]u8 = undefined;
+            var create = try testing.completeConfiguration("claim", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+            create.configuration.tools = try .of(&.{ "bash", "message_agent" });
+            const parent = (try storage.configureWithInitialSkills(&create, null, &NamedSkills.initial, .{})).accepted.session;
             const child = try testing.configureTestSession(&storage, "answer");
             try testing.attach(&storage, parent.slice(), child.slice());
             var tree: Tree = .{};
-            try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            const answer = "answer /demo";
+            try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = answer, .decoded = answer }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             _ = try fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "work");
             const claim = try sendNext(&storage);
@@ -739,6 +742,8 @@ test "Session mail claimed Message reply completes archive while the child endin
             try std.testing.expectEqual(.active, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent.slice()}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{parent.slice()}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest(answer) } }));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
         }
     }.run);
 }
@@ -1193,19 +1198,12 @@ const NamedSkills = struct {
         .instruction = "Available skills: demo at /skills/demo/SKILL.md",
     } };
 
-    fn fail(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+    fn fail(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
         return error.OutOfMemory;
-    }
-
-    fn capture(arena: std.mem.Allocator, _: std.Io, named: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
-        if (named.len == 0) return null;
-        const skills = try arena.alloc(skills_domain.BoundSkill, named.len);
-        for (skills, named) |*skill, entry| skill.* = .{ .name = entry.name, .bytes = entry.name };
-        return .{ .bound = .{ .skills = skills } };
     }
 };
 
-fn answerBindings(case: *testing.Case, cross: bool, text: []const u8, named: u64) !void {
+fn answerBindings(case: *testing.Case, cross: bool, text: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1222,26 +1220,26 @@ fn answerBindings(case: *testing.Case, cross: bool, text: []const u8, named: u64
     const child = try testing.configureTestSessionHomedOn(&storage, if (cross and width > 1) 1 else 0, width, "child");
     try testing.attach(&storage, parent.slice(), child.slice());
     try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = text, .decoded = text }});
-    try std.testing.expectError(error.OutOfMemory, testing.deliverMailReading(&storage, .{ .directories = Independent.directories, .capture = NamedSkills.fail }, .{}));
-    try testing.deliverMailReading(&storage, .{ .directories = Independent.directories, .capture = NamedSkills.capture }, .{});
+    try testing.deliverMailReading(&storage, NamedSkills.fail, .{});
+    try testing.deliverMailReading(&storage, NamedSkills.fail, .{});
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission a JOIN content c ON c.content_id=a.content_id WHERE a.session_ref=?1 AND c.digest=?2", .{ parent.slice(), testing.Blob{ .bytes = &content_string.digest(text) } }));
-    try std.testing.expectEqual(named, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND name='demo'", .{parent.slice()}));
 }
 
-test "L1 T07a a child's answer on another lane reaches its parent with the skills its text names" {
+test "L1 T07a a child's answer on another lane reaches its parent once without opening a skill" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            try answerBindings(case, true, "answer", 0);
-            try answerBindings(case, true, "answer /demo", 1);
+            try answerBindings(case, true, "answer");
+            try answerBindings(case, true, "answer /demo");
         }
     }.run);
 }
 
-test "L1 T07a a child's answer on the same lane reaches its parent with the skills its text names" {
+test "L1 T07a a child's answer on the same lane reaches its parent once without opening a skill" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            try answerBindings(case, false, "answer", 0);
-            try answerBindings(case, false, "answer /demo", 1);
+            try answerBindings(case, false, "answer");
+            try answerBindings(case, false, "answer /demo");
         }
     }.run);
 }
@@ -1676,17 +1674,6 @@ const MailDrop = @TypeOf(@as(@import("../engine/Mysql.zig").State, undefined).te
 const commit_losses = [_]MailDrop{ .before_commit, .after_commit };
 
 const Independent = struct {
-    const files: @import("../domain/mail_capture.zig").Files = .{ .directories = directories, .capture = capture };
-
-    fn directories(_: std.mem.Allocator, _: std.Io, _: []const u8) ![]const []const u8 {
-        return &.{};
-    }
-
-    fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, unseen: []const []const u8) !?skills_domain.MessageCapture {
-        try std.testing.expectEqual(0, unseen.len);
-        return null;
-    }
-
     const Unit = @import("../lane_unit.zig").Unit;
     units: [2]Unit = undefined,
     loops: [2]mail_round.MailLoop = undefined,
@@ -1698,7 +1685,7 @@ const Independent = struct {
             unit.attach(wake.sender());
         }
         for (&self.loops, db.lanes()) |*loop, *lane| {
-            loop.init(db, lane, .{}, files);
+            loop.init(db, lane, .{}, null);
         }
     }
 
@@ -1896,9 +1883,9 @@ pub fn drainPeerWithReceiver(receiver: *Independent.Unit, wake: @import("../../D
     var other: Independent.Unit = .{ .lane = &db.lanes()[1 - receiver.lane.index] };
     other.attach(wake);
     var sender_loop: mail_round.MailLoop = undefined;
-    sender_loop.init(db, other.lane, .{}, Independent.files);
+    sender_loop.init(db, other.lane, .{}, null);
     var receiver_loop: mail_round.MailLoop = undefined;
-    receiver_loop.init(db, receiver.lane, .{}, Independent.files);
+    receiver_loop.init(db, receiver.lane, .{}, null);
     defer {
         other.stop();
         std.debug.assert(sender_loop.drain());
@@ -2109,7 +2096,7 @@ test "store.mysql cross home relay reaches its leaf once after losing receipt no
 test "store.mysql cross home guarded peer delivery refuses a replaced birth or failed capture" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     const Failure = struct {
-        fn bind(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+        fn bind(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry) !?skills_domain.MessageCapture {
             return .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = "capture unavailable" } } };
         }
     };
@@ -2128,7 +2115,7 @@ test "store.mysql cross home guarded peer delivery refuses a replaced birth or f
         homes.attach(&db);
         {
             defer homes.detach();
-            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files.?.capture = Failure.bind;
+            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files = Failure.bind;
             while (try homes.sweep()) {}
         }
         try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{two.slice()}));
