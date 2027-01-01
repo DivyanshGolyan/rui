@@ -701,14 +701,7 @@ const HistoricalSource = struct {
     }
 };
 
-const neutral_parts = std.mem.cut(u8, @embedFile("model_instructions/neutral.txt"), "{}").?;
-const context_parts = blk: {
-    @setEvalBranchQuota(10_000);
-    var parts = std.mem.splitSequence(u8, @embedFile("model_instructions.txt"), "{}");
-    const result = .{ parts.next().?, parts.next().?, parts.next().?, parts.next().? };
-    std.debug.assert(parts.next() == null);
-    break :blk result;
-};
+const neutral_parts = @import("model_instructions.zig").parts;
 const peer_parts = blk: {
     var parts = std.mem.splitSequence(u8, @embedFile("peer_message.txt"), "{}");
     const result = .{ parts.next().?, parts.next().? };
@@ -1615,17 +1608,7 @@ pub const Preparation = struct {
         return switch (self.handles[handle]) {
             .text => |bytes| if (index == 0) .{ .source = .{ .bytes = bytes } } else null,
             .content => |content| if (index == 0) .{ .source = .{ .content = content } } else null,
-            .instructions => if (bundled_tools) switch (index) {
-                0 => .{ .source = .{ .bytes = context_parts[0] } },
-                1 => .{ .source = .{ .bytes = self.settings.workspace.slice() }, .quoted = true },
-                2 => .{ .source = .{ .bytes = context_parts[1] } },
-                3 => .{ .source = .{ .bytes = self.settings.session.slice() }, .quoted = true },
-                4 => .{ .source = .{ .bytes = context_parts[2] } },
-                5 => .{ .source = .{ .bytes = model_catalog.builtinInstructions(self.settings.model.slice()).bytes() } },
-                6 => .{ .source = .{ .bytes = context_parts[3] } },
-                7 => .{ .source = .{ .content = self.settings.baseline_instructions } },
-                else => null,
-            } else switch (index) {
+            .instructions => switch (index) {
                 0 => .{ .source = .{ .bytes = neutral_parts[0] } },
                 1 => .{ .source = .{ .bytes = self.settings.session.slice() }, .quoted = true },
                 2 => .{ .source = .{ .bytes = neutral_parts[1] } },
@@ -1958,7 +1941,6 @@ test "real preparation consumes the configured allowance across multiple advance
     try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
 
     const expected = try requestGolden(
-        workspace,
         session.slice(),
         "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"" ++ text ++ "\"}]}," ++
             declared_bash_json ++ "],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
@@ -2247,15 +2229,8 @@ const bash_tool_json = "{\"type\":\"function\",\"name\":\"bash\",\"description\"
 const declared_bash_json = "{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[" ++ bash_tool_json ++ "]}";
 const default_top_tools_json = "{\"type\":\"web_search\",\"external_web_access\":true}";
 
-fn requestGolden(workspace: []const u8, session: []const u8, request: []const u8) ![]u8 {
-    const quoted_workspace = try std.json.Stringify.valueAlloc(std.testing.allocator, workspace, .{});
-    defer std.testing.allocator.free(quoted_workspace);
-    const quoted_session = try std.json.Stringify.valueAlloc(std.testing.allocator, session, .{});
-    defer std.testing.allocator.free(quoted_session);
-    const context = try std.testing.allocator.print("{s}{s}{s}{s}{s}{s}", .{
-        context_parts[0],                            quoted_workspace[1 .. quoted_workspace.len - 1], context_parts[1],
-        quoted_session[1 .. quoted_session.len - 1], context_parts[2],                                context_parts[3],
-    });
+fn requestGolden(session: []const u8, request: []const u8) ![]u8 {
+    const context = try std.mem.concat(std.testing.allocator, u8, &.{ neutral_parts[0], session, neutral_parts[1] });
     defer std.testing.allocator.free(context);
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, context, .{});
     defer std.testing.allocator.free(encoded);
@@ -2637,7 +2612,7 @@ test "request preparation minimal golden is exact across schedules" {
         defer setup.close();
         setup.workspace = workspace;
         const golden_session = try setup.configure("prep-golden-config");
-        const full_expected = try requestGolden(setup.workspace, golden_session.slice(), expected ++ ",\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
+        const full_expected = try requestGolden(golden_session.slice(), expected ++ ",\"tools\":[],\"text\":{\"verbosity\":\"low\"}}");
         defer std.testing.allocator.free(full_expected);
         {
             var update: wire_request.ConfigureCommand = .{};
@@ -2666,14 +2641,9 @@ test "request preparation minimal golden is exact across schedules" {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.bytes, .{});
         defer parsed.deinit();
         const instructions = requestSystemPrompt(parsed.value);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, context_parts[3]));
-        const path_start = context_parts[0].len - 1;
-        const path_end = std.mem.indexOf(u8, instructions, context_parts[1]).? + 1;
-        const decoded_path = try std.json.parseFromSlice([]const u8, std.testing.allocator, instructions[path_start..path_end], .{});
-        defer decoded_path.deinit();
-        try std.testing.expectEqualStrings(workspace, decoded_path.value);
-        const address_start = path_end - 1 + context_parts[1].len;
-        try std.testing.expectEqualStrings(golden_session.slice(), instructions[address_start..][0..golden_session.slice().len]);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, neutral_parts[1]));
+        try std.testing.expectEqualStrings(golden_session.slice(), instructions[neutral_parts[0].len..][0..golden_session.slice().len]);
+        try std.testing.expect(std.mem.indexOf(u8, result.bytes, setup.root) == null);
         try std.testing.expectEqualStrings(full_expected, result.bytes);
         try std.testing.expectEqual(@as(u64, full_expected.len), result.length);
         try std.testing.expectEqual(protocol.contentDigest(full_expected), result.digest);
@@ -2696,7 +2666,7 @@ test "request preparation retains the allocated ID across reopen and replacement
     try setup.submit("prep-replacement-input", "prep-replacement-message", session.slice(), "same input");
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     const original = try admitted.permit.consume();
-    const expected = try requestGolden(setup.workspace, session.slice(), "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"same input\"}]}," ++ declared_bash_json ++ "],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}");
+    const expected = try requestGolden(session.slice(), "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"same input\"}]}," ++ declared_bash_json ++ "],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}");
     defer std.testing.allocator.free(expected);
     var binding = original;
     for (0..2) |index| {
@@ -2728,12 +2698,12 @@ test "request preparation retains the allocated ID across reopen and replacement
 }
 
 fn readdressRequestForTesting(request: []const u8, session: []const u8, replacement: []const u8) ![]u8 {
-    const quoted = try std.json.Stringify.valueAlloc(std.testing.allocator, context_parts[1], .{});
+    const quoted = try std.json.Stringify.valueAlloc(std.testing.allocator, neutral_parts[0], .{});
     defer std.testing.allocator.free(quoted);
     const prefix = quoted[1 .. quoted.len - 1];
-    const before = try std.testing.allocator.print("{s}{s}\\n", .{ prefix, session });
+    const before = try std.testing.allocator.print("{s}{s}.", .{ prefix, session });
     defer std.testing.allocator.free(before);
-    const after = try std.testing.allocator.print("{s}{s}\\n", .{ prefix, replacement });
+    const after = try std.testing.allocator.print("{s}{s}.", .{ prefix, replacement });
     defer std.testing.allocator.free(after);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request, before));
     return std.mem.replaceOwned(u8, std.testing.allocator, request, before, after);
@@ -2777,7 +2747,6 @@ test "request preparation escapes instructions and user content" {
     try setup.submit("prep-escape-file", "prep-escape-message", session.slice(), user_text);
 
     const expected = try requestGolden(
-        setup.workspace,
         session.slice(),
         "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"a\\\"b\\\\c\\n\\u0000\\u0001d\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"u\\\"v\\\\w\\u0000\x7fé\"}]}," ++
             declared_bash_json ++ "],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
@@ -2802,8 +2771,8 @@ test "request preparation escapes instructions and user content" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, first.bytes, .{});
     defer parsed.deinit();
     const instructions = requestSystemPrompt(parsed.value);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, context_parts[3]));
-    try std.testing.expect(std.mem.endsWith(u8, instructions, context_parts[3] ++ instructions_text));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, neutral_parts[1]));
+    try std.testing.expect(std.mem.endsWith(u8, instructions, neutral_parts[1] ++ instructions_text));
     const input = requestHistory(parsed.value);
     try std.testing.expectEqualStrings(user_text, input[0].object.get("content").?.array.items[0].object.get("text").?.string);
 
@@ -2928,9 +2897,7 @@ test "request preparation keeps the starting effort at the top and changes it at
         try std.testing.expect(configured == .accepted);
         const session = configured.accepted.session;
         try setup.submit("effort-message", "effort-message", session.slice(), "keep this exact input");
-        const encoded_builtin = try std.json.Stringify.valueAlloc(std.testing.allocator, model_catalog.builtinInstructions(case.model).bytes(), .{});
-        defer std.testing.allocator.free(encoded_builtin);
-        const step_bound = 32768 + preparationTestStepBound(encoded_builtin.len - 2);
+        const step_bound = 32768;
         for (0..2) |purpose| {
             var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
             const binding = try admitted.permit.consume();
@@ -3018,7 +2985,7 @@ test "request preparation freezes settings at admission" {
     defer std.testing.allocator.free(result.bytes);
     const expected = "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}," ++
         declared_bash_json ++ "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}";
-    const full_expected = try requestGolden(setup.workspace, session.slice(), expected);
+    const full_expected = try requestGolden(session.slice(), expected);
     defer std.testing.allocator.free(full_expected);
     try std.testing.expectEqualStrings(full_expected, result.bytes);
     try std.testing.expectEqual(@as(u64, full_expected.len), result.length);
@@ -3480,7 +3447,7 @@ test "request preparation composes replay tool results and schema" {
         try preparation.init(std.testing.io, setup.root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
         const result = try drainPreparation(&preparation, &setup.storage, schedule[0], schedule[1], 16384);
         defer std.testing.allocator.free(result.bytes);
-        const expected = try requestGolden(setup.workspace, history.session.slice(), composed_expected);
+        const expected = try requestGolden(history.session.slice(), composed_expected);
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, result.bytes);
         try std.testing.expectEqual(@as(u64, expected.len), result.length);
@@ -3536,7 +3503,7 @@ test "model switch golden rebuilds visible history without old reasoning or comp
             "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"last old answer\"}],\"id\":\"last\"}," ++
             "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"after switch\"}]}]," ++
             "\"tools\":[],\"text\":{\"verbosity\":\"low\",\"format\":{\"type\":\"json_schema\",\"name\":\"rui_output\",\"strict\":true,\"schema\":{\"type\":\"object\"}}}}";
-        const expected = try requestGolden(setup.workspace, history.session.slice(), golden);
+        const expected = try requestGolden(history.session.slice(), golden);
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, rebuilt.bytes);
         try std.testing.expect(std.mem.indexOf(u8, rebuilt.bytes, "\"encrypted_content\"") == null);
@@ -4503,7 +4470,7 @@ test "request preparation replays reasoning continuation without its private rea
             "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
         });
         defer std.testing.allocator.free(body);
-        const expected = try requestGolden(setup.workspace, session.slice(), body);
+        const expected = try requestGolden(session.slice(), body);
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, result.bytes);
         try std.testing.expect(std.mem.indexOf(u8, result.bytes, "REASONING-TEXT") == null);
@@ -4523,7 +4490,7 @@ test "request preparation cancellation yields inside history discovery" {
     preparation.page.open(binding);
     try preparation.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
     defer if (preparation.state.active) preparation.cancel();
-    const expected = try requestGolden(setup.workspace, history.session.slice(), composed_expected);
+    const expected = try requestGolden(history.session.slice(), composed_expected);
     defer std.testing.allocator.free(expected);
     var pending_turns: usize = 0;
     for (0..preparationTestStepBound(expected.len)) |_| {
@@ -4629,8 +4596,8 @@ test "compaction preparation appends request only trigger and replays asymmetric
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
     defer parsed.deinit();
     const instructions = requestSystemPrompt(parsed.value);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, context_parts[3]));
-    try std.testing.expect(std.mem.endsWith(u8, instructions, context_parts[3]));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions, neutral_parts[1]));
+    try std.testing.expect(std.mem.endsWith(u8, instructions, neutral_parts[1]));
     const input = requestHistory(parsed.value);
     try std.testing.expectEqual(@as(usize, 5), input.len);
     try std.testing.expectEqualStrings("first host input", input[0].object.get("content").?.array.items[0].object.get("text").?.string);
@@ -4910,7 +4877,7 @@ test "request preparation cancels inside schema and replay emissions" {
         defer setup.close();
         const history = try establishComposedHistory(&setup);
         const binding = history.binding;
-        const expected = try requestGolden(setup.workspace, history.session.slice(), composed_expected);
+        const expected = try requestGolden(history.session.slice(), composed_expected);
         defer std.testing.allocator.free(expected);
         const target = if (schema)
             std.mem.indexOf(u8, expected, "{\"type\":\"object\"}").? + 2
@@ -7000,12 +6967,7 @@ test "raw image preparation streams canonical PNG into user and tool arrays" {
         "{\"type\":\"function_call_output\",\"call_id\":\"shot\\\"\",\"output\":[" ++ image_test_part ++
         ",{\"type\":\"input_text\",\"text\":\"observed\"}]}," ++
         "{\"type\":\"function_call_output\",\"call_id\":\"text-only\",\"output\":\"still a string\"}]";
-    const quoted_workspace = try std.json.Stringify.valueAlloc(std.testing.allocator, setup.workspace, .{});
-    defer std.testing.allocator.free(quoted_workspace);
-    const context = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s}{s}{s}{s}", .{
-        context_parts[0], quoted_workspace[1 .. quoted_workspace.len - 1], context_parts[1],
-        session.slice(),  context_parts[2],                                context_parts[3],
-    });
+    const context = try std.mem.concat(std.testing.allocator, u8, &.{ neutral_parts[0], session.slice(), neutral_parts[1] });
     defer std.testing.allocator.free(context);
     const encoded_context = try std.json.Stringify.valueAlloc(std.testing.allocator, context, .{});
     defer std.testing.allocator.free(encoded_context);
@@ -7206,11 +7168,11 @@ test "a frozen hosted search offer needs a connection that still supports search
     try std.testing.expectError(error.IncompatibleConnection, prepareMemoForTesting(&setup, binding, null, .{}));
 }
 
-test "CM-66 request preparation streams shared and built-in instructions across provider routes" {
+test "CM-66 request preparation streams one neutral frame across models, provider routes and compaction" {
     const models = [_][]const u8{ "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "openai/gpt-6-luna" };
     const baseline = "Caller rules {} \"quoted\"\n雪";
-    for (models) |model| for ([_][]const u8{ "codex", "openai", "chatgpt" }) |provider_name| {
-        const body = model_catalog.builtinInstructions(model).bytes();
+    const offers: []const bool = if (bundled_tools) &.{ false, true } else &.{false};
+    for (models) |model| for ([_][]const u8{ "codex", "openai", "chatgpt" }) |provider_name| for (offers) |offer| {
         var setup: PreparationTestSetup = undefined;
         try setup.init();
         defer setup.close();
@@ -7225,7 +7187,7 @@ test "CM-66 request preparation streams shared and built-in instructions across 
         try command.configuration.provider.value.set(provider_name);
         command.configuration.model.state = .value;
         try command.configuration.model.value.set(model);
-        command.configuration.tools.state = .value;
+        command.configuration.tools = try .of(if (offer) &.{"bash"} else &.{});
         command.configuration.permission_mode.state = .value;
         try command.configuration.permission_mode.value.set("bypass");
         command.configuration.compaction_trigger.state = .value;
@@ -7251,20 +7213,10 @@ test "CM-66 request preparation streams shared and built-in instructions across 
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.bytes, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(model, parsed.value.object.get("model").?.string);
-        const quoted_workspace = try std.json.Stringify.valueAlloc(std.testing.allocator, setup.workspace, .{});
-        defer std.testing.allocator.free(quoted_workspace);
-        const expected = if (bundled_tools)
-            try std.mem.concat(std.testing.allocator, u8, &.{ context_parts[0], quoted_workspace[1 .. quoted_workspace.len - 1], context_parts[1], session.slice(), context_parts[2], body, context_parts[3], baseline })
-        else
-            try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "You are Rui.\nThis Session's ID is {s}.\n\nLink Sessions with `[label](rui-session:EXACT_ID)` only using exact IDs known from Rui tools or context in the same Store. Never invent an ID.\n\nWhen given directory instructions, use the latest version for each directory and its descendants. Deeper directories take precedence. The user's own messages override all directory instructions.\n\nAlways end with a non-empty final answer. Continue the current task after context compaction.\n\nSession instructions:\n{s}", .{ session.slice(), baseline });
         defer std.testing.allocator.free(expected);
         const instructions = requestSystemPrompt(parsed.value);
         try std.testing.expectEqualStrings(expected, instructions);
-        const guidance = "When useful, link to a Session with `[label](rui-session:EXACT_ID)` using its exact ID known from Rui tools or context in the same Store. Never invent a Session ID.";
-        const tool_description_guidance = "When a tool's schema exposes a `description` field, fill it in on every call, including each call in a parallel batch. Use a short, user-facing phrase that describes the action and its scope.";
-        for ([_][]const u8{ guidance, tool_description_guidance, body }) |part| {
-            if (part.len != 0) try std.testing.expectEqual(@as(usize, @intFromBool(bundled_tools)), std.mem.count(u8, instructions, part));
-        }
         try std.testing.expectEqual(@as(u64, result.bytes.len), result.length);
         try std.testing.expectEqual(protocol.contentDigest(result.bytes), result.digest);
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -7282,11 +7234,47 @@ test "CM-66 request preparation streams shared and built-in instructions across 
         const compact_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, compact_result.bytes, .{});
         defer compact_parsed.deinit();
         try std.testing.expectEqualStrings(expected, requestSystemPrompt(compact_parsed.value));
-        for ([_]std.json.Value{ parsed.value, compact_parsed.value }) |request| {
+        if (bundled_tools and offer) {
+            for ([_][]const u8{ result.bytes, compact_result.bytes }) |bytes| {
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, bash_tool_json));
+            }
+        } else for ([_]std.json.Value{ parsed.value, compact_parsed.value }) |request| {
             try std.testing.expectEqual(0, request.object.get("tools").?.array.items.len);
             for (requestHistory(request)) |item| try std.testing.expect(!item.object.contains("tools"));
         }
     };
+}
+
+test "neutral frame explains nested and replaced directory guidance without authorizing a search" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("guidance");
+    const root = "# AGENTS.md instructions for /gone\n\n<INSTRUCTIONS>\nroot rules\n</INSTRUCTIONS>";
+    const sub = "# AGENTS.md instructions for /gone/sub\n\n<INSTRUCTIONS>\nold rules\n</INSTRUCTIONS>";
+    const updated = "# AGENTS.md instructions for /gone/sub\n\n<INSTRUCTIONS>\nnew rules\n</INSTRUCTIONS>";
+    try store.testing.captureAgentsMd(&setup.storage, session.slice(), "/gone", root);
+    try store.testing.captureAgentsMd(&setup.storage, session.slice(), "/gone/sub", sub);
+    try store.testing.captureAgentsMd(&setup.storage, session.slice(), "/gone/sub", updated);
+    try setup.submit("input", "message", session.slice(), "follow my rules");
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const request = try prepareMemoForTesting(&setup, binding, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    const prompt = requestSystemPrompt(parsed.value);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Deeper directories take precedence.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "/gone") == null);
+    const expected = [_][]const u8{ root, sub, updated, "follow my rules" };
+    var seen: usize = 0;
+    for (requestHistory(parsed.value)) |entry| {
+        const role = entry.object.get("role") orelse continue;
+        if (!std.mem.eql(u8, role.string, "user")) continue;
+        try std.testing.expect(seen < expected.len);
+        try std.testing.expectEqualStrings(expected[seen], entry.object.get("content").?.array.items[0].object.get("text").?.string);
+        seen += 1;
+    }
+    try std.testing.expectEqual(expected.len, seen);
 }
 
 fn pinnedRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptBinding, session: []const u8, byte_allowance: usize, item_allowance: usize) ![]u8 {

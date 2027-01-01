@@ -34,10 +34,6 @@ A_LABEL = "Lead: arithmetic check"
 B_LABEL = "Worker: multiply"
 
 
-def model_instructions(workspace, session):
-    return fixture.model_instructions(workspace, store=None, session=session, model="gpt-6-sol")
-
-
 def last_user(request):
     return next(item["content"] for item in reversed(request["input"]) if item.get("role") == "user")
 
@@ -276,7 +272,7 @@ def main():
 
         a_requests = [request for request in endpoint.requests if address_of(request) == session_a]
         assert all(address_of(request) == session_a for request in a_requests)
-        assert fixture.request_system_prompt(a_requests[0]) == model_instructions(workspace, session_a)
+        assert fixture.request_system_prompt(a_requests[0]) == fixture.model_instructions(session_a)
         b_first = next(request for request in endpoint.requests if address_of(request) == session_b)
         assert address_of(b_first) == session_b
         assert sender_of(b_first) is None
@@ -345,7 +341,7 @@ def main():
         assert rows[session_a]["peers"]["from_person_at"] is not None, rows[session_a]
         assert rows[session_b]["peers"]["from_person_at"] is not None, rows[session_b]
         assert B_LABEL not in json.dumps(b_requests), b_requests
-        assert all(fixture.request_system_prompt(request) == model_instructions(workspace, session_b) for request in b_requests)
+        assert all(fixture.request_system_prompt(request) == fixture.model_instructions(session_b) for request in b_requests)
         assert run(installed, "host", "status", "--store", store, home=home)["instance"] == instance
         (state / "leak-home").mkdir()
         controls = []
@@ -406,7 +402,7 @@ class CohortModel(TestHTTPServer):
 
     def respond(self, request):
         session = address_of(request)
-        assert fixture.request_system_prompt(request) == model_instructions(self.workspace, session), request
+        assert fixture.request_system_prompt(request) == fixture.model_instructions(session), request
         if session != self.parent:
             assert sender_of(request) is None, request
             assert last_user_text(request) == f"Report to parent ID {self.parent}", request

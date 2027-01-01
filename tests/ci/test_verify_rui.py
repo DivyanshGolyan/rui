@@ -558,7 +558,7 @@ class SubmissionTest(RecordedRun):
 
     def provider(self, n, text, received):
         from model_fixture import model_instructions
-        prompt = model_instructions(self.run.project, store=self.run.store, session=self.target, model="gpt-5.5")
+        prompt = model_instructions(self.target)
         body = self.run.evidence / "provider" / f"request-{n:04d}.json"
         body.parent.mkdir(exist_ok=True)
         body.write_text(json.dumps({"instructions": prompt}))

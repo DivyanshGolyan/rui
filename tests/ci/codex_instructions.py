@@ -1,11 +1,11 @@
-"""Rui's built-in OpenAI instructions: Codex's own templates plus Rui's line edits.
+"""Archive of the OpenAI Codex templates and Rui's historical line edits.
 
 src/model_instructions/codex/ holds each template exactly as Codex publishes it at CODEX_COMMIT.
-src/model_instructions/codex_edits.txt lists every line Rui changes. The shipped assets in
+src/model_instructions/codex_edits.txt lists every line Rui changed. The archived copies in
 src/model_instructions/ are those two combined. Policy tests prove that offline, and that each
 vendored template still has the SHA-256 Codex published at CODEX_COMMIT; `verify` re-downloads it.
 
-  python3 tests/ci/codex_instructions.py write          # rebuild the shipped assets after editing codex_edits.txt
+  python3 tests/ci/codex_instructions.py write          # rebuild the archived copies after editing codex_edits.txt
   python3 tests/ci/codex_instructions.py verify         # compare codex/ with Codex at CODEX_COMMIT (network)
   python3 tests/ci/codex_instructions.py sync COMMIT    # vendor another Codex commit; prints the pins to update
 """
@@ -90,7 +90,7 @@ def vendored(name):
     return (DIRECTORY / "codex" / f"{name}.txt").read_bytes().decode("utf-8")
 
 
-def shipped(name):
+def archived(name):
     return (DIRECTORY / f"{name}.txt").read_bytes().decode("utf-8")
 
 

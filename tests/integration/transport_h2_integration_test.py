@@ -371,7 +371,7 @@ class RoundTripHistoryTests(unittest.TestCase):
                 text = f"h2-2-{wave}-{index}"
                 stream = len(self.streams) * 2 + 1
                 user = {"role": "user", "content": [{"type": "input_text", "text": text}]}
-                prompt = transport.dispatch.model_instructions(transport.dispatch.fixture_workspace(), store=None, session=self.sessions[index], model="gpt-6-sol")
+                prompt = transport.dispatch.model_instructions(self.sessions[index])
                 baseline = {"role": "developer", "content": [{"type": "input_text", "text": prompt}]}
                 request = {"input": [baseline, *histories[index], user]}
                 self.streams.append(("connection", stream, text, json.dumps(request).encode()))

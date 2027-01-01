@@ -3,11 +3,11 @@ import unittest
 import codex_instructions as codex
 
 
-class ShippedInstructionsTest(unittest.TestCase):
-    def test_shipped_assets_are_codex_templates_plus_the_listed_edits(self):
+class ArchivedInstructionsTest(unittest.TestCase):
+    def test_archived_copies_are_codex_templates_plus_the_listed_edits(self):
         for name in codex.TEMPLATES:
             with self.subTest(template=name):
-                self.assertEqual(codex.shipped(name), codex.built(name),
+                self.assertEqual(codex.archived(name), codex.built(name),
                                  "run: python3 tests/ci/codex_instructions.py write")
 
     def test_vendored_templates_have_the_pinned_codex_digests(self):

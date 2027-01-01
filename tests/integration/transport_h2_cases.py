@@ -101,7 +101,7 @@ def assert_round_trip_history(streams, capacity, rounds, answers, sessions):
     requests = {text: (stream, body) for _, stream, text, body in streams}
     assert len(sessions) == len(set(sessions)) == capacity, "history session population"
     for index in range(capacity):
-        prompt = dispatch.model_instructions(dispatch.fixture_workspace(), store=None, session=sessions[index], model="gpt-6-sol")
+        prompt = dispatch.model_instructions(sessions[index])
         baseline = {"role": "developer", "content": [{"type": "input_text", "text": prompt}]}
         expected = [baseline]
         for wave in range(rounds):

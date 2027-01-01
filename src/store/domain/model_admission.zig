@@ -12,6 +12,7 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const provider_name = @import("../../provider_name.zig");
 const codecs = @import("../../codecs.zig");
 const effort_facts = @import("../../effort_facts.zig");
+const model_instructions = @import("../../model_instructions.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const output_format = @import("../../output_format.zig");
@@ -380,7 +381,7 @@ pub const CompactionRead = struct {
             .context_changed = false,
             .usage_tokens = null,
             .uncovered_bytes = 0,
-            .builtin_instruction_bytes = model_catalog.builtinInstructions(model).bytes().len,
+            .builtin_instruction_bytes = model_instructions.frame_bytes,
             .output_reservation = policy.output_reservation,
         } };
     }
@@ -2219,7 +2220,7 @@ pub const AdmitModel = struct {
             .context_changed = false,
             .usage_tokens = null,
             .uncovered_bytes = 0,
-            .builtin_instruction_bytes = model_catalog.builtinInstructions(facts.model.slice()).bytes().len,
+            .builtin_instruction_bytes = model_instructions.frame_bytes,
             .output_reservation = policy.output_reservation,
         };
         if (facts.latest_turn != null) {

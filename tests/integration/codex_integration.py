@@ -210,7 +210,7 @@ def run():
         assert any(item.get("type") == "function_call_output" and item["call_id"] == "managed-call" and "tool-witness" in item["output"] for item in continuation["input"])
         assert any(item.get("type") == "reasoning" and item.get("encrypted_content") for item in continuation["input"])
         assert all(item.get("role") != "system" for item in continuation["input"])
-        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(fixture.fixture_workspace(), "Use the approved tool result.", store=store, session=session, model=reasoning)
+        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(session, "Use the approved tool result.")
 
         fixture.stop_host(host)
         assert bash.rows(store, "SELECT private FROM content WHERE instr(payload, ?) > 0", (b"synthetic-private-reasoning",)) == [(1,)]

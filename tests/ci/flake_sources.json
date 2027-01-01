@@ -111,9 +111,6 @@
   "tests/ci/test_live_engines.py": {
     "test_double": 11
   },
-  "tests/ci/test_model_instruction_fixtures.py": {
-    "test_double": 3
-  },
   "tests/ci/test_open_pr.py": {
     "test_double": 39
   },
