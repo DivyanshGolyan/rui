@@ -280,6 +280,7 @@ pub const Kind = enum {
     tools_status,
 
     pub fn httpPath(self: Kind) []const u8 {
+        @setEvalBranchQuota(10_000);
         return switch (self) {
             .host_info => "/v1/host-info",
             .host_stop => "/v1/control/host-stop",
@@ -309,7 +310,7 @@ pub const Kind = enum {
             .mcp_manage => mcp_manage.path,
             .tools_reload => "/v1/control/tools-reload",
             .tools_status => "/v1/tools-status",
-            inline else => |kind| @field(CommandKind, @tagName(kind)).route(),
+            inline else => |kind| (comptime std.meta.stringToEnum(CommandKind, @tagName(kind)).?).route(),
         };
     }
 };
