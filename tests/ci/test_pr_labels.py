@@ -53,8 +53,8 @@ class PrLabelsTest(unittest.TestCase):
         self.assertEqual(api.posted, [(f"repos/{REPO}/issues/7/labels", ["MCP"])])
 
     def test_existing_labels_are_kept_and_not_reposted(self):
-        api = FakeGitHub({10: (["TUI", "Store"], None)})
-        self.assertEqual(label(api, REPO, pr("Goal: #10 x", labels=["tui", "bug"])), ["Store"])
+        api = FakeGitHub({10: (["TUI", "product"], None)})
+        self.assertEqual(label(api, REPO, pr("Goal: #10 x", labels=["tui", "bug"])), ["product"])
 
     def test_ci_only_paths_fall_back_to_ci(self):
         issues = {10: ([], None)}
