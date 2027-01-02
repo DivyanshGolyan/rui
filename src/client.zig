@@ -93,8 +93,8 @@ fn requestKind(path: []const u8) ?recorder.Request {
 }
 
 test "profile request names match the published HTTP operations and omit unknown operations" {
-    inline for (@import("openapi.zig").routes) |route| {
-        try std.testing.expectEqualStrings(@tagName(route.kind), @tagName(requestKind(route.kind.httpPath()).?));
+    for (std.enums.values(protocol.Kind)) |kind| {
+        try std.testing.expectEqualStrings(@tagName(kind), @tagName(requestKind(kind.httpPath()).?));
     }
     try std.testing.expect(requestKind("/v1/unknown-operation") == null);
     try std.testing.expect(requestKind("/v1/host-stop") == null);
