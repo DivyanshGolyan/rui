@@ -1,0 +1,80 @@
+[
+  {
+    "name": "start-busy",
+    "size": "140x40",
+    "files": {
+      "png": "start-busy@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f077239ecaf48fb13f37c0b6642faea4e93525d9",
+    "note": "03-overview-busy: one-line working Sessions",
+    "cells_sha256": "bba555999bd51df4669cbae52015a3b37dde2ec3ae91ee35ed476e66a7640e19"
+  },
+  {
+    "name": "start-busy",
+    "size": "46x30",
+    "files": {
+      "png": "start-busy@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f077239ecaf48fb13f37c0b6642faea4e93525d9",
+    "note": "03-overview-busy: one-line working Sessions",
+    "cells_sha256": "280dec47e20a8648cb2bc3d7118c1123a4cc9207ea65b29f442e9bf402050ffa"
+  },
+  {
+    "name": "tools-running",
+    "size": "140x40",
+    "files": {
+      "png": "tools-running@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f077239ecaf48fb13f37c0b6642faea4e93525d9",
+    "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
+    "cells_sha256": "aaf51ca875d81e6cf32e2e10394f0f08458a39c5d8fadc90da7f8af0194e4773"
+  },
+  {
+    "name": "tools-running",
+    "size": "46x30",
+    "files": {
+      "png": "tools-running@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f077239ecaf48fb13f37c0b6642faea4e93525d9",
+    "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
+    "cells_sha256": "e5d7696eef33c3937b879a99e791de6a07fbf45c5e04a4c3bd3f947663add96a"
+  },
+  {
+    "name": "approval",
+    "size": "140x40",
+    "files": {
+      "png": "approval@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f077239ecaf48fb13f37c0b6642faea4e93525d9",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "0c3dcdd6e4139c1add12f30313755a6fab9e10ef39c0eba60095bbe6670777f8"
+  },
+  {
+    "name": "approval",
+    "size": "46x30",
+    "files": {
+      "png": "approval@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f077239ecaf48fb13f37c0b6642faea4e93525d9",
+    "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+    "cells_sha256": "8386bb921543d2534b9a6b05607a4dc3d6506b1e9f8b32de07c405d39c08e90f"
+  }
+]
