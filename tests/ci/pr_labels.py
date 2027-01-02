@@ -14,7 +14,7 @@ import sys
 from conflict_alert import github, pages
 from pr_shape import goal_lines
 
-WORKSTREAMS = ("TUI", "Host parity", "background tasks", "images", "Host consolidation", "Store", "CI", "drift")
+WORKSTREAMS = ("TUI", "MCP", "Store", "CI", "product")
 CI_TOOLING = (".github/", "tests/ci/")
 MAX_DEPTH = 10
 

@@ -48,13 +48,13 @@ class PrLabelsTest(unittest.TestCase):
         self.assertEqual(goal_issues("<!-- Fixes #8 hidden -->\nFixesx #9 no", REPO), [])
 
     def test_nearest_labelled_ancestor_wins(self):
-        api = FakeGitHub({10: (["active"], 20), 20: (["host parity"], 30), 30: (["drift"], None)})
-        self.assertEqual(label(api, REPO, pr("Goal: #10 finish the thing")), ["Host parity"])
-        self.assertEqual(api.posted, [(f"repos/{REPO}/issues/7/labels", ["Host parity"])])
+        api = FakeGitHub({10: (["active"], 20), 20: (["mcp"], 30), 30: (["product"], None)})
+        self.assertEqual(label(api, REPO, pr("Goal: #10 finish the thing")), ["MCP"])
+        self.assertEqual(api.posted, [(f"repos/{REPO}/issues/7/labels", ["MCP"])])
 
     def test_existing_labels_are_kept_and_not_reposted(self):
-        api = FakeGitHub({10: (["TUI", "images"], None)})
-        self.assertEqual(label(api, REPO, pr("Goal: #10 x", labels=["tui", "bug"])), ["images"])
+        api = FakeGitHub({10: (["TUI", "Store"], None)})
+        self.assertEqual(label(api, REPO, pr("Goal: #10 x", labels=["tui", "bug"])), ["Store"])
 
     def test_ci_only_paths_fall_back_to_ci(self):
         issues = {10: ([], None)}
