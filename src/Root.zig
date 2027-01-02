@@ -623,7 +623,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         .mouse => |mouse| if (mouse.type == .press or mouse.type == .release) timing.begin() else 0,
         else => 0,
     };
-    defer frames.routed(routing, ctx.redraw);
+    defer frames.finish(routing, .{ .input = .{ .redraw = ctx.redraw } });
     return routeInput(raw, ctx, routed);
 }
 
@@ -1045,7 +1045,7 @@ fn projectVisitFocus(self: *Self) void {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     _ = stall.mark(.render);
     const painting = timing.begin();
-    defer frames.drew(painting);
+    defer frames.finish(painting, .paint);
     const drawn = try drawRoot(raw, ctx);
     if (drawn.published) |interval| frames.switched(interval, .published);
     return drawn.surface;

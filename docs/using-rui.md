@@ -81,7 +81,7 @@ Read while recording. `status` reports the location, bytes used, limit, record c
 
 Group HTTP records by `participant` and `attempt`. These random numbers carry no Session or Store identity. `host_queue` measures the wait from parsed ingress to handler preparation. `host_handler` includes `host_store`, which measures synchronous Store queue calls, including waiting and batching. A long client wait alone cannot identify the cause. Use `start_ns` only within a participant. Host durations have no client start timestamp.
 
-`task_wait` runs through worker completion, `task_receipt` measures the delay to join and `task_apply` covers applying a result. `input_to_write` starts at the first coalesced input that requests a redraw and ends at the first successful output write after drawing. `skills_to_write` starts at the skills request. The terminal may display those bytes later. The last in-memory batch can be lost on abrupt exit.
+`task_wait` runs through worker completion, `task_receipt` measures the delay to join and `task_apply` covers applying a result. `input_to_write` starts at the first coalesced input that requests a redraw and ends at the first successful write of that frame. `skills_to_write` starts at the skills request and ends at the first successful write of the result frame. A redraw that produces no output records neither timing. Later terminal commands do not count. The terminal may display those bytes later. The last in-memory batch can be lost on abrupt exit.
 
 When switching chats, the first write may show “Input ignored while opening chat.” Look for these timings within the same participant:
 

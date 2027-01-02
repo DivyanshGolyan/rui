@@ -6576,6 +6576,13 @@ const HeldFrontend = struct {
         _ = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
     }
 
+    fn writeFrame(held: *HeldFrontend) !void {
+        try held.frame();
+        frames.render(.begin);
+        defer frames.render(.end);
+        frames.wrote(timing.begin(), frames.take());
+    }
+
     fn draw(held: *HeldFrontend) !vxfw.Surface {
         testEnsureQueue(&held.self);
         return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
@@ -8005,8 +8012,7 @@ test "TUI profile links skills to the result frame after the loading frame" {
     frames.reset();
     defer frames.reset();
     try held.keys("use /");
-    try held.frame();
-    frames.wrote(timing.begin(), frames.take());
+    try held.writeFrame();
     try std.testing.expect(timing.testCount(.input_route) > 0);
     try std.testing.expectEqual(1, timing.testCount(.input_to_write));
     try std.testing.expectEqual(0, timing.testCount(.skills_to_write));
@@ -8015,8 +8021,7 @@ test "TUI profile links skills to the result frame after the loading frame" {
     try std.testing.expect(try self.serviceSkills());
     try std.testing.expectEqual(1, timing.testCount(.skills_wait));
     try std.testing.expectEqual(1, timing.testCount(.task_apply));
-    try held.frame();
-    frames.wrote(timing.begin(), frames.take());
+    try held.writeFrame();
     try std.testing.expectEqual(1, timing.testCount(.skills_to_write));
 }
 
@@ -8055,8 +8060,7 @@ test "TUI profile attributes a skill write only to the read accepted over an old
         _ = self.input.replace(.{ .start = 0, .end = case.request.len, .text = case.current });
         try std.testing.expect(try self.serviceSkills());
         try std.testing.expectEqual(if (case.accepted) requested else old.read, self.skills.held.?.read);
-        try held.frame();
-        frames.wrote(timing.begin(), frames.take());
+        try held.writeFrame();
         try std.testing.expectEqual(1, timing.testCount(.skills_wait));
         try std.testing.expectEqual(1, timing.testCount(.task_apply));
         try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), timing.testCount(.skills_to_write));
