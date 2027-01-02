@@ -489,7 +489,7 @@ fn testPath(dir: Io.Dir, buf: []u8) ![]const u8 {
     @memcpy(buf[len..][0..suffix.len], suffix);
     return buf[0 .. len + suffix.len];
 }
-const sample: Record = .{ .unix_ms = 1, .start_ns = 2, .duration_ns = 3, .attempt = 4, .participant = 5, .phase = .host_handler };
+const sample: Record = .{ .unix_ms = 1, .start_or_request = 2, .duration_ns = 3, .attempt = 4, .participant = 5, .phase = .host_handler };
 
 test "profile storage pools clients and keeps the newest complete records across wrap" {
     if (!@import("os").supported) return error.SkipZigTest;

@@ -7,18 +7,23 @@ const terminal = @import("terminal.zig");
 pub const Frame = terminal.OutputFrame;
 
 threadlocal var waiting: Frame = .{};
-threadlocal var painted: Frame = .{};
+threadlocal var rendering: Frame = .{};
 
 pub fn reset() void {
     waiting = .{};
-    painted = .{};
+    rendering = .{};
 }
 
-pub fn routed(start: u64, redraw: bool) void {
+pub fn finish(start: u64, stage: union(enum) { input: struct { redraw: bool }, paint }) void {
     if (start == 0) return;
     const elapsed = profile.begin() -| start;
-    if (redraw or elapsed >= slow) profile.span(start, .input_route, 0, elapsed);
-    if (redraw and waiting.input == 0) waiting.input = start;
+    switch (stage) {
+        .input => |input| {
+            if (input.redraw or elapsed >= slow) profile.span(start, .input_route, 0, elapsed);
+            if (input.redraw and waiting.input == 0) waiting.input = start;
+        },
+        .paint => if (waiting.pending() or elapsed >= slow) profile.span(start, .paint, 0, elapsed),
+    }
 }
 
 pub fn switched(interval: @import("chat_open.zig").Handoff.Interval, outcome: enum { published, cancelled }) void {
@@ -32,17 +37,19 @@ pub fn skills(start: u64) void {
     if (waiting.skills == 0) waiting.skills = start;
 }
 
-pub fn drew(start: u64) void {
-    painted = waiting;
-    waiting = .{};
-    if (start == 0) return;
-    const elapsed = profile.begin() -| start;
-    if (painted.pending() or elapsed >= slow) profile.span(start, .paint, 0, elapsed);
+pub fn render(event: @import("vaxis").Vaxis.RenderEvent) void {
+    switch (event) {
+        .begin => {
+            rendering = waiting;
+            waiting = .{};
+        },
+        .end => rendering = .{},
+    }
 }
 
 pub fn take() Frame {
-    const frame = painted;
-    painted = .{};
+    const frame = rendering;
+    rendering = .{};
     return frame;
 }
 
@@ -59,20 +66,22 @@ test "TUI profile follows a coalesced frame past earlier queued output and ignor
     defer profile.testStop();
     reset();
     defer reset();
-    drew(std.math.maxInt(u64));
+    finish(std.math.maxInt(u64), .paint);
     wrote(std.math.maxInt(u64), take());
     try std.testing.expectEqual(0, profile.testCount(.paint));
     try std.testing.expectEqual(0, profile.testCount(.write));
     const first = profile.begin();
-    routed(first, true);
-    routed(profile.begin(), true);
+    finish(first, .{ .input = .{ .redraw = true } });
+    finish(profile.begin(), .{ .input = .{ .redraw = true } });
     skills(profile.begin());
     try std.testing.expect(!take().pending());
-    drew(profile.begin());
+    finish(profile.begin(), .paint);
     var queue: terminal.ImageTransfer = .{};
     queue.queued(12);
+    render(.begin);
     try std.testing.expect(queue.track(take()));
     try std.testing.expect(!take().pending());
+    render(.end);
     try std.testing.expect(!queue.sent(12).pending());
     const frame = queue.sent(1);
     try std.testing.expectEqual(first, frame.input);

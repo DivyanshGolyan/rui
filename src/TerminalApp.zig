@@ -22,7 +22,7 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attent
     errdefer stop_signals.restore(&self.previous, .all);
     self.app = try vaxis.vxfw.App.init(io, std.heap.page_allocator, environ, &self.output.buffer);
     if (!@import("builtin").is_test) {
-        self.output.attach(io, &self.app.?.tty.output);
+        self.output.attach(io, &self.app.?.tty.output, &self.app.?.vx);
         if (environ.get("HOME")) |home| timing.start(io, home) catch @import("stderr.zig").diagnosticBytes("rui: performance recording unavailable. Check rui profile status.\n");
         stall.start(environ);
     }
@@ -91,9 +91,10 @@ const Output = struct {
     transfer: terminal.ImageTransfer = .{},
     mutex: std.Io.Mutex = .init,
 
-    fn attach(self: *Output, io: std.Io, tty: *vaxis.TerminalOutput) void {
+    fn attach(self: *Output, io: std.Io, tty: *vaxis.TerminalOutput, vx: *vaxis.Vaxis) void {
         self.io = io;
         self.tty = tty;
+        vx.opts.on_render = frames.render;
         tty.route(null, stall.beginWrite);
     }
 
@@ -516,12 +517,12 @@ test "Mermaid terminal upload drains before redraw, deletion and terminal reset"
     defer file.close(t.io);
     var output: Output = .{};
     var tty = vaxis.TerminalOutput.init(file, t.io, &output.buffer);
-    output.attach(t.io, &tty);
     const w = tty.writer();
     var environment: std.process.Environ.Map = .init(t.allocator);
     defer environment.deinit();
     var vx = try vaxis.init(t.io, t.allocator, &environment, .{});
     defer vx.deinit(t.allocator, w);
+    output.attach(t.io, &tty, &vx);
     vx.caps.kitty_graphics = true;
     const images: Images = .{ .vx = &vx, .out = w, .output = &output };
     const payload = try t.allocator.alloc(u8, Output.capacity + 4);
@@ -577,7 +578,7 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
         defer app.app.?.deinit();
         var wake: vaxis.vxfw.App.Wake = .{};
         var tty = vaxis.TerminalOutput.init(.stdout(), io, &app.output.buffer);
-        app.output.attach(io, &tty);
+        app.output.attach(io, &tty, &app.app.?.vx);
         var options: vaxis.vxfw.App.Options = .{ .wake = .{ .signal = &wake, .userdata = &app, .callback = Sink.notified } };
         app.output.watch(&options);
         const listener = options.wake.?;
@@ -610,7 +611,7 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
     }
 }
 
-test "TUI profile observes direct and pumped writes without a hang observer" {
+test "TUI profile attributes only frame output to input and skills on direct and pumped writes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -618,9 +619,13 @@ test "TUI profile observes direct and pumped writes without a hang observer" {
     defer file.close(t.io);
     var output: Output = .{};
     var tty = vaxis.TerminalOutput.init(file, t.io, &output.buffer);
-    output.attach(t.io, &tty);
     var environment: std.process.Environ.Map = .init(t.allocator);
     defer environment.deinit();
+    const writer = tty.writer();
+    var vx = try vaxis.init(t.io, t.allocator, &environment, .{});
+    defer vx.deinit(t.allocator, writer);
+    output.attach(t.io, &tty, &vx);
+    try vx.resize(t.allocator, writer, .{ .cols = 4, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
     stall.start(&environment);
     defer stall.stop();
     timing.testStart();
@@ -630,11 +635,26 @@ test "TUI profile observes direct and pumped writes without a hang observer" {
     for ([_]bool{ false, true }, 1..) |pump, count| {
         if (pump) try output.start();
         defer output.stop();
-        frames.routed(timing.begin(), true);
-        frames.drew(timing.begin());
-        try tty.writer().writeAll("redraw");
-        try tty.writer().flush();
+        frames.finish(timing.begin(), .{ .input = .{ .redraw = true } });
+        frames.skills(timing.begin());
+        frames.finish(timing.begin(), .paint);
+        vx.refresh = true;
+        try vx.render(writer);
         output.stop();
         try t.expectEqual(count, timing.testCount(.input_to_write));
+        try t.expectEqual(count, timing.testCount(.skills_to_write));
+
+        if (pump) try output.start();
+        frames.finish(timing.begin(), .{ .input = .{ .redraw = true } });
+        frames.skills(timing.begin());
+        frames.finish(timing.begin(), .paint);
+        try vx.clearProgramStatus(writer, null);
+        try vx.render(writer);
+        try vx.clearProgramStatus(writer, null);
+        vx.refresh = true;
+        try vx.render(writer);
+        output.stop();
+        try t.expectEqual(count, timing.testCount(.input_to_write));
+        try t.expectEqual(count, timing.testCount(.skills_to_write));
     }
 }
