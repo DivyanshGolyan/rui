@@ -278,6 +278,40 @@ pub const Kind = enum {
     mcp_manage,
     tools_reload,
     tools_status,
+
+    pub fn httpPath(self: Kind) []const u8 {
+        return switch (self) {
+            .host_info => "/v1/host-info",
+            .host_stop => "/v1/control/host-stop",
+            .host_pause => "/v1/control/host-pause",
+            .action_publish => "/v1/action-publish",
+            .app_call_claim => "/v1/app-call-claim",
+            .app_call_result => "/v1/app-call-result",
+            .history_import_begin => "/v1/history-import-begin",
+            .history_import_item => "/v1/history-import-item",
+            .history_import_seal => "/v1/history-import-seal",
+            .observe_command => "/v1/observe-command",
+            .read_result => "/v1/read-result",
+            .read_action => "/v1/read-action",
+            .read_action_call_id => "/v1/read-action-call-id",
+            .read_action_arguments => "/v1/read-action-arguments",
+            .inspect_session => "/v1/inspect-session",
+            .list_sessions => "/v1/list-sessions",
+            .session_search => "/v1/session-search",
+            .diagnostics => "/v1/diagnostics",
+            .activity_page => "/v1/activity-page",
+            .activity_search => "/v1/activity-search",
+            .activity_content => "/v1/activity-content",
+            .public_parts => "/v1/public-parts",
+            .public_part_content => "/v1/public-part-content",
+            .skill_suggestions => "/v1/skill-suggestions",
+            .model_list => "/v1/model-list",
+            .mcp_manage => mcp_manage.path,
+            .tools_reload => "/v1/control/tools-reload",
+            .tools_status => "/v1/tools-status",
+            inline else => |kind| @field(CommandKind, @tagName(kind)).route(),
+        };
+    }
 };
 
 pub const SkillsReloadStatus = mutation_answer.SkillsReloadStatus;

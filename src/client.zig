@@ -80,27 +80,21 @@ pub const ReadContext = struct {
 const recorder = @import("profile.zig");
 const profile_header = @import("profile_header.zig");
 
-const host_info_path = "/v1/host-info";
+const host_info_path = protocol.Kind.host_info.httpPath();
 
 fn requestKind(path: []const u8) ?recorder.Request {
     const operations = comptime blk: {
-        const kinds = std.enums.values(recorder.Request);
+        const kinds = std.enums.values(protocol.Kind);
         var entries: [kinds.len]struct { []const u8, recorder.Request } = undefined;
-        for (kinds, &entries) |kind, *entry| {
-            const tag = @tagName(kind);
-            var name = tag[0..tag.len].*;
-            std.mem.replaceScalar(u8, &name, '_', '-');
-            const operation = name;
-            entry.* = .{ &operation, kind };
-        }
+        for (kinds, &entries) |kind, *entry| entry.* = .{ kind.httpPath(), @field(recorder.Request, @tagName(kind)) };
         break :blk std.StaticStringMap(recorder.Request).initComptime(entries);
     };
-    return operations.get(std.fs.path.basenamePosix(path));
+    return operations.get(path);
 }
 
 test "profile request names match the published HTTP operations and omit unknown operations" {
     inline for (@import("openapi.zig").routes) |route| {
-        try std.testing.expectEqualStrings(@tagName(route.kind), @tagName(requestKind(route.path).?));
+        try std.testing.expectEqualStrings(@tagName(route.kind), @tagName(requestKind(route.kind.httpPath()).?));
     }
     try std.testing.expect(requestKind("/v1/unknown-operation") == null);
     try std.testing.expect(requestKind("/v1/host-stop") == null);

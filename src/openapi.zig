@@ -25,7 +25,6 @@ const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
 const Route = struct {
-    path: []const u8,
     kind: protocol.Kind,
     summary: []const u8,
     variants: []const Variant,
@@ -122,7 +121,6 @@ const CommandSchema = struct {
 fn commandRoute(comptime kind: protocol.CommandKind) Route {
     const facts = command_spec.spec(kind);
     return .{
-        .path = facts.route,
         .kind = @field(protocol.Kind, @tagName(kind)),
         .summary = facts.summary,
         .variants = if (comptime kind == .message)
@@ -136,21 +134,18 @@ fn commandRoute(comptime kind: protocol.CommandKind) Route {
 
 pub const routes = [_]Route{
     .{
-        .path = "/v1/host-info",
         .kind = .host_info,
         .summary = "The Host's identity, capacity and provider routes. Also the readiness probe.",
         .variants = &.{variant(protocol.host_info_request, .{})},
         .reply = jsonReply(.{protocol.host_info_reply.head ++ .{ Optional(protocol.host_info_reply.doublewrite), Optional(protocol.host_info_reply.settings_digest) } ++ .{ protocol.host_info_reply.connections_head, ListOf(ConnectionEntry), protocol.host_info_reply.connections_tail }}),
     },
     .{
-        .path = "/v1/control/host-stop",
         .kind = .host_stop,
         .summary = "Stops the Host, or with drain_seconds holds new Turns and stops once running work ends or the bound passes.",
         .variants = &.{ variant(protocol.host_stop_request, .{}), variant(protocol.host_drain_request, .{}) },
         .reply = jsonReply(.{ .{protocol.host_stop_ack}, protocol.host_drain_reply }),
     },
     .{
-        .path = "/v1/control/host-pause",
         .kind = .host_pause,
         .summary = "Holds every new Turn while paused, or releases them. Running work continues.",
         .variants = &.{variant(protocol.host_pause_request, .{})},
@@ -167,84 +162,72 @@ pub const routes = [_]Route{
     commandRoute(.action_background),
     commandRoute(.action_stop),
     .{
-        .path = "/v1/action-publish",
         .kind = .action_publish,
         .summary = "Publishes one value from the running Action identified by its sender handle.",
         .variants = &.{variant(protocol.action_publish_request, .{})},
         .reply = jsonReply(.{protocol.action_publish_reply}),
     },
     .{
-        .path = "/v1/app-call-claim",
         .kind = .app_call_claim,
         .summary = "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. If no call matches, mismatch names a waiting tool with a different definition. A retry with the same line and claim answers the call that claim holds. Read its arguments with /v1/read-action-arguments.",
         .variants = &.{variant(protocol.app_call_claim_request_head ++ .{ServedAppTools} ++ .{"]}"}, .{.{ 1, "\"k7m2qx\"" }})},
         .reply = jsonReply(.{ protocol.app_call_claim_reply, protocol.app_call_mismatch_reply }),
     },
     .{
-        .path = "/v1/app-call-result",
         .kind = .app_call_result,
         .summary = "Answers a claimed call. `settled` is false when the handle no longer holds the call.",
         .variants = &.{variant(protocol.app_call_result_request, .{.{ 1, "\"0000000100000001000000000000000a\"" }})},
         .reply = jsonReply(.{protocol.app_call_result_reply}),
     },
     .{
-        .path = "/v1/history-import-begin",
         .kind = .history_import_begin,
         .summary = "Binds a fresh Session to one foreign conversation, or answers the import already bound to it. Send items from `next_ordinal` on; `transcript_version` is the hub version their reader writes, and only 1 is read.",
         .variants = &.{variant(protocol.history_import_begin_request, .{.{ 1, "\"k7m2qx\"" }})},
         .reply = jsonReply(.{protocol.history_import_begin_reply}),
     },
     .{
-        .path = "/v1/history-import-item",
         .kind = .history_import_item,
         .summary = "Lands one `transcript/1` item of an open import at `ordinal`. A 200 means it landed; an item re-sent after a crash lands what is still missing. Every rule the item breaks and every Store refusal answers 409 with that rule's own name.",
         .variants = &.{variant(protocol.history_import_item_request, .{.{ 1, "\"k7m2qx\"" }})},
         .reply = jsonReply(.{protocol.history_import_item_reply}),
     },
     .{
-        .path = "/v1/history-import-seal",
         .kind = .history_import_seal,
         .summary = "Ends an import once `item_count` items have landed. `sealed` is false when another count landed, and the import stays open.",
         .variants = &.{variant(protocol.history_import_seal_request, .{})},
         .reply = jsonReply(.{protocol.history_import_seal_reply}),
     },
     .{
-        .path = "/v1/read-action",
         .kind = .read_action,
         .summary = "Reads one Session-owned Action's status and one bounded final-result window without waiting or consuming it.",
         .variants = &.{variant(protocol.read_action_request.head ++ .{ Optional(protocol.read_action_request.offset), Optional(protocol.read_action_request.after) } ++ protocol.read_action_request.tail, .{})},
         .reply = jsonReply(.{ protocol.action_read_reply.head ++ protocol.action_read_reply.pending ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.final ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.without_window ++ actionValuesShape() }),
     },
     .{
-        .path = "/v1/observe-command",
         .kind = .observe_command,
         .summary = "What became of the command sent with this key.",
         .variants = &.{variant(protocol.observe_command_request.head ++ .{Optional(protocol.observe_command_request.since)} ++ protocol.observe_command_request.tail, .{})},
         .reply = .{ .json = observationSchema },
     },
     .{
-        .path = "/v1/read-result",
         .kind = .read_result,
         .summary = "The answer text of the Message sent with this key.",
         .variants = &.{variant(protocol.read_result_request, .{})},
         .reply = .text,
     },
     .{
-        .path = "/v1/read-action-call-id",
         .kind = .read_action_call_id,
         .summary = "The provider's call id of one Action.",
         .variants = &.{variant(protocol.read_action_call_id_request, .{})},
         .reply = .text,
     },
     .{
-        .path = "/v1/read-action-arguments",
         .kind = .read_action_arguments,
         .summary = "The arguments of one Action.",
         .variants = &.{variant(protocol.read_action_arguments_request, .{})},
         .reply = .text,
     },
     .{
-        .path = "/v1/inspect-session",
         .kind = .inspect_session,
         .summary = "A Session's report, or one failed provider response.",
         .variants = &.{
@@ -255,7 +238,6 @@ pub const routes = [_]Route{
         .reply = .report,
     },
     .{
-        .path = "/v1/list-sessions",
         .kind = .list_sessions,
         .summary = "One page of Sessions, newest first, or what changed since a token. `through` and `after_reference` appear together, only with `since`; a full walk starts with zero `before`, and token reads keep it zero. `window` reads one page of Archived Sessions, newest archive first, in one round: only with `archive` = `archived`, no `workspace`, no `since`, and zero `before`.",
         .variants = &.{
@@ -277,14 +259,12 @@ pub const routes = [_]Route{
         }, .{ live_list_deltas, live_list_deltas, live_list_deltas, .{"window"} }),
     },
     .{
-        .path = "/v1/diagnostics",
         .kind = .diagnostics,
         .summary = "Read one failure or a page of safe diagnostic facts for a Session.",
         .variants = &.{ variant(protocol.diagnostics_request.one, .{}), variant(protocol.diagnostics_request.list, .{}) },
         .reply = jsonReply(.{diagnostic_wire.page_head ++ .{BoundedListOf(diagnostic_wire.row_shape, @import("diagnostic_read.zig").Page.capacity, false)} ++ diagnostic_wire.page_tail}),
     },
     .{
-        .path = "/v1/session-search",
         .kind = .session_search,
         .summary = "Search Session labels and public Session Activity, or continue from an opaque cursor.",
         .variants = &.{
@@ -298,21 +278,18 @@ pub const routes = [_]Route{
         .reply = jsonReply(.{search_wire.page_head ++ .{BoundedListOf(SearchHit, @import("session_search.zig").max_hits, false)} ++ search_wire.page_tail}),
     },
     .{
-        .path = "/v1/public-parts",
         .kind = .public_parts,
         .summary = "The complete certified, ordered part list of a Message or Action Resolution parts value, addressed by its owner in the Session.",
         .variants = &.{variant(protocol.public_parts_request, .{.{ 2, "{\"message\":\"1\"}" }})},
         .reply = jsonReply(.{protocol.public_parts_reply.head ++ .{ListOf(PublicPart)} ++ protocol.public_parts_reply.tail}),
     },
     .{
-        .path = "/v1/public-part-content",
         .kind = .public_part_content,
         .summary = "The exact bytes of one part of an owner's parts value, framed as activity content.",
         .variants = &.{variant(protocol.public_part_content_request.head ++ .{Optional(protocol.public_part_content_request.stream)} ++ protocol.public_part_content_request.tail, .{ .{ 2, "{\"action\":\"1\"}" }, .{ 4, "0" } })},
         .reply = .bytes,
     },
     .{
-        .path = "/v1/activity-search",
         .kind = .activity_search,
         .summary = "Search public Session activity newest first with bounded snippets.",
         .variants = &.{variant(protocol.activity_search_request.head ++ .{
@@ -324,49 +301,42 @@ pub const routes = [_]Route{
         .reply = jsonReply(.{activity_reply.search_reply.head ++ .{ListOf(ActivitySearchItem)} ++ activity_reply.search_reply.tail}),
     },
     .{
-        .path = "/v1/activity-page",
         .kind = .activity_page,
         .summary = "One page of a Session's activity feed, with its work and queue at the page's boundary.",
         .variants = &.{variant(protocol.activity_page_request.head ++ .{ Optional(protocol.activity_page_request.view), Optional(protocol.activity_page_request.since) } ++ protocol.activity_page_request.tail, .{})},
         .reply = jsonReply(.{ activity_reply.page_reply.head ++ .{ListOf(activity_reply.RowJson)} ++ activity_reply.page_reply.tail, activity_reply.page_reply.unchanged }),
     },
     .{
-        .path = "/v1/activity-content",
         .kind = .activity_content,
         .summary = "The content of one activity row.",
         .variants = &.{variant(protocol.activity_content_request.head ++ .{Optional(protocol.activity_content_request.field)} ++ protocol.activity_content_request.tail, .{})},
         .reply = .bytes,
     },
     .{
-        .path = "/v1/skill-suggestions",
         .kind = .skill_suggestions,
         .summary = "Bounded skill metadata from a Session catalog or prospective Workspace discovery.",
         .variants = &.{ variant(protocol.skill_suggestions_session_request, .{.{ 1, "\"k7m2qx\"" }}), variant(protocol.skill_suggestions_workspace_request, .{}) },
         .reply = jsonReply(.{protocol.skill_suggestions_reply.head ++ .{BoundedListOf(protocol.skill_suggestions_reply.entry, 24, false)} ++ .{protocol.skill_suggestions_reply.tail}}),
     },
     .{
-        .path = "/v1/model-list",
         .kind = .model_list,
         .summary = "List discovered models or resolve a single connection and model without discovery.",
         .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_snapshot_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}), variant(protocol.model_resolve_request, .{}) },
         .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry) } ++ protocol.model_list_reply.tail, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
     },
     .{
-        .path = protocol.mcp_manage.path,
         .kind = .mcp_manage,
         .summary = "Manage the Host's MCP servers. Add and update take a full server configuration. Reload without a name refreshes all servers.",
         .variants = &.{variant(protocol.mcp_manage.head ++ .{ McpCommand, "}" }, .{})},
         .reply = .{ .json = mcpManagementSchema },
     },
     .{
-        .path = "/v1/control/tools-reload",
         .kind = .tools_reload,
         .summary = "Asks the Host to list one MCP server, or every configured server, again. Each reply names the generation asked; tools-status reports when it has landed.",
         .variants = &.{ variant(protocol.tools_reload_request.all, .{}), variant(protocol.tools_reload_request.named, .{}) },
         .reply = jsonReply(.{protocol.tools_reload_reply.head ++ .{ListOf(protocol.tools_reload_reply.entry)} ++ .{protocol.tools_reload_reply.tail}}),
     },
     .{
-        .path = "/v1/tools-status",
         .kind = .tools_status,
         .summary = "Each configured MCP server's list state, last outcome, finished generation and tool count.",
         .variants = &.{variant(protocol.tools_status_request, .{})},
@@ -1348,7 +1318,7 @@ pub const Document = struct {
                 }),
                 .responses = Value{ .object = responses },
             });
-            try paths.put(d.arena, route.path, try d.object(.{ .post = operation }));
+            try paths.put(d.arena, route.kind.httpPath(), try d.object(.{ .post = operation }));
         }
         try d.schemas.put(d.arena, "ErrorReply", try d.shapeSchema(protocol.error_reply));
         try d.settingsSchemas();
@@ -2094,7 +2064,7 @@ test "Connection schema accepts what the connection parser accepts and refuses e
 }
 
 fn report(route: *const Route, index: usize, bytes: []const u8, err: anyerror) anyerror {
-    std.debug.print("{s} variant {d} refused with {s}: {s}\n", .{ route.path, index, @errorName(err), bytes });
+    std.debug.print("{s} variant {d} refused with {s}: {s}\n", .{ route.kind.httpPath(), index, @errorName(err), bytes });
     return err;
 }
 
