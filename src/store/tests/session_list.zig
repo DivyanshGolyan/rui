@@ -1994,7 +1994,7 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                 .queued, .finished_then_queued, .stopped_then_queued => .pending,
                 .live => .working,
                 .awaiting => .approval,
-                .running => .bash,
+                .running => .tool,
                 .live_stopping => .stopping,
                 .stopping_with_child => .working,
                 .finished => .finished,
