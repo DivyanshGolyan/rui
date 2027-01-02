@@ -610,7 +610,7 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
     }
 }
 
-test "TUI profile observes direct and pumped writes without a hang observer" {
+test "TUI profile attributes only frame output to input and skills on direct and pumped writes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -618,9 +618,13 @@ test "TUI profile observes direct and pumped writes without a hang observer" {
     defer file.close(t.io);
     var output: Output = .{};
     var tty = vaxis.TerminalOutput.init(file, t.io, &output.buffer);
-    output.attach(t.io, &tty);
     var environment: std.process.Environ.Map = .init(t.allocator);
     defer environment.deinit();
+    const writer = tty.writer();
+    var vx = try vaxis.init(t.io, t.allocator, &environment, .{});
+    defer vx.deinit(t.allocator, writer);
+    output.attach(t.io, &tty);
+    try vx.resize(t.allocator, writer, .{ .cols = 4, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
     stall.start(&environment);
     defer stall.stop();
     timing.testStart();
@@ -631,10 +635,22 @@ test "TUI profile observes direct and pumped writes without a hang observer" {
         if (pump) try output.start();
         defer output.stop();
         frames.routed(timing.begin(), true);
+        frames.skills(timing.begin());
         frames.drew(timing.begin());
-        try tty.writer().writeAll("redraw");
-        try tty.writer().flush();
+        vx.refresh = true;
+        try vx.render(writer);
         output.stop();
         try t.expectEqual(count, timing.testCount(.input_to_write));
+        try t.expectEqual(count, timing.testCount(.skills_to_write));
+
+        if (pump) try output.start();
+        frames.routed(timing.begin(), true);
+        frames.skills(timing.begin());
+        frames.drew(timing.begin());
+        try vx.render(writer);
+        try vx.clearProgramStatus(writer, null);
+        output.stop();
+        try t.expectEqual(count, timing.testCount(.input_to_write));
+        try t.expectEqual(count, timing.testCount(.skills_to_write));
     }
 }
