@@ -98,7 +98,7 @@ pub const rules = std.enums.EnumArray(Kind, Rule).init(.{
     .pending = .{ .colour = .quiet },
     .working = .{ .colour = .ink, .spins = true, .held = "working" },
     .retrying = .{ .colour = .ink, .says = true, .held = "retrying" },
-    .bash = .{ .colour = .ink, .says = true, .spins = true, .held = "working" },
+    .tool = .{ .colour = .ink, .says = true, .spins = true, .held = "working" },
     .approval = .{ .colour = .attention },
     .stopping = .{ .colour = .ink, .says = true, .held = "stopping" },
     .finished = .{ .colour = .mark, .word = "finished" },
@@ -4513,8 +4513,8 @@ fn workChanged(old: session_work.Work, work: session_work.Work) bool {
         !std.meta.eql(old.first_action, work.first_action) or !std.meta.eql(old.actions, work.actions)) return true;
     return switch (old.state) {
         .retrying => |value| value.due_at_ms != work.state.retrying.due_at_ms or value.attempt != work.state.retrying.attempt or !value.cause.eql(work.state.retrying.cause.slice()),
-        .bash => |value| changed: {
-            const other = work.state.bash;
+        .tool => |value| changed: {
+            const other = work.state.tool;
             const description_changed = if (value.description) |description|
                 if (other.description) |text| !description.eql(text.slice()) else true
             else
@@ -6800,7 +6800,7 @@ fn session(ref: *const [6]u8, state: WorkState, options: TestSession) Listed {
         .turn = options.turn,
         .first_action = options.first_action,
         .actions = .{ .stop = switch (std.meta.activeTag(state)) {
-            .pending, .working, .retrying, .bash, .approval => true,
+            .pending, .working, .retrying, .tool, .approval => true,
             else => false,
         }, .decide = if (standing == .needs_you) options.first_action orelse 1 else null },
         .first = options.first,
@@ -6811,7 +6811,7 @@ fn session(ref: *const [6]u8, state: WorkState, options: TestSession) Listed {
 fn fixtureWork(value: session_work.Work) session_work.Work {
     var work = value;
     work.actions.stop = switch (std.meta.activeTag(work.state)) {
-        .pending, .working, .retrying, .bash, .approval => true,
+        .pending, .working, .retrying, .tool, .approval => true,
         else => false,
     };
     work.actions.decide = if (session_work.standing(work.state, false) == .needs_you) work.first_action orelse 1 else null;
@@ -7074,7 +7074,7 @@ const mixed = [_]Listed{
     session("k7m2qx", .{ .working = ago(40) }, .{ .label = "Fix the flaky resize test", .yours = true }),
     session("h8q2mz", .{ .finished = ago(12 * 60) }, .{ .yours = true }),
     session("r4t9vw", .{ .approval = ago(3 * 60) }, .{ .label = "Review PR 412", .yours = true }),
-    session("a1b2c3", .{ .bash = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 0 } }, .{ .label = "Find why store tests fail" }),
+    session("a1b2c3", .{ .tool = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 0 } }, .{ .label = "Find why store tests fail" }),
     session("b2c3d4", .{ .working = ago(2 * 60) }, .{ .label = "Profile the curl send queue" }),
     session("c3d4e5", .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 12) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .{ .label = "Audit permission paths" }),
     session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Trace Host shutdown order" }),
@@ -7098,7 +7098,7 @@ const kind_cases = [_]struct { state: WorkState, unicode: []const u8, ascii: []c
     .{ .state = .{ .pending = ago(5) }, .unicode = " ◌ Write the notes                                                          now", .ascii = " : Write the notes                                                          now", .colour = .quiet, .stoppable = true },
     .{ .state = .{ .working = ago(40) }, .unicode = " ◜ Write the notes", .ascii = " * Write the notes                                                      working", .colour = .ink, .stoppable = true },
     .{ .state = .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = test_now_s * 1000 + 11_500, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .unicode = " ◝ Write the notes                                                     retrying", .ascii = " * Write the notes                                                     retrying", .colour = .attention, .stoppable = true },
-    .{ .state = .{ .bash = .{ .since = test_now_s - 75, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 0 } }, .unicode = " ◜ Write the notes", .ascii = " * Write the notes                                                      working", .colour = .ink, .stoppable = true },
+    .{ .state = .{ .tool = .{ .since = test_now_s - 75, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 0 } }, .unicode = " ◜ Write the notes", .ascii = " * Write the notes                                                      working", .colour = .ink, .stoppable = true },
     .{ .state = .{ .approval = ago(3 * 60) }, .unicode = " ● Write the notes                                                           3m", .ascii = " ? Write the notes                                                           3m", .colour = .attention, .stoppable = true },
     .{ .state = .{ .stopping = ago(8) }, .unicode = " ◝ Write the notes                                                     stopping", .ascii = " * Write the notes                                                     stopping", .colour = .quiet, .stoppable = false },
     .{ .state = .{ .finished = ago(12 * 60) }, .unicode = "   Write the notes                                                          12m", .ascii = "   Write the notes                                                          12m", .colour = .mark, .stoppable = false },
@@ -7993,7 +7993,7 @@ fn creatorClockCase() !void {
     var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B", .state_change_at = test_now_s - 30 });
     var state = try opened(&.{ a, b });
     defer testRelease(&state);
-    b.state = .{ .bash = .{ .since = test_now_s - 1, .call = 1, .description = null, .running = 1, .approvals = 0 } };
+    b.state = .{ .tool = .{ .since = test_now_s - 1, .call = 1, .description = null, .running = 1, .approvals = 0 } };
     _ = try refresh(&state, .changed, testToken(2), &.{b});
     try expectOrder(&state, &.{ "A", "B" });
 }
@@ -8073,8 +8073,8 @@ fn creatorRootOrderCase() !void {
 }
 
 fn creatorSenderOrderCase() !void {
-    const beside_bash: WorkState = .{ .bash = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 1 } };
-    const running_bash: WorkState = .{ .bash = .{ .since = test_now_s - 20, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the store tests"), .running = 1, .approvals = 0 } };
+    const beside_bash: WorkState = .{ .tool = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 1 } };
+    const running_bash: WorkState = .{ .tool = .{ .since = test_now_s - 20, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the store tests"), .running = 1, .approvals = 0 } };
     var state = try opened(&.{
         session("y0urs1", .{ .working = ago(40) }, .{ .label = "Mine, thinking", .yours = true }),
         session("y0urs2", .{ .approval = ago(9) }, .{ .label = "Mine, asking", .yours = true }),
@@ -8108,7 +8108,7 @@ fn creatorQueuedOrderCase() !void {
 }
 
 test "the summary counts row marks: needs you, working, queued and failed" {
-    const beside_bash: WorkState = .{ .bash = .{ .since = test_now_s - 60, .call = 0, .description = null, .running = 1, .approvals = 2 } };
+    const beside_bash: WorkState = .{ .tool = .{ .since = test_now_s - 60, .call = 0, .description = null, .running = 1, .approvals = 2 } };
     const due: WorkState = .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = test_now_s * 1000 - 2_000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_429"), .attempt = 2 } };
     const later: WorkState = .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 18) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_429"), .attempt = 2 } };
     var state = try opened(&.{
@@ -8224,7 +8224,7 @@ test "the band names the provider of the newest sign-in or key failure" {
 
 const spinning = [_]Listed{
     session("y0urs1", .{ .working = ago(40) }, .{ .label = "Mine, thinking", .yours = true }),
-    session("y0urs2", .{ .bash = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 0 } }, .{ .label = "Mine, running", .yours = true }),
+    session("y0urs2", .{ .tool = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 0 } }, .{ .label = "Mine, running", .yours = true }),
     session("y0urs3", .{ .approval = ago(2) }, .{ .label = "Mine, asking", .yours = true }),
     session("y0urs4", .{ .pending = ago(3) }, .{ .label = "Mine, queued", .yours = true }),
     session("y0urs5", .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 60) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .{ .label = "Mine, retrying", .yours = true }),
@@ -8253,14 +8253,14 @@ test "OVM-5 a working row spins while live, and every other active row holds its
         try testWalkTo(&state, stale);
         const kind = classOf(&state, &state.rows.items[0]).kind;
         const held_word: ?[]const u8 = switch (kind) {
-            .working, .bash => "working",
+            .working, .tool => "working",
             .retrying => "retrying",
             .stopping => "stopping",
             else => null,
         };
         const live = !stale and caps.unicode and caps.depth != .none;
         const want: Activity = if (held_word) |word| blk: {
-            if (live and (kind == .working or kind == .bash)) break :blk .spin;
+            if (live and (kind == .working or kind == .tool)) break :blk .spin;
             break :blk .{ .held = word };
         } else .none;
         const got = rowActivity(&state, 0, caps);
@@ -8390,7 +8390,7 @@ fn stopCase1() !void {
 
 const read_order_states = [_]WorkState{
     .{ .idle = ago(10) },                                                                                                                                                              .{ .pending = ago(10) },                                                                                  .{ .working = ago(10) },
-    .{ .retrying = .{ .since = test_now_s - 10, .due_at_ms = (test_now_s + 60) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_429"), .attempt = 1 } }, .{ .bash = .{ .since = test_now_s - 10, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .{ .approval = ago(10) },
+    .{ .retrying = .{ .since = test_now_s - 10, .due_at_ms = (test_now_s + 60) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_429"), .attempt = 1 } }, .{ .tool = .{ .since = test_now_s - 10, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .{ .approval = ago(10) },
     .{ .stopping = ago(10) },                                                                                                                                                          .{ .finished = ago(10) },                                                                                 .{ .failed = .{ .since = test_now_s - 10, .code = bounded(session_work.max_code_bytes, "malformed_provider_output"), .resets_at = null } },
     .{ .stopped = .{ .since = test_now_s - 10, .cause = .stop } },
 };
@@ -12137,7 +12137,7 @@ test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
 
 test "a saved MCP running line fits overview rows without narrowing its saved bound" {
     const description = "a" ++ comptime repeated("é", 99) ++ "z";
-    const running: WorkState = .{ .bash = .{
+    const running: WorkState = .{ .tool = .{
         .since = test_now_s - 75,
         .call = 0,
         .description = bounded(session_work.max_description_bytes, description),
@@ -12153,7 +12153,7 @@ test "a saved MCP running line fits overview rows without narrowing its saved bo
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| try std.testing.expect(session_line.cells(line, .unicode) <= width);
     }
-    try std.testing.expectEqualStrings(description, state.rows.items[0].state.bash.description.?.slice());
+    try std.testing.expectEqualStrings(description, state.rows.items[0].state.tool.description.?.slice());
 }
 
 fn projectionCase0() !void {
@@ -12195,7 +12195,7 @@ fn projectionCase0() !void {
     try std.testing.expectEqual(expected.len, state.order.items.len);
     for (expected, state.order.items) |ref, at| try std.testing.expectEqualStrings(ref, &state.rows.items[at].reference);
     var waiting = rows[8];
-    waiting.state.bash.approvals = 1;
+    waiting.state.tool.approvals = 1;
     waiting.actions.decide = 1;
     _ = try refresh(&state, .changed, testToken(2), &.{waiting});
     try std.testing.expectEqualStrings("newend", &state.rows.items[state.order.items[0]].reference);
@@ -12271,7 +12271,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         .{ kind_cases[7].state, false },
         .{ kind_cases[8].state, true },
         .{ kind_cases[9].state, false },
-        .{ WorkState{ .bash = .{ .since = test_now_s, .call = 0, .description = null, .running = 1, .approvals = 1 } }, true },
+        .{ WorkState{ .tool = .{ .since = test_now_s, .call = 0, .description = null, .running = 1, .approvals = 1 } }, true },
     };
     comptime std.debug.assert(cases.len == std.enums.values(Kind).len + 1);
     inline for (cases) |case| for (std.enums.values(Stop)) |stop| for ([_]bool{ false, true }) |wrote| for ([_]bool{ false, true }) |selected| for ([_]u16{ 46, 140 }) |width| for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
@@ -12280,7 +12280,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         var state = try opened(&.{listed});
         defer testRelease(&state);
         const stoppable_kind = switch (std.meta.activeTag(case[0])) {
-            .pending, .working, .retrying, .bash, .approval => true,
+            .pending, .working, .retrying, .tool, .approval => true,
             else => false,
         };
         if (stop != .none) {
@@ -13507,7 +13507,7 @@ test "session list state ages are compact stable against redraw and reset on sta
 test "approval rows require no command reads across waiting Action and conversation changes" {
     const states = [_]WorkState{
         .{ .approval = ago(10) },
-        .{ .bash = .{ .since = test_now_s - 10, .call = 0, .description = null, .running = 1, .approvals = 1 } },
+        .{ .tool = .{ .since = test_now_s - 10, .call = 0, .description = null, .running = 1, .approvals = 1 } },
     };
     for (states) |work| for ([_]?Reference{ null, "asking".*, "other1".* }) |open| {
         var state = try testState();
@@ -13569,7 +13569,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const later: WorkState = .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 18) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_429"), .attempt = 2 } };
-        const beside_bash: WorkState = .{ .bash = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 1 } };
+        const beside_bash: WorkState = .{ .tool = .{ .since = test_now_s - 60, .call = 0, .description = bounded(session_work.max_description_bytes, "Run the logic tests"), .running = 1, .approvals = 1 } };
         const started = First{ .position = 1, .admission = 4, .sender = "a5k1ng".*, .content = test_first };
         var state = try opened(&.{
             session("a5k1ng", .{ .approval = ago(120) }, .{ .label = "Fix flaky store test" }),
@@ -13698,9 +13698,9 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         const mark = if (unicode_marks) expected_marks[kind] else expected_ascii[kind];
         const prefix = try std.fmt.allocPrint(arena.allocator(), " {s} Domain row", .{mark});
         try std.testing.expectEqualStrings(prefix, text[0..prefix.len]);
-        const is_spinning = unicode_marks and (work == .working or work == .bash);
+        const is_spinning = unicode_marks and (work == .working or work == .tool);
         const held: ?[]const u8 = switch (work) {
-            .working, .bash => "working",
+            .working, .tool => "working",
             .retrying => "retrying",
             .stopping => "stopping",
             else => null,
@@ -14544,9 +14544,9 @@ const LinesDomainBase = struct {
         return .{
             .{ .listed = session("f00000", .{ .approval = ago(1) }, .{ .label = "Approval", .yours = true }) },
             .{ .listed = session("f00001", .{ .working = ago(2) }, .{ .label = "My work", .yours = true }) },
-            .{ .listed = session("f00002", .{ .bash = .{ .since = test_now_s - 3, .call = 0, .description = bounded(session_work.max_description_bytes, "Build"), .running = 1, .approvals = 0 } }, .{ .label = "My Bash", .yours = true }) },
+            .{ .listed = session("f00002", .{ .tool = .{ .since = test_now_s - 3, .call = 0, .description = bounded(session_work.max_description_bytes, "Build"), .running = 1, .approvals = 0 } }, .{ .label = "My Bash", .yours = true }) },
             .{ .listed = session("f00003", .{ .working = ago(4) }, .{ .label = "Other work" }) },
-            .{ .listed = session("f00004", .{ .bash = .{ .since = test_now_s - 5, .call = 0, .description = bounded(session_work.max_description_bytes, "Build"), .running = 1, .approvals = 0 } }, .{ .label = "Other Bash" }) },
+            .{ .listed = session("f00004", .{ .tool = .{ .since = test_now_s - 5, .call = 0, .description = bounded(session_work.max_description_bytes, "Build"), .running = 1, .approvals = 0 } }, .{ .label = "Other Bash" }) },
             .{ .listed = session("f00005", .{ .retrying = .{ .since = test_now_s - 6, .due_at_ms = (test_now_s + 60) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .{ .label = "Retry", .yours = true }) },
             .{ .listed = session("f00006", .{ .stopping = ago(7) }, .{ .label = "Stopping", .yours = true }) },
             .{ .listed = session("f00007", .{ .idle = ago(8) }, .{ .label = "Idle", .yours = true }) },

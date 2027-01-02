@@ -629,7 +629,7 @@ test "a list row and an Activity page serve the oldest awaiting approval through
             {
                 var mixed = try testingListRow(&storage, &tmp, session.slice());
                 defer mixed.deinit();
-                try std.testing.expectEqualStrings("bash", mixed.get(&.{ "work", "state", "kind" }).string);
+                try std.testing.expectEqualStrings("tool", mixed.get(&.{ "work", "state", "kind" }).string);
                 try std.testing.expectEqual(@as(u64, 1), try mixed.number(&.{ "work", "state", "running" }));
                 try std.testing.expectEqual(@as(u64, 2), try mixed.number(&.{ "work", "state", "approvals" }));
             }
@@ -1994,7 +1994,7 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                 .queued, .finished_then_queued, .stopped_then_queued => .pending,
                 .live => .working,
                 .awaiting => .approval,
-                .running => .bash,
+                .running => .tool,
                 .live_stopping => .stopping,
                 .stopping_with_child => .working,
                 .finished => .finished,
@@ -2248,7 +2248,7 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             const state = work.get("state").?.object;
             const kind = state.get("kind").?.string;
             if (std.mem.eql(u8, kind, "approval")) return true;
-            return std.mem.eql(u8, kind, "bash") and !std.mem.eql(u8, state.get("approvals").?.string, "0");
+            return std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, state.get("approvals").?.string, "0");
         }
 
         fn running(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8, stop_queued: bool) !protocol.Bounded(protocol.max_session_bytes) {

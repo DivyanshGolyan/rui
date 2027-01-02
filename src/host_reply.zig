@@ -463,8 +463,8 @@ test "every command observation's widest value fits the bytes reserved for it" {
 
     var description: protocol.Bounded(protocol.max_tool_description_bytes) = .{};
     try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
-    var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
-    try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
+    var tool_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
+    try tool_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
     var message = command_reply.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
         .content = .{ .value = .{ .parts = .{
             .identity = .{ .length = max, .digest = @splat(0xff) },
@@ -472,7 +472,7 @@ test "every command observation's widest value fits the bytes reserved for it" {
         } } },
         .queue = .{ .admission_id = max, .state = .{ .processing = .{ .session = "abcdef".*, .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
-        .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
+        .work = .{ .state = .{ .tool = .{ .since = max, .call = max, .description = tool_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
     } } };
     try message.target.set(&escaped_session);
     message.kind.message.?.recovery.count = protocol.message_recovery_limit;
@@ -537,8 +537,8 @@ test "the widest activity page renders at exactly its bound" {
     try description.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
     var label: protocol.Bounded(protocol.max_label_bytes) = .{};
     try label.set(&@as([protocol.max_label_bytes]u8, @splat(1)));
-    var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
-    try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
+    var tool_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
+    try tool_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
     var line: protocol.ToolLine = .{ .link = .{ .at = 100, .peer = .{ .session = .{}, .label = .{} } } };
     try line.words.set(&@as([protocol.max_tool_description_bytes]u8, @splat(1)));
     try line.link.?.peer.session.set(&@as([protocol.max_session_bytes]u8, @splat(1)));
@@ -607,7 +607,7 @@ test "the widest activity page renders at exactly its bound" {
     var longest_state_bytes: usize = 0;
     for ([_]protocol.WorkState{
         .{ .retrying = .{ .since = max, .due_at_ms = max, .cause = code, .attempt = max } },
-        .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } },
+        .{ .tool = .{ .since = max, .call = max, .description = tool_description, .running = max, .approvals = max } },
         .{ .failed = .{ .since = max, .code = code, .resets_at = max } },
         .{ .stopped = .{ .since = max, .cause = Worst.tag(protocol.session_work.StopCause) } },
         .{ .approval = .{ .since = max } },

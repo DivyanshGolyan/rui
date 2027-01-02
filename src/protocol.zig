@@ -636,20 +636,20 @@ pub const WorkStateJson = struct {
     pub const plain_shape = .{ "{\"kind\":\"", Hole{ .tag = PlainKind }, "\",\"since\":\"", Hole.decimal, "\"}" };
     pub const compacting_shape = .{ "{\"kind\":\"working\",\"since\":\"", Hole.decimal, "\",\"compaction\":true}" };
     pub const retrying_shape = .{ "{\"kind\":\"retrying\",\"since\":\"", Hole.decimal, "\",\"due_at_ms\":\"", Hole.decimal, "\",\"cause\":", Hole{ .string = max_code_bytes }, ",\"attempt\":\"", Hole.decimal, "\"}" };
-    pub const older_bash_shape = .{ "{\"kind\":\"bash\",\"since\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
-    pub const bash_shape = .{ "{\"kind\":\"bash\",\"since\":\"", Hole.decimal, "\",\"call\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
+    pub const older_tool_shape = .{ "{\"kind\":\"tool\",\"since\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
+    pub const tool_shape = .{ "{\"kind\":\"tool\",\"since\":\"", Hole.decimal, "\",\"call\":\"", Hole.decimal, "\",\"description\":", Hole{ .optional_string = session_work.max_description_bytes }, ",\"running\":\"", Hole.decimal, "\",\"approvals\":\"", Hole.decimal, "\"}" };
     pub const failed_shape = .{ "{\"kind\":\"failed\",\"since\":\"", Hole.decimal, "\",\"code\":", Hole{ .string = max_code_bytes }, ",\"resets_at\":", Hole.optional_id, "}" };
     pub const stopped_shape = .{ "{\"kind\":\"stopped\",\"since\":\"", Hole.decimal, "\",\"cause\":\"", Hole{ .tag = session_work.StopCause }, "\"}" };
-    pub const openapi_shapes = .{ plain_shape, compacting_shape, retrying_shape, bash_shape, older_bash_shape, failed_shape, stopped_shape };
+    pub const openapi_shapes = .{ plain_shape, compacting_shape, retrying_shape, tool_shape, older_tool_shape, failed_shape, stopped_shape };
     pub const max_json_bytes = maxShapeBytes(openapi_shapes);
 
     pub fn writeJson(self: *const WorkStateJson, out: *std.Io.Writer) !void {
         switch (self.state) {
             .working => |value| if (value.compaction) try writeShape(out, compacting_shape, .{value.since}) else try writeShape(out, plain_shape, .{ PlainKind.working, value.since }),
             .retrying => |value| try writeShape(out, retrying_shape, .{ value.since, value.due_at_ms, value.cause.slice(), value.attempt }),
-            .bash => |value| {
+            .tool => |value| {
                 const description = if (value.description) |text| text.slice() else null;
-                if (value.call) |call| try writeShape(out, bash_shape, .{ value.since, call, description, value.running, value.approvals }) else try writeShape(out, older_bash_shape, .{ value.since, description, value.running, value.approvals });
+                if (value.call) |call| try writeShape(out, tool_shape, .{ value.since, call, description, value.running, value.approvals }) else try writeShape(out, older_tool_shape, .{ value.since, description, value.running, value.approvals });
             },
             .failed => |value| try writeShape(out, failed_shape, .{ value.since, value.code.slice(), value.resets_at }),
             .stopped => |value| try writeShape(out, stopped_shape, .{ value.since, value.cause }),

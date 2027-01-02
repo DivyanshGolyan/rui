@@ -46,6 +46,7 @@ class ClientLocalityTest(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(findings(source, "src/overview_view.zig"), [(1, CLASSIFIER)])
         for body in ('return kind === "working" || kind === "retrying";',
+                     'return kind === "tool";',
                      'switch (kind) { case "working": return true; default: return false; }'):
             with self.subTest(body=body):
                 self.assertEqual(findings('function modelCallCurrent(kind: string): boolean { ' + body + ' }',

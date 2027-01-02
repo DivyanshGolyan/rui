@@ -38,7 +38,7 @@ const looks = std.enums.EnumArray(session_work.Kind, ?Look).init(.{
     .pending = .{ .words = "Queued", .clock = .elapsed },
     .working = .{ .words = "Thinking", .clock = .elapsed },
     .retrying = .{ .tone = .attention, .words = "Provider error", .clock = .retry },
-    .bash = .{ .words = "Running a command", .clock = .elapsed },
+    .tool = .{ .words = "Running a tool", .clock = .elapsed },
     .approval = .{ .tone = .attention, .words = "Needs approval", .clock = .elapsed },
     .stopping = .{ .marked = false, .tone = .quiet, .words = "Stopping", .clock = .ongoing },
     .finished = null,
@@ -93,13 +93,13 @@ pub fn of(words: *[max_words_bytes]u8, state: *const WorkState, operation: ?u64,
         .tone = look.tone,
         .words = switch (state.*) {
             .working => |working| if (working.compaction) compacting else look.words,
-            .bash => |*bash| if (bash.description) |*text| escaped(words, text.slice()) else look.words,
+            .tool => |*tool| if (tool.description) |*text| escaped(words, text.slice()) else look.words,
             .retrying => |*retry| if (failure_class.rateLimited(retry.cause.slice())) rate_limited else look.words,
             else => look.words,
         },
         .clock = timing.clock,
         .next_ms = timing.next_ms,
-        .call = if (state.* == .bash and operation != null and state.bash.call != null) .{ .operation = operation.?, .ordinal = state.bash.call.? } else null,
+        .call = if (state.* == .tool and operation != null and state.tool.call != null) .{ .operation = operation.?, .ordinal = state.tool.call.? } else null,
     };
 }
 
@@ -210,8 +210,8 @@ test "SUI-48 work line presents every work state" {
         .{ .state = retry, .conversation = "◝ Rate limited · retry 2 in 18s", .row = "Rate limited · retry in 18s", .ascii = "Rate limited - retry in 18s", .tone = .attention },
         .{ .state = .{ .retrying = .{ .since = test_now_s, .due_at_ms = test_now_ms + 1, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_503"), .attempt = 1 } }, .conversation = "◝ Provider error · retry 1 in 1s", .row = "Provider error · retry in 1s", .ascii = "Provider error - retry in 1s", .tone = .attention },
         .{ .state = .{ .retrying = .{ .since = test_now_s, .due_at_ms = test_now_ms + 125_000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_http_503"), .attempt = 3 } }, .conversation = "◝ Provider error · retry 3 in 2m 5s", .row = "Provider error · retry in 2m 5s", .ascii = "Provider error - retry in 2m 5s", .tone = .attention },
-        .{ .state = .{ .bash = .{ .since = test_now_s - 42, .call = 1, .description = bounded(session_work.max_description_bytes, "Run zig build test-store"), .running = 1, .approvals = 0 } }, .conversation = "◝ Run zig build test-store · 42s", .row = "Run zig build test-store", .ascii = "Run zig build test-store" },
-        .{ .state = .{ .bash = .{ .since = test_now_s - 72, .call = 0, .description = null, .running = 2, .approvals = 1 } }, .conversation = "◝ Running a command · 1m 12s", .row = "Running a command", .ascii = "Running a command" },
+        .{ .state = .{ .tool = .{ .since = test_now_s - 42, .call = 1, .description = bounded(session_work.max_description_bytes, "Run zig build test-store"), .running = 1, .approvals = 0 } }, .conversation = "◝ Run zig build test-store · 42s", .row = "Run zig build test-store", .ascii = "Run zig build test-store" },
+        .{ .state = .{ .tool = .{ .since = test_now_s - 72, .call = 0, .description = null, .running = 2, .approvals = 1 } }, .conversation = "◝ Running a tool · 1m 12s", .row = "Running a tool", .ascii = "Running a tool" },
         .{ .state = .{ .approval = .{ .since = test_now_s - 3 * 3600 - 5 * 60 } }, .conversation = "● Needs approval · 3h 5m", .row = "Needs approval", .ascii = "Needs approval", .tone = .attention },
         .{ .state = .{ .stopping = .{ .since = test_now_s - 9 } }, .conversation = "Stopping…", .row = "Stopping…", .ascii = "Stopping...", .tone = .quiet },
         .{ .state = .{ .finished = .{ .since = 1 } }, .conversation = "", .row = "", .ascii = "" },
@@ -238,18 +238,18 @@ test "SUI-48 work line presents every work state" {
 }
 
 test "a description's controls read escaped on both screens, as its call row shows them" {
-    const state: WorkState = .{ .bash = .{ .since = test_now_s - 42, .call = 0, .description = bounded(session_work.max_description_bytes, "Run\t\x1b[2J\u{202e}tests"), .running = 1, .approvals = 0 } };
+    const state: WorkState = .{ .tool = .{ .since = test_now_s - 42, .call = 0, .description = bounded(session_work.max_description_bytes, "Run\t\x1b[2J\u{202e}tests"), .running = 1, .approvals = 0 } };
     try std.testing.expectEqualStrings("◝ Run\\t\\x1b[2J\\u202etests · 42s", try conversation(state, test_now_ms));
     try std.testing.expectEqualStrings("Run\\t\\x1b[2J\\u202etests", try row(state, test_now_ms, .unicode));
-    const widest: WorkState = .{ .bash = .{ .since = test_now_s, .call = 0, .description = bounded(session_work.max_description_bytes, &@as([session_work.max_description_bytes]u8, @splat(0x1b))), .running = 1, .approvals = 0 } };
+    const widest: WorkState = .{ .tool = .{ .since = test_now_s, .call = 0, .description = bounded(session_work.max_description_bytes, &@as([session_work.max_description_bytes]u8, @splat(0x1b))), .running = 1, .approvals = 0 } };
     try std.testing.expectEqual(max_words_bytes, of(&test_words, &widest, null, test_now_ms).?.words.len);
 }
 
-test "a running Bash line names its call only beside the Work's Operation and the call's ordinal" {
-    const bash: WorkState = .{ .bash = .{ .since = test_now_s, .call = 3, .description = null, .running = 2, .approvals = 0 } };
-    try std.testing.expectEqual(@as(?Call, .{ .operation = 19, .ordinal = 3 }), of(&test_words, &bash, 19, test_now_ms).?.call);
-    try std.testing.expectEqual(@as(?Call, null), of(&test_words, &bash, null, test_now_ms).?.call);
-    const older: WorkState = .{ .bash = .{ .since = test_now_s, .call = null, .description = null, .running = 2, .approvals = 0 } };
+test "a running tool line names its call only beside the Work's Operation and the call's ordinal" {
+    const tool: WorkState = .{ .tool = .{ .since = test_now_s, .call = 3, .description = null, .running = 2, .approvals = 0 } };
+    try std.testing.expectEqual(@as(?Call, .{ .operation = 19, .ordinal = 3 }), of(&test_words, &tool, 19, test_now_ms).?.call);
+    try std.testing.expectEqual(@as(?Call, null), of(&test_words, &tool, null, test_now_ms).?.call);
+    const older: WorkState = .{ .tool = .{ .since = test_now_s, .call = null, .description = null, .running = 2, .approvals = 0 } };
     try std.testing.expectEqual(@as(?Call, null), of(&test_words, &older, 19, test_now_ms).?.call);
     try std.testing.expectEqual(@as(?Call, null), of(&test_words, &.{ .working = .{ .since = test_now_s } }, 19, test_now_ms).?.call);
 }
@@ -267,7 +267,7 @@ test "work clock deadlines match the first change of the displayed duration" {
     for ([_]Case{
         .{ .at_ms = 8_901, .state = .{ .working = .{ .since = 1 } }, .next = 9_000 },
         .{ .at_ms = 8_901, .state = .{ .working = .{ .since = 10 } }, .next = 11_000 },
-        .{ .at_ms = 59_999, .state = .{ .bash = .{ .since = 0, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .next = 60_000 },
+        .{ .at_ms = 59_999, .state = .{ .tool = .{ .since = 0, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .next = 60_000 },
         .{ .at_ms = 61_000, .state = .{ .pending = .{ .since = 1 } }, .next = 62_000 },
         .{ .at_ms = 7_504_999, .state = .{ .approval = .{ .since = 3 } }, .next = 7_563_000 },
         .{ .at_ms = 86_405_000, .state = .{ .working = .{ .since = 2 } }, .next = 90_002_000 },
@@ -303,7 +303,7 @@ test "a fitted line never takes more than its width and keeps the clock while wo
     const descriptions = [_][]const u8{ "Run zig build test-store", &long, "a" };
     const clock = " · 42s";
     for (descriptions) |description| for ([_]Method{ .unicode, .wcwidth }) |method| for (0..240) |width| {
-        const state: WorkState = .{ .bash = .{ .since = test_now_s - 42, .call = 0, .description = bounded(session_work.max_description_bytes, description), .running = 1, .approvals = 0 } };
+        const state: WorkState = .{ .tool = .{ .since = test_now_s - 42, .call = 0, .description = bounded(session_work.max_description_bytes, description), .running = 1, .approvals = 0 } };
         var buffer: [max_clock_bytes]u8 = undefined;
         const fitted = fit(&buffer, of(&test_words, &state, null, test_now_ms).?, width, .unicode, method);
         const mark_cells: usize = 2;

@@ -159,8 +159,8 @@ const probes = [_]Probe{
     .{ .work = .{ .pending = .{ .since = 1 } }, .standing = .queued },
     .{ .work = .{ .working = .{ .since = 1 } }, .standing = .working },
     .{ .work = .{ .retrying = .{ .since = 1, .due_at_ms = 5_000, .cause = .{}, .attempt = 1 } }, .standing = .working },
-    .{ .work = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 0 } }, .standing = .working },
-    .{ .work = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 2 } }, .standing = .needs_you },
+    .{ .work = .{ .tool = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 0 } }, .standing = .working },
+    .{ .work = .{ .tool = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 2 } }, .standing = .needs_you },
     .{ .work = .{ .approval = .{ .since = 1 } }, .standing = .needs_you },
     .{ .work = .{ .stopping = .{ .since = 1 } }, .standing = .working },
     .{ .work = .{ .finished = .{ .since = 1 } }, .standing = .done },
@@ -258,7 +258,7 @@ test "SUI-170 provider trouble follows failures, answers since, sign-in and rese
     const transient = retryingWork("provider_temporary_error", (now_s + 5) * 1000);
     const answered_later: WorkState = .{ .finished = .{ .since = 200 } };
     const answered_before: WorkState = .{ .finished = .{ .since = 50 } };
-    const proposed: WorkState = .{ .bash = .{ .since = 150, .call = 0, .description = null, .running = 1, .approvals = 0 } };
+    const proposed: WorkState = .{ .tool = .{ .since = 150, .call = 0, .description = null, .running = 1, .approvals = 0 } };
     const thinking: WorkState = .{ .working = .{ .since = 300 } };
 
     const Case = struct { rows: []const Facts, viewer: Viewer = viewer, expected: ?Band };
@@ -323,7 +323,7 @@ test "SUI-170 provider trouble follows failures, answers since, sign-in and rese
             .pending => .{ .pending = .{ .since = since } },
             .working => .{ .working = .{ .since = since } },
             .retrying => retryingWork("provider_temporary_error", (now_s + 5) * 1000),
-            .bash => .{ .bash = .{ .since = since, .call = 0, .description = null, .running = 1, .approvals = 0 } },
+            .tool => .{ .tool = .{ .since = since, .call = 0, .description = null, .running = 1, .approvals = 0 } },
             .approval => .{ .approval = .{ .since = since } },
             .stopping => .{ .stopping = .{ .since = since } },
             .finished => .{ .finished = .{ .since = since } },

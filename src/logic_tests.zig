@@ -864,7 +864,7 @@ fn benchmarkRows(rows: []overview_view.Listed, now_s: u64, shift: u64) void {
             .pending => .{ .pending = .{ .since = since } },
             .working => .{ .working = .{ .since = since } },
             .retrying => .{ .retrying = .{ .since = since, .due_at_ms = (now_s + 30) * 1000, .cause = .{}, .attempt = 1 } },
-            .bash => .{ .bash = .{ .since = since, .call = 0, .description = null, .running = 1, .approvals = 0 } },
+            .tool => .{ .tool = .{ .since = since, .call = 0, .description = null, .running = 1, .approvals = 0 } },
             .approval => .{ .approval = .{ .since = since } },
             .stopping => .{ .stopping = .{ .since = since } },
             .finished => .{ .finished = .{ .since = since } },

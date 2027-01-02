@@ -5003,7 +5003,7 @@ test "Host recovery availability is independent of admission pause for the whole
         }
         frontend.chat.opening.on(.{ .landed = .opening });
         frontend.chat.pace.update(.hold);
-        frontend.chat.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
+        frontend.chat.live.work = .{ .state = .{ .tool = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
         frontend.chat.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
         try frontend.files.action.writePositionalAll(std.testing.io, "pending permission\n", 0);
         frontend.app_consent.apply(.{ .prepared = 0xa });
@@ -5022,7 +5022,7 @@ test "Host recovery availability is independent of admission pause for the whole
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(if (reachable) @as(?u64, 0xa) else null, frontend.app_consent.actionId());
         try std.testing.expectEqual(@as(u64, 1), frontend.chat.queue.queued.count);
-        try std.testing.expectEqual(@as(u64, 1), frontend.chat.live.work.state.bash.running);
+        try std.testing.expectEqual(@as(u64, 1), frontend.chat.live.work.state.tool.running);
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};

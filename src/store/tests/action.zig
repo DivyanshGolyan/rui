@@ -1931,7 +1931,7 @@ test "a background Action alone leaves its Session and attached parent settled, 
             _ = try NativePromotion.promoted(&storage, &tmp, child.slice());
             const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .multiple, .mcp_open = true }, 30_000, .{})).?.permit.binding;
             try store_testing.drainPeerMail(&storage);
-            try expectWork(&storage, &tmp, child.slice(), "bash", true);
+            try expectWork(&storage, &tmp, child.slice(), "tool", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try NativePromotion.finishModel(&storage, &tmp, continuation);

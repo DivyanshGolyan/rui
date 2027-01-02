@@ -2700,7 +2700,7 @@ test "queued admissions stay out of rows in every work state" {
         .{ .working = .{ .since = 1 } },
         .{ .working = .{ .since = 1, .compaction = true } },
         .{ .retrying = .{ .since = 1, .due_at_ms = 2000, .cause = code, .attempt = 1 } },
-        .{ .bash = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 0 } },
+        .{ .tool = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 0 } },
         .{ .approval = .{ .since = 1 } },
         .{ .stopping = .{ .since = 1 } },
         .{ .finished = .{ .since = 1 } },

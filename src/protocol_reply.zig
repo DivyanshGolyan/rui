@@ -2469,7 +2469,7 @@ pub const JsonWorkState = struct {
                 .cause = wire.cause.value.?.value,
                 .attempt = number(wire.attempt.value.?, false) catch return error.InvalidCharacter,
             } },
-            .bash => .{ .bash = .{
+            .tool => .{ .tool = .{
                 .since = since,
                 .call = if (wire.call.value) |text| number(text, true) catch return error.InvalidCharacter else null,
                 .description = if (wire.description.value.?) |text| text.value else null,
@@ -3198,9 +3198,9 @@ test "SUI-47 work state wire preserves owned facts" {
         .{ .working = .{ .since = 3 } },
         .{ .working = .{ .since = 3, .compaction = true } },
         .{ .retrying = .{ .since = 4, .due_at_ms = 4_500, .cause = cause, .attempt = 2 } },
-        .{ .bash = .{ .since = 5, .call = 0, .description = description, .running = 1, .approvals = 0 } },
-        .{ .bash = .{ .since = 5, .call = 3, .description = null, .running = 2, .approvals = 3 } },
-        .{ .bash = .{ .since = 5, .call = null, .description = description, .running = 1, .approvals = 0 } },
+        .{ .tool = .{ .since = 5, .call = 0, .description = description, .running = 1, .approvals = 0 } },
+        .{ .tool = .{ .since = 5, .call = 3, .description = null, .running = 2, .approvals = 3 } },
+        .{ .tool = .{ .since = 5, .call = null, .description = description, .running = 1, .approvals = 0 } },
         .{ .approval = .{ .since = 6 } },
         .{ .stopping = .{ .since = 7 } },
         .{ .finished = .{ .since = 8 } },
@@ -3231,12 +3231,12 @@ test "SUI-47 work state wire preserves owned facts" {
         }
     }
     for ([_][]const u8{
-        "{\"kind\":\"bash\",\"since\":\"5\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":\"3\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":\"3\",\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
     }, [_]?u64{ null, 3 }) |bytes, call| {
         const parsed = try std.json.parseFromSlice(JsonWorkState, std.testing.allocator, bytes, .{});
         defer parsed.deinit();
-        try std.testing.expectEqual(call, parsed.value.value.bash.call);
+        try std.testing.expectEqual(call, parsed.value.value.tool.call);
     }
     for ([_]bool{ false, true }) |compaction| {
         var bytes: [80]u8 = undefined;
@@ -3248,7 +3248,7 @@ test "SUI-47 work state wire preserves owned facts" {
     for ([_][]const u8{
         "{\"kind\":\"idle\",\"since\":\"1\",\"cause\":\"stop\"}",
         "{\"kind\":\"retrying\",\"since\":\"4\",\"due_at_ms\":\"4500\",\"cause\":\"c\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"running\":\"1\",\"approvals\":\"0\"}",
         "{\"kind\":\"working\",\"since\":\"3\",\"call\":\"0\"}",
         "{\"kind\":\"pending\",\"since\":\"3\",\"compaction\":true}",
         "{\"kind\":\"working\",\"since\":\"3\",\"compaction\":null}",
@@ -3257,9 +3257,9 @@ test "SUI-47 work state wire preserves owned facts" {
         "{\"kind\":\"pending\",\"since\":\"0\"}",
         "{\"kind\":\"pending\",\"since\":2}",
         "{\"kind\":\"later\",\"since\":\"2\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":\"0\",\"description\":\"\",\"running\":\"1\",\"approvals\":\"0\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":\"0\",\"description\":null,\"running\":\"0\",\"approvals\":\"0\"}",
-        "{\"kind\":\"bash\",\"since\":\"5\",\"call\":0,\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":\"0\",\"description\":\"\",\"running\":\"1\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":\"0\",\"description\":null,\"running\":\"0\",\"approvals\":\"0\"}",
+        "{\"kind\":\"tool\",\"since\":\"5\",\"call\":0,\"description\":null,\"running\":\"1\",\"approvals\":\"0\"}",
         "{\"kind\":\"failed\",\"since\":\"9\",\"code\":\"\",\"resets_at\":null}",
         "{\"kind\":\"failed\",\"since\":\"9\",\"code\":\"provider_http_401\",\"resets_at\":\"5\"}",
         "{\"kind\":\"stopped\",\"since\":\"10\",\"cause\":\"timeout\"}",
@@ -3652,7 +3652,7 @@ fn listValidationCase0() !void {
     const digest = @as([64]u8, @splat('a'));
     const facts = "\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"parent\":\"p33rs1\",\"creator\":\"cr3at0\",\"label\":\"Review \\u0050R\",\"created_at\":\"1792925000\",\"state_change_at\":\"1792925300\",\"subtree_state_change_at\":\"1792925400\",\"descendant_count\":\"2\",\"descendant_needs_you_count\":\"1\",\"revision\":\"3\",\"end\":\"9\"," ++
         "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":{\"session\":\"p33rs1\"},\"content\":{\"type\":\"text\",\"bytes\":\"5\",\"sha256\":\"" ++ digest ++ "\"}}," ++
-        "\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1792925300\",\"call\":\"0\",\"description\":\"Run the tests\",\"running\":\"1\",\"approvals\":\"0\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"},\"decide\":null,\"retry_offer\":null}}," ++
+        "\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1792925300\",\"call\":\"0\",\"description\":\"Run the tests\",\"running\":\"1\",\"approvals\":\"0\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"},\"decide\":null,\"retry_offer\":null}}," ++
         "\"peers\":{\"from_person_at\":\"1792925200\"}";
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2q\\u0078\",\"archive_seq\":null,\"workspace\":\"/w\\nµ\",\"connection\":\"codex\",\"model\":\"m\\\"\",\"tools\":[\"bash\"],\"permission_mode\":\"ask\"," ++
         facts ++ ",\"extra\":[null,{\"discard\":true}]}" ++ testing_list_facts ++ "null,\"extra\":1}";
@@ -3675,7 +3675,7 @@ fn listValidationCase0() !void {
     try std.testing.expectEqual(@as(u64, 9), row.end);
     try std.testing.expectEqualStrings("p33rs1", row.first_message.?.sender.?.session.slice());
     try std.testing.expectEqual(@as(u64, 1792925300), row.work.state.since());
-    try std.testing.expectEqualStrings("Run the tests", row.work.state.bash.description.?.slice());
+    try std.testing.expectEqualStrings("Run the tests", row.work.state.tool.description.?.slice());
     try std.testing.expectEqualDeep(@import("session_work.zig").Actions{ .stop = true, .interrupt = .{ .turn = 2, .operation = 6 } }, row.work.actions);
     try std.testing.expectEqual(@as(?u64, 1792925200), row.peers.from_person_at);
     var output: [2048]u8 = undefined;
@@ -4110,7 +4110,7 @@ fn listValidationCase2() !void {
     const call_text = @as([protocol.max_tool_description_bytes]u8, @splat(1));
     var description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
     try description.set(&call_text);
-    maximal.work = .{ .state = .{ .bash = .{ .since = largest, .call = largest, .description = description, .running = largest, .approvals = largest } }, .turn = largest, .operation = largest, .first_action = largest };
+    maximal.work = .{ .state = .{ .tool = .{ .since = largest, .call = largest, .description = description, .running = largest, .approvals = largest } }, .turn = largest, .operation = largest, .first_action = largest };
     maximal.peers = .{ .from_person_at = largest };
     for (0..8) |index| {
         if (index != 0) try writer.writeAll(",");
@@ -4136,7 +4136,7 @@ fn listValidationCase2() !void {
         try std.testing.expectEqualStrings(&model, row.model.slice());
         try std.testing.expect(std.mem.eql(u8, row.tools.names.slice(), "bash") and row.permission_mode == .bypass);
         try std.testing.expectEqualStrings(&text, row.label.?.slice());
-        try std.testing.expectEqualStrings(&call_text, row.work.state.bash.description.?.slice());
+        try std.testing.expectEqualStrings(&call_text, row.work.state.tool.description.?.slice());
     }
     try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, "/wrong", .{}));
     try std.testing.expectError(error.InvalidSessionPage, SessionListPage.read(io, file, length, null, .{ .before = 19 }));
@@ -4174,7 +4174,7 @@ test "ADM-27 keyed observation preserves input identity across states" {
     const address = try MessageAddress.init("/store", "k7m2qx", "k");
     inline for (.{
         .{ "queued", "", ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1762329000\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
-        .{ "processing", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
+        .{ "processing", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
         .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
         .{ "waiting_for_permission", "", ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
         .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
@@ -4481,7 +4481,7 @@ test "keyed observation rejects contradictory permission work variants" {
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = body }, "k"));
     }
     const body = testing_observation_prefix ++ testing_observation_message ++ ",\"state\":\"processing\"" ++ testing_observation_input ++ testing_observation_queue ++ testing_observation_binding ++
-        ",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"1\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}";
+        ",\"work\":{\"state\":{\"kind\":\"tool\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"1\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}";
     const observed = try CommandObservation.parse(.{ .status = 200, .body = body }, "k");
     try std.testing.expectEqual(.processing, observed.state.?);
     try std.testing.expectEqual(@as(?u64, 57), observed.work.?.first_action);
