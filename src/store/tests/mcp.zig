@@ -143,7 +143,7 @@ test "saved MCP call lines survive all work reads pending, running and completed
                 try reads(&storage, &tmp, session.slice(), "pending", text);
                 const action = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
                 const binding = (try storage.admitActionAttempt(action, 600_000, .{})).?.permit.binding;
-                try reads(&storage, &tmp, session.slice(), "bash", text);
+                try reads(&storage, &tmp, session.slice(), "tool", text);
                 _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
                 try reads(&storage, &tmp, session.slice(), "pending", text);
             }
@@ -162,10 +162,13 @@ test "saved MCP call lines survive all work reads pending, running and completed
             const observed = (try store_testing.observeCommandForTesting(storage, "mcp-work-message")).kind.message.?;
             const state = observed.work.?.state;
             try std.testing.expectEqualStrings(kind, @tagName(state));
-            if (state == .bash) {
-                try std.testing.expectEqualStrings(description, page.work.work.state.bash.description.?.slice());
+            if (state == .tool) {
+                try std.testing.expectEqual(@as(?u64, 0), state.tool.call);
+                try std.testing.expectEqual(@as(u64, 1), state.tool.running);
+                try std.testing.expectEqual(@as(u64, 0), state.tool.approvals);
+                try std.testing.expectEqualStrings(description, page.work.work.state.tool.description.?.slice());
                 try std.testing.expectEqualStrings(description, listed.get(&.{ "work", "state", "description" }).string);
-                try std.testing.expectEqualStrings(description, state.bash.description.?.slice());
+                try std.testing.expectEqualStrings(description, state.tool.description.?.slice());
             }
             try std.testing.expect(!storage.isFenced());
         }

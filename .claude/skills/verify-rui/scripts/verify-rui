@@ -3103,9 +3103,9 @@ def frame_command(result, description):
     return result
 
 
-def frame_bash_running(report):
+def frame_tool_running(report):
     state = report.get("work", {}).get("state", {})
-    return state.get("kind") == "bash" and int(state.get("running", "0")) > 0
+    return state.get("kind") == "tool" and int(state.get("running", "0")) > 0
 
 
 def frame_request(run, result, settle, sid):
@@ -3115,8 +3115,8 @@ def frame_request(run, result, settle, sid):
         return
     deadline = time.monotonic() + 40
     if settle == "stop":
-        message = wait_message(run, key, sid, deadline, until=frame_bash_running)
-        if not frame_bash_running(message):
+        message = wait_message(run, key, sid, deadline, until=frame_tool_running)
+        if not frame_tool_running(message):
             raise FrameFailure(f"request {key} settled before its Bash call could be stopped")
         frame_command(run.rui_cmd("session", "stop", "--store", run.store, "--session", sid,
                                   timeout=remaining(deadline)), "stop Session")
@@ -3230,7 +3230,7 @@ def seed_cast(run, entries, *, ordered=False):
                                                       "--session", sid, timeout=2, log=False), "inspect peer")
                     kind = json.loads(report.stdout)["work"]["state"]["kind"]
                     return kind in (("finished", "failed", "stopped") if settle == "answered"
-                                    else ("approval", "working", "bash"))
+                                    else ("approval", "working", "tool"))
                 wait_for(settled, f"peer {entry['label']} {settle}", timeout=40)
             else:
                 frame_request(run, result, settle, sid)

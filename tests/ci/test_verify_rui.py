@@ -4172,10 +4172,10 @@ while True:
         self.assertIsNotNone(failure(state, "Context         unknown of 244,800"))
         self.assertIsNotNone(failure(state, "Model           gpt-6.1-sol"))
 
-    def test_stop_waits_for_a_running_bash_not_an_approval(self):
-        running = self.helper["frame_bash_running"]
-        for kind, count, expected in (("bash", "0", False), ("bash", "1", True),
-                                      ("bash", "2", True), ("model", "1", False), ("finished", "0", False)):
+    def test_stop_waits_for_a_running_tool_not_an_approval(self):
+        running = self.helper["frame_tool_running"]
+        for kind, count, expected in (("tool", "0", False), ("tool", "1", True),
+                                      ("tool", "2", True), ("model", "1", False), ("finished", "0", False)):
             with self.subTest(kind=kind, running=count):
                 self.assertEqual(running({"work": {"state": {"kind": kind, "running": count}}}), expected)
         self.assertFalse(running({}))

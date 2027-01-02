@@ -18227,7 +18227,7 @@
             "type": "object",
             "properties": {
               "kind": {
-                "const": "bash"
+                "const": "tool"
               },
               "since": {
                 "$ref": "#/components/schemas/Decimal"
@@ -18268,7 +18268,7 @@
             "type": "object",
             "properties": {
               "kind": {
-                "const": "bash"
+                "const": "tool"
               },
               "since": {
                 "$ref": "#/components/schemas/Decimal"

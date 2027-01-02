@@ -2512,8 +2512,8 @@ test "work state schema and reader require exactly the fields of each variant" {
         \\  {"kind":"finished","since":"6"},
         \\  {"kind":"working","since":"7","compaction":true},
         \\  {"kind":"retrying","since":"8","due_at_ms":"9000","cause":"busy","attempt":"1"},
-        \\  {"kind":"bash","since":"9","description":null,"running":"1","approvals":"0"},
-        \\  {"kind":"bash","since":"9","call":"0","description":"Build","running":"2","approvals":"1"},
+        \\  {"kind":"tool","since":"9","description":null,"running":"1","approvals":"0"},
+        \\  {"kind":"tool","since":"9","call":"0","description":"Build","running":"2","approvals":"1"},
         \\  {"kind":"failed","since":"10","code":"busy","resets_at":null},
         \\  {"kind":"failed","since":"11","code":"provider_quota","resets_at":"12"},
         \\  {"kind":"stopped","since":"13","cause":"stop"}
@@ -2528,15 +2528,20 @@ test "work state schema and reader require exactly the fields of each variant" {
         try std.testing.expectEqualStrings(text, try std.json.Stringify.valueAlloc(allocator, read, .{}));
         for (state.object.keys(), state.object.values()) |name, value| try fields.put(allocator, name, value);
     }
-    for ([_][]const u8{ "retrying", "bash", "failed", "stopped" }) |kind| {
+    for ([_][]const u8{ "retrying", "tool", "failed", "stopped" }) |kind| {
         const bare = try document.object(.{ .kind = Value{ .string = kind }, .since = Value{ .string = "1" } });
         try rejectWorkState(&document, schema, bare);
     }
     for (states.array.items) |state| {
         const kind = state.object.get("kind").?.string;
+        if (std.mem.eql(u8, kind, "tool")) {
+            var previous: Value = .{ .object = try state.object.clone(allocator) };
+            try previous.object.put(allocator, "kind", .{ .string = "bash" });
+            try rejectWorkState(&document, schema, previous);
+        }
         for (fields.keys(), fields.values()) |name, value| {
             const optional = (std.mem.eql(u8, kind, "working") and std.mem.eql(u8, name, "compaction")) or
-                (std.mem.eql(u8, kind, "bash") and std.mem.eql(u8, name, "call"));
+                (std.mem.eql(u8, kind, "tool") and std.mem.eql(u8, name, "call"));
             var changed: Value = .{ .object = try state.object.clone(allocator) };
             if (!optional) {
                 if (!changed.object.orderedRemove(name)) try changed.object.put(allocator, name, value);

@@ -461,7 +461,7 @@ fn goodState(kind: session_work.Kind) session_work.WorkState {
     const code = Cause.from("e") catch unreachable;
     return switch (kind) {
         .retrying => .{ .retrying = .{ .since = 1, .due_at_ms = 1, .cause = code, .attempt = 1 } },
-        .bash => .{ .bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 } },
+        .tool => .{ .tool = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 } },
         .failed => .{ .failed = .{ .since = 1, .code = code, .resets_at = null } },
         .stopped => .{ .stopped = .{ .since = 1, .cause = .stop } },
         inline .idle, .pending, .working, .approval, .stopping, .finished => |tag| @unionInit(session_work.WorkState, @tagName(tag), .{ .since = 1 }),
@@ -477,16 +477,16 @@ fn mutatedState(random: std.Random) session_work.WorkState {
             2 => .{ .since = 1, .due_at_ms = 1, .cause = Cause.from("e") catch unreachable, .attempt = n },
             else => .{ .since = 1, .due_at_ms = 1, .cause = bounded(random, session_work.max_code_bytes), .attempt = 1 },
         } },
-        .bash => bash: {
-            var bash: session_work.WorkState.Bash = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 };
+        .tool => tool: {
+            var tool: session_work.WorkState.Tool = .{ .since = 1, .call = null, .description = null, .running = 1, .approvals = 0 };
             switch (random.uintLessThan(u8, 5)) {
-                0 => bash.since = n,
-                1 => bash.call = n,
-                2 => bash.description = bounded(random, session_work.max_description_bytes),
-                3 => bash.running = n,
-                else => bash.approvals = n,
+                0 => tool.since = n,
+                1 => tool.call = n,
+                2 => tool.description = bounded(random, session_work.max_description_bytes),
+                3 => tool.running = n,
+                else => tool.approvals = n,
             }
-            break :bash .{ .bash = bash };
+            break :tool .{ .tool = tool };
         },
         .failed => .{ .failed = .{ .since = n, .code = if (random.boolean()) bounded(random, session_work.max_code_bytes) else Cause.from("provider_temporary_http_429") catch unreachable, .resets_at = optionalNumber(random) } },
         .stopped => .{ .stopped = .{ .since = n, .cause = random.enumValue(session_work.StopCause) } },

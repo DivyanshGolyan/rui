@@ -2308,7 +2308,7 @@ def main(selected="all"):
         attention = fixture.wait_for(lambda: (value if (value := fixture.observe(store, sibling_key)).get("work", {}).get("first_action")
             == pending else None), "sibling attention while another Action runs")
         assert attention["state"] == "processing", attention
-        assert attention["work"]["state"]["kind"] == "bash" and attention["work"]["first_action"] == pending, attention
+        assert attention["work"]["state"]["kind"] == "tool" and attention["work"]["first_action"] == pending, attention
         assert attention["status"] == "accepted" and "result" not in attention, attention
         run(home, "action", "deny", "--store", store, "--session", sibling_session,
             "--action", pending)

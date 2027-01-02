@@ -867,7 +867,8 @@ test "Current, activity pages and Message progress report one work through an ap
             var bash = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, running, .{});
             defer bash.deinit();
             const state = bash.value.object.get("work").?.object.get("state").?.object;
-            try std.testing.expectEqualStrings("bash", state.get("kind").?.string);
+            try std.testing.expectEqualStrings("tool", state.get("kind").?.string);
+            try std.testing.expectEqualStrings("bash", bash.value.object.get("actions").?.object.get("unresolved").?.array.items[0].object.get("tool").?.string);
             try std.testing.expectEqualStrings("1", state.get("running").?.string);
             try std.testing.expectEqualStrings("1", state.get("approvals").?.string);
             rounds = storage.testing_content_work.rounds;
@@ -959,7 +960,7 @@ test "Current, activity pages and Message progress report one work in each state
             try allow.session.set(bash.slice());
             try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
             const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-            _ = try expectOneWork(&storage, &tmp, bash.slice(), "bash");
+            _ = try expectOneWork(&storage, &tmp, bash.slice(), "tool");
             try expectProgress(&storage, "one-work-bash-message", .in_flight);
             var stop = try completeSessionStop("one-work-stop", bash.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);

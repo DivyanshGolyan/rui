@@ -130,12 +130,12 @@ fn statusCase0() !void {
     try std.testing.expectEqual(Kind.finished, news(finished, .{ .state = .{ .finished = .{ .since = 11 } }, .turn = 2 }).?);
     try std.testing.expectEqual(Kind.finished, news(finished, .{ .state = .{ .finished = .{ .since = 10 } }, .turn = 2 }).?);
     try std.testing.expectEqual(Kind.failed, news(.{ .state = .{ .failed = .{ .since = 10, .code = .{}, .resets_at = null } }, .turn = 1 }, .{ .state = .{ .failed = .{ .since = 10, .code = .{}, .resets_at = null } }, .turn = 2 }).?);
-    try std.testing.expectEqual(Kind.approval, news(.{ .state = .{ .bash = .{ .since = 3, .call = 0, .description = null, .running = 1, .approvals = 0 } } }, .{ .state = .{ .approval = .{ .since = 4 } }, .first_action = 7 }).?);
+    try std.testing.expectEqual(Kind.approval, news(.{ .state = .{ .tool = .{ .since = 3, .call = 0, .description = null, .running = 1, .approvals = 0 } } }, .{ .state = .{ .approval = .{ .since = 4 } }, .first_action = 7 }).?);
     try std.testing.expectEqual(Kind.failed, news(finished, .{ .state = .{ .failed = .{ .since = 10, .code = .{}, .resets_at = null } }, .turn = 2 }).?);
     try std.testing.expectEqual(@as(?Kind, null), news(finished, .{ .state = .{ .stopped = .{ .since = 12, .cause = .stop } } }));
     try std.testing.expectEqual(@as(?Kind, null), news(.{ .state = .{ .approval = .{ .since = 3 } }, .first_action = 7 }, .{ .state = .{ .working = .{ .since = 4 } } }));
-    const beside: Work = .{ .state = .{ .bash = .{ .since = 5, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .first_action = 7 };
-    try std.testing.expectEqual(Kind.approval, news(.{ .state = .{ .bash = .{ .since = 5, .call = 0, .description = null, .running = 1, .approvals = 0 } } }, beside).?);
+    const beside: Work = .{ .state = .{ .tool = .{ .since = 5, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .first_action = 7 };
+    try std.testing.expectEqual(Kind.approval, news(.{ .state = .{ .tool = .{ .since = 5, .call = 0, .description = null, .running = 1, .approvals = 0 } } }, beside).?);
     try std.testing.expectEqual(@as(?Kind, null), news(beside, .{ .state = .{ .approval = .{ .since = 6 } }, .first_action = 7 }));
     try std.testing.expectEqual(@as(?Kind, null), news(.{ .state = .{ .approval = .{ .since = 6 } }, .first_action = 7 }, beside));
     try std.testing.expectEqual(Kind.approval, news(.{ .state = .{ .approval = .{ .since = 6 } }, .first_action = 7 }, .{ .state = .{ .approval = .{ .since = 6 } }, .first_action = 8 }).?);
@@ -165,7 +165,7 @@ fn statusCase2() !void {
             .pending => .{ .pending = .{ .since = 1 } },
             .working => .{ .working = .{ .since = 1 } },
             .retrying => .{ .retrying = .{ .since = 1, .due_at_ms = 2, .cause = .{}, .attempt = 1 } },
-            .bash => .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } },
+            .tool => .{ .tool = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } },
             .approval => .{ .approval = .{ .since = 1 } },
             .stopping => .{ .stopping = .{ .since = 1 } },
             .finished => .{ .finished = .{ .since = 1 } },
@@ -173,7 +173,7 @@ fn statusCase2() !void {
             .stopped => .{ .stopped = .{ .since = 1, .cause = .stop } },
         };
         const expected: ?Kind = switch (tag) {
-            .approval, .bash => .approval,
+            .approval, .tool => .approval,
             .failed => .failed,
             .finished => .finished,
             else => null,
@@ -184,13 +184,13 @@ fn statusCase2() !void {
         const status: Status = switch (tag) {
             .idle, .stopped => .idle,
             .pending, .working, .retrying, .stopping => .working,
-            .bash, .approval => .blocked,
+            .tool, .approval => .blocked,
             .finished => .done,
             .failed => .failed,
         };
         try std.testing.expectEqual(status, Status.of(seen));
     }
-    try std.testing.expectEqual(@as(?Kind, null), news(null, .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 0 } } }));
+    try std.testing.expectEqual(@as(?Kind, null), news(null, .{ .state = .{ .tool = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 0 } } }));
 }
 
 fn statusCase3() !void {
@@ -198,7 +198,7 @@ fn statusCase3() !void {
     const finished: Reading = .of(.{ .state = .{ .finished = .{ .since = 2 } }, .turn = 1 }, null);
     const failed: Reading = .of(.{ .state = .{ .failed = .{ .since = 2, .code = .{}, .resets_at = null } }, .turn = 1 }, null);
     const waiting: Reading = .of(.{ .state = .{ .approval = .{ .since = 2 } }, .turn = 1, .first_action = 4 }, null);
-    const beside: Reading = .of(.{ .state = .{ .bash = .{ .since = 2, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .first_action = 4 }, null);
+    const beside: Reading = .of(.{ .state = .{ .tool = .{ .since = 2, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .first_action = 4 }, null);
     const stopped: Reading = .of(.{ .state = .{ .stopped = .{ .since = 3, .cause = .stop } }, .turn = 1 }, null);
     const idle: Reading = .of(.{ .state = .{ .idle = .{ .since = 1 } } }, null);
     const next_turn: Reading = .of(.{ .state = .{ .finished = .{ .since = 2 } }, .turn = 2 }, null);

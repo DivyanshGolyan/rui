@@ -37,7 +37,7 @@ ALLOWED = {
     ("src/status_page.zig", "imports product_defaults.zig"): "#1621",
 }
 
-WORK_KINDS = frozenset("idle pending working retrying bash approval stopping finished failed stopped".split())
+WORK_KINDS = frozenset("idle pending working retrying tool approval stopping finished failed stopped".split())
 CLASSIFIERS = frozenset(("orderClass", "needsDecision", "Status.of", "Attention.of", "stoppable"))
 DEFAULT_FIELDS = frozenset(("tools", "loadedTools", "loaded_tools", "permissionMode", "permission_mode",
                             "effort", "reasoningEffort", "reasoning_effort"))

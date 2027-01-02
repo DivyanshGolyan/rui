@@ -4102,7 +4102,7 @@ export interface components {
             attempt: components["schemas"]["Decimal"];
         } | {
             /** @constant */
-            kind: "bash";
+            kind: "tool";
             since: components["schemas"]["Decimal"];
             call: components["schemas"]["Decimal"];
             description: string | null;
@@ -4110,7 +4110,7 @@ export interface components {
             approvals: components["schemas"]["Decimal"];
         } | {
             /** @constant */
-            kind: "bash";
+            kind: "tool";
             since: components["schemas"]["Decimal"];
             description: string | null;
             running: components["schemas"]["Decimal"];

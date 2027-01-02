@@ -103,12 +103,14 @@ A call that names a linked Session uses that Session’s current label, or its r
 
 An indexed `EXISTS` gates the `recovery` read, so a Message without recovery pays nothing and history never grows it.
 The Host serves the work state and the actions, nothing else about the work.
-A reader outside Zig derives what the state asks of the person from `actions.decide`, `state.kind` and, for `bash`, `approvals`.
+A reader outside Zig derives what the state asks of the person from `actions.decide`, `state.kind` and, for `tool`, `approvals`.
+`tool` means one or more Actions are running, including Bash and MCP calls. It does not identify the tool.
+The oldest running Action supplies `since`, the optional `call` ordinal and the nullable `description`. Read the call itself for its tool name and arguments.
 `src/store/domain/session_obligation.zig` alone reconciles tree obligations, so no reader scans attached Sessions or re-derives publication eligibility.
-An `allow_once` decision and a Bash launch claim no position: a decision is ordered against a resolution by time, and `bash` dates from its earliest launch time.
+An `allow_once` decision and a Bash launch claim no position. A decision is ordered against a resolution by time.
 **`pending`** means eligible, not admitted; whether Active Capacity is why it waits is not a Store fact.
 A retry falling due changes the Host's work version without a Store commit: affected Sessions enter the change ring even when execution capacity is full, and a past-due retry reads as `pending`.
-While pending, a Message's `work.state` keeps the full value, and `first_action` may name an actionable sibling while Bash runs.
+While pending, a Message's `work.state` keeps the full value, and `first_action` may name an actionable sibling while a tool runs.
 The Message observation is Store-owned, not a global cross-owner snapshot.
 All waits observe work; they never start or resume it, and later activity cannot retarget one.
 Adapter Session waits select the active Turn, otherwise the oldest queued admission, and the terminal-only wait ignores `waiting_for_permission`.

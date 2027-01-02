@@ -16,7 +16,7 @@ pub const Kind = enum {
     pending,
     working,
     retrying,
-    bash,
+    tool,
     approval,
     stopping,
     finished,
@@ -27,7 +27,7 @@ pub const Kind = enum {
         return switch (self) {
             .idle => .waiting,
             .pending => .queued,
-            .working, .retrying, .bash, .stopping => .active,
+            .working, .retrying, .tool, .stopping => .active,
             .approval => .needs_you,
             .finished => .none,
             .failed => .failed,
@@ -38,7 +38,7 @@ pub const Kind = enum {
     pub fn answered(self: Kind) bool {
         return switch (self) {
             .idle, .pending, .working, .retrying, .stopping, .failed, .stopped => false,
-            .bash, .approval, .finished => true,
+            .tool, .approval, .finished => true,
         };
     }
 };
@@ -53,7 +53,7 @@ pub const WorkState = union(Kind) {
     pending: Since,
     working: Since,
     retrying: Retrying,
-    bash: Bash,
+    tool: Tool,
     approval: Since,
     stopping: Since,
     finished: Since,
@@ -62,7 +62,7 @@ pub const WorkState = union(Kind) {
 
     pub const Since = struct { since: u64, compaction: bool = false };
     pub const Retrying = struct { since: u64, due_at_ms: u64, cause: Bounded(max_code_bytes), attempt: u64 };
-    pub const Bash = struct { since: u64, call: ?u64, description: ?Bounded(max_description_bytes), running: u64, approvals: u64 };
+    pub const Tool = struct { since: u64, call: ?u64, description: ?Bounded(max_description_bytes), running: u64, approvals: u64 };
     pub const Failed = struct { since: u64, code: Bounded(max_code_bytes), resets_at: ?u64 };
     pub const Stopped = struct { since: u64, cause: StopCause };
 
@@ -71,7 +71,7 @@ pub const WorkState = union(Kind) {
     pub fn progress(self: WorkState) ?Progress {
         return switch (self) {
             .pending => .runnable,
-            .working, .retrying, .bash, .stopping => .in_flight,
+            .working, .retrying, .tool, .stopping => .in_flight,
             .approval => .waiting_for_permission,
             .idle, .finished, .failed, .stopped => null,
         };
@@ -92,8 +92,8 @@ pub const WorkState = union(Kind) {
         if (!validNumber(self.since())) return false;
         return switch (self) {
             .retrying => |held| validNumber(held.due_at_ms) and validCode(held.cause.slice()) and validNumber(held.attempt) and !retry_policy.isFinal(held.attempt),
-            .bash => |bash| validNumber(bash.running) and bash.approvals <= max_number and (bash.call orelse 0) <= max_number and
-                (if (bash.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
+            .tool => |tool| validNumber(tool.running) and tool.approvals <= max_number and (tool.call orelse 0) <= max_number and
+                (if (tool.description) |*text| tool_presentation.ToolPresentation.validDescription(text.slice()) else true),
             .failed => |failed| validCode(failed.code.slice()) and
                 (if (failed.resets_at) |at| validNumber(at) and transport_policy.Quota.ofFailureCode(failed.code.slice()) != null else true),
             .idle, .pending, .working, .approval, .stopping, .finished, .stopped => true,
@@ -241,7 +241,7 @@ pub fn standing(state: WorkState, decidable: bool) Standing {
     if (decidable) return .needs_you;
     return switch (state) {
         .approval => .needs_you,
-        .bash => |bash| if (bash.approvals != 0) .needs_you else .working,
+        .tool => |tool| if (tool.approvals != 0) .needs_you else .working,
         .working, .retrying, .stopping => .working,
         .pending => .queued,
         .failed => .failed,
@@ -306,7 +306,7 @@ fn baseState(inputs: Inputs) error{CorruptStore}!WorkState {
         .resolved => |resolved| state: {
             const resolution = resolved.resolution orelse return error.CorruptStore;
             if (resolution != .tool_proposals) break :state .{ .pending = .{ .since = resolved.at } };
-            if (actions.oldest_running) |running| break :state .{ .bash = .{
+            if (actions.oldest_running) |running| break :state .{ .tool = .{
                 .since = running.at,
                 .call = running.call,
                 .description = if (running.description) |text| try bounded(max_description_bytes, text) else null,
@@ -380,12 +380,12 @@ fn expectState(expected: WorkState, inputs: Inputs) !void {
             try std.testing.expectEqualStrings(retry.cause.slice(), actual.retrying.cause.slice());
             try std.testing.expectEqual(retry.attempt, actual.retrying.attempt);
         },
-        .bash => |bash| {
-            try std.testing.expectEqual(bash.call, actual.bash.call);
-            try std.testing.expectEqual(bash.running, actual.bash.running);
-            try std.testing.expectEqual(bash.approvals, actual.bash.approvals);
-            try std.testing.expectEqual(bash.description == null, actual.bash.description == null);
-            if (bash.description) |text| try std.testing.expectEqualStrings(text.slice(), actual.bash.description.?.slice());
+        .tool => |tool| {
+            try std.testing.expectEqual(tool.call, actual.tool.call);
+            try std.testing.expectEqual(tool.running, actual.tool.running);
+            try std.testing.expectEqual(tool.approvals, actual.tool.approvals);
+            try std.testing.expectEqual(tool.description == null, actual.tool.description == null);
+            if (tool.description) |text| try std.testing.expectEqualStrings(text.slice(), actual.tool.description.?.slice());
         },
         .failed => |failed| {
             try std.testing.expectEqualStrings(failed.code.slice(), actual.failed.code.slice());
@@ -449,7 +449,7 @@ test "SUI-46 active Turn work reflects its Operation and purpose" {
     try std.testing.expectEqual(@as(?u64, 19), work.operation);
 }
 
-test "a proposal group is Bash, approval or pending by its Actions" {
+test "a proposal group reports tool, approval or pending from its Actions" {
     const running: Inputs.Actions = .{
         .total = 4,
         .unresolved = 3,
@@ -459,7 +459,7 @@ test "a proposal group is Bash, approval or pending by its Actions" {
         .oldest_running = .{ .at = 350, .call = 2, .description = "Run the resize tests" },
         .latest_resolution_at = 360,
     };
-    try expectState(.{ .bash = .{ .since = 350, .call = 2, .description = fixed(max_description_bytes, "Run the resize tests"), .running = 2, .approvals = 1 } }, .{
+    try expectState(.{ .tool = .{ .since = 350, .call = 2, .description = fixed(max_description_bytes, "Run the resize tests"), .running = 2, .approvals = 1 } }, .{
         .now_ms = 0,
         .created_at = 1,
         .latest = activeTurn(proposals(340), running),
@@ -467,7 +467,7 @@ test "a proposal group is Bash, approval or pending by its Actions" {
     try std.testing.expectEqual(@as(?u64, 41), (try derive(.{ .now_ms = 0, .created_at = 1, .latest = activeTurn(proposals(340), running), .first_action = 41 })).first_action);
     var undescribed = running;
     undescribed.oldest_running.?.description = null;
-    try expectState(.{ .bash = .{ .since = 350, .call = 2, .description = null, .running = 2, .approvals = 1 } }, .{
+    try expectState(.{ .tool = .{ .since = 350, .call = 2, .description = null, .running = 2, .approvals = 1 } }, .{
         .now_ms = 0,
         .created_at = 1,
         .latest = activeTurn(proposals(340), undescribed),
@@ -612,7 +612,7 @@ test "progress follows the work table" {
         .pending = .runnable,
         .working = .in_flight,
         .retrying = .in_flight,
-        .bash = .in_flight,
+        .tool = .in_flight,
         .approval = .waiting_for_permission,
         .stopping = .in_flight,
         .finished = null,
@@ -622,14 +622,14 @@ test "progress follows the work table" {
     inline for (comptime std.enums.values(Kind)) |kind| {
         const state = @unionInit(WorkState, @tagName(kind), switch (kind) {
             .retrying => .{ .since = 1, .due_at_ms = 5_000, .cause = .{}, .attempt = 1 },
-            .bash => .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 0 },
+            .tool => .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 0 },
             .failed => .{ .since = 1, .code = .{}, .resets_at = null },
             .stopped => .{ .since = 1, .cause = .stop },
             else => .{ .since = 1 },
         });
         try std.testing.expectEqual(expected.get(kind), state.progress());
         try std.testing.expectEqual(switch (kind) {
-            .working, .retrying, .bash, .approval, .stopping => true,
+            .working, .retrying, .tool, .approval, .stopping => true,
             .idle, .pending, .finished, .failed, .stopped => false,
         }, state.holdsQueue());
         try std.testing.expectEqual(@as(u64, 1), state.since());
@@ -644,7 +644,7 @@ test "every work Kind has one sign and one answered meaning" {
         .pending = .queued,
         .working = .active,
         .retrying = .active,
-        .bash = .active,
+        .tool = .active,
         .approval = .needs_you,
         .stopping = .active,
         .finished = .none,
@@ -656,7 +656,7 @@ test "every work Kind has one sign and one answered meaning" {
         .pending = false,
         .working = false,
         .retrying = false,
-        .bash = true,
+        .tool = true,
         .approval = true,
         .stopping = false,
         .finished = true,
@@ -691,12 +691,12 @@ test "saved MCP call lines survive pending, running and completed Actions at eve
                 .created_at = 1,
                 .latest = activeTurn(proposals(340), running),
             });
-            try std.testing.expect(work.state == .bash);
-            try std.testing.expectEqualStrings(text, work.state.bash.description.?.slice());
-            try std.testing.expectEqual(@as(u64, 350), work.state.bash.since);
-            try std.testing.expectEqual(@as(?u64, 0), work.state.bash.call);
-            try std.testing.expectEqual(@as(u64, 1), work.state.bash.running);
-            try std.testing.expectEqual(@as(u64, 0), work.state.bash.approvals);
+            try std.testing.expect(work.state == .tool);
+            try std.testing.expectEqualStrings(text, work.state.tool.description.?.slice());
+            try std.testing.expectEqual(@as(u64, 350), work.state.tool.since);
+            try std.testing.expectEqual(@as(?u64, 0), work.state.tool.call);
+            try std.testing.expectEqual(@as(u64, 1), work.state.tool.running);
+            try std.testing.expectEqual(@as(u64, 0), work.state.tool.approvals);
             const completed: Inputs.Actions = .{ .total = 1, .latest_resolution_at = 360 };
             try expectState(.{ .pending = .{ .since = 360 } }, .{
                 .now_ms = 0,
@@ -737,8 +737,8 @@ test "SUI-182 attention and standing follow the work state and its served decisi
         .{ .state = .{ .pending = .{ .since = 1 } }, .attention_kind = null, .standing = .queued },
         .{ .state = .{ .working = .{ .since = 1 } }, .attention_kind = null, .standing = .working },
         .{ .state = .{ .retrying = .{ .since = 1, .due_at_ms = 9999, .cause = try bounded(max_code_bytes, "retry"), .attempt = 1 } }, .attention_kind = null, .standing = .working },
-        .{ .state = .{ .bash = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .attention_kind = null, .standing = .working },
-        .{ .state = .{ .bash = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 1 } }, .attention_kind = .approval, .standing = .needs_you },
+        .{ .state = .{ .tool = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .attention_kind = null, .standing = .working },
+        .{ .state = .{ .tool = .{ .since = 1, .call = 1, .description = null, .running = 1, .approvals = 1 } }, .attention_kind = .approval, .standing = .needs_you },
         .{ .state = .{ .approval = .{ .since = 1 } }, .attention_kind = .approval, .standing = .needs_you },
         .{ .state = .{ .stopping = .{ .since = 1 } }, .attention_kind = null, .standing = .working },
         .{ .state = .{ .finished = .{ .since = 1 } }, .attention_kind = .finished, .standing = .done },
