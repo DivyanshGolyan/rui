@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "start-busy",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "start-busy",
+        "size": "140x40",
+        "files": {
+          "png": "start-busy@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "eb7a82b4f83c43eda338bcc35a5eea1619003bd4",
+        "note": "03-overview-busy: one-line working Sessions",
+        "cells_sha256": "672a54e2cd97ebb640d6e07698d1e359b547a88b9cad815c09677c075e18dff7"
+      }
+    },
+    {
+      "name": "start-busy",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "start-busy",
+        "size": "46x30",
+        "files": {
+          "png": "start-busy@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "eb7a82b4f83c43eda338bcc35a5eea1619003bd4",
+        "note": "03-overview-busy: one-line working Sessions",
+        "cells_sha256": "43e9f8c14f1a4c1b16655ce461bcdda01b3f4a364a1c3290c0ee866beff05416"
+      }
+    },
+    {
+      "name": "tools-running",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tools-running",
+        "size": "140x40",
+        "files": {
+          "png": "tools-running@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "eb7a82b4f83c43eda338bcc35a5eea1619003bd4",
+        "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
+        "cells_sha256": "a2e748374cdb0c2b7d853357245e2eea0b4df206ae579b0312cbaf4d4fddae95"
+      }
+    },
+    {
+      "name": "tools-running",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tools-running",
+        "size": "46x30",
+        "files": {
+          "png": "tools-running@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "eb7a82b4f83c43eda338bcc35a5eea1619003bd4",
+        "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
+        "cells_sha256": "e5d7696eef33c3937b879a99e791de6a07fbf45c5e04a4c3bd3f947663add96a"
+      }
+    },
+    {
+      "name": "approval",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "140x40",
+        "files": {
+          "png": "approval@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "eb7a82b4f83c43eda338bcc35a5eea1619003bd4",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "46295c273db84e6e0e258978450f238f22e3ce10b0fcf617499f2689901b9cb8"
+      }
+    },
+    {
+      "name": "approval",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "approval",
+        "size": "46x30",
+        "files": {
+          "png": "approval@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "eb7a82b4f83c43eda338bcc35a5eea1619003bd4",
+        "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
+        "cells_sha256": "23d0d2828e2ca48a2898fbfc120e0545b2fc335eddc5f15692f2a390f65c01d6"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
