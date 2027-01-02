@@ -103,6 +103,8 @@ test "profile request names match the published HTTP operations and omit unknown
         try std.testing.expectEqualStrings(@tagName(route.kind), @tagName(requestKind(route.path).?));
     }
     try std.testing.expect(requestKind("/v1/unknown-operation") == null);
+    try std.testing.expect(requestKind("/v1/host-stop") == null);
+    try std.testing.expect(requestKind("/v1/control/inspect-session") == null);
 }
 
 pub const Attempt = struct {
