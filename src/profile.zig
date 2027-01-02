@@ -4,6 +4,7 @@ const memory = @import("profile_memory.zig");
 const schema = @import("profile_record.zig");
 const Record = schema.Record;
 pub const Phase = schema.Phase;
+pub const Request = schema.Request;
 const Io = std.Io;
 const Atomic = std.atomic.Value;
 const capacity = 4096;
@@ -59,7 +60,7 @@ pub fn end(started: u64, phase: Phase, attempt: u64) void {
 const Measurement = struct { phase: Phase, ns: u64 };
 
 pub fn span(start_ns: u64, phase: Phase, attempt: u64, ns: u64) void {
-    enqueue(start_ns, attempt, &.{.{ .phase = phase, .ns = ns }}, null);
+    enqueue(start_ns, attempt, null, &.{.{ .phase = phase, .ns = ns }}, null);
 }
 
 const CompletedAttempt = struct {
@@ -67,12 +68,13 @@ const CompletedAttempt = struct {
     elapsed: u64,
     id: u64,
     timing: ?@import("profile_header.zig").Timing,
+    request: ?Request = null,
     requested_sample: ?memory.HostSample = null,
 };
 
 pub fn recordAttempt(attempt: CompletedAttempt) void {
     const client: Measurement = .{ .phase = .client_attempt, .ns = attempt.elapsed };
-    enqueue(attempt.start, attempt.id, if (attempt.timing) |timing| &.{
+    enqueue(attempt.start, attempt.id, attempt.request, if (attempt.timing) |timing| &.{
         client,
         .{ .phase = .host_queue, .ns = timing.queue_ns },
         .{ .phase = .host_handler, .ns = timing.handler_ns },
@@ -95,11 +97,11 @@ test "profile attempt keeps supplied client spans and emits either Host measurem
         try std.testing.expectEqual(phase, record.phase);
         try std.testing.expectEqual(ns, record.duration_ns);
         try std.testing.expectEqual(@as(u64, if (index < 4) 12 else 13), record.attempt);
-        try std.testing.expectEqual(if (index == 0) started + 50 else if (index == 4) started else 0, record.start_ns);
+        try std.testing.expectEqual(if (index == 0) started + 50 else if (index == 4) started else 0, record.startNs());
     }
 }
 
-fn enqueue(started: u64, attempt: u64, measurements: []const Measurement, requested_sample: ?memory.HostSample) void {
+fn enqueue(started: u64, attempt: u64, request: ?Request, measurements: []const Measurement, requested_sample: ?memory.HostSample) void {
     if (started == 0 or !enabled()) return;
     const ms = Io.Clock.real.now(Io.Threaded.global_single_threaded.io()).toMilliseconds();
     const acquired = !busy.swap(true, .acquire);
@@ -115,13 +117,11 @@ fn enqueue(started: u64, attempt: u64, measurements: []const Measurement, reques
         if (pending.sample != null) _ = memory_losses.fetchAdd(1, .monotonic);
         pending.sample = .{ .client_index = pending.len, .host = host };
     }
+    const code = if (request) |kind| @backingInt(kind) else 0;
     for (measurements) |measurement| {
         pending.records[pending.len] = .{
             .unix_ms = ms,
-            .start_ns = switch (measurement.phase) {
-                .host_handler, .host_queue, .host_store, .host_unavailable => 0,
-                else => started,
-            },
+            .start_or_request = if (measurement.phase.host()) code else started,
             .duration_ns = measurement.ns,
             .attempt = attempt,
             .participant = participant,
@@ -272,8 +272,15 @@ pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
     defer allocator.free(snapshot.records);
     try std.json.Stringify.value(.{ .status = snapshot.status }, .{}, writer);
     try writer.writeByte('\n');
-    for (snapshot.records) |r| {
-        try writer.print("{{\"unix_ms\":{d},\"participant\":\"{x}\",\"phase\":\"{s}\",\"attempt\":\"{x}\",\"start_ns\":{d},\"duration_ns\":{d}}}\n", .{ r.unix_ms, r.participant, @tagName(r.phase), r.attempt, r.start_ns, r.duration_ns });
+    for (snapshot.records, 0..) |r, i| {
+        try writer.print("{{\"unix_ms\":{d},\"participant\":\"{x}\",\"phase\":\"{s}\",\"attempt\":\"{x}\",\"start_ns\":{d},\"duration_ns\":{d}", .{ r.unix_ms, r.participant, @tagName(r.phase), r.attempt, r.startNs(), r.duration_ns });
+        var request = r.request();
+        if (r.phase == .client_attempt and i + 1 < snapshot.records.len) {
+            const next = snapshot.records[i + 1];
+            if (next.participant == r.participant and next.attempt == r.attempt) request = next.request();
+        }
+        if (request) |kind| try writer.print(",\"request\":\"{s}\"", .{@tagName(kind)});
+        try writer.writeAll("}\n");
     }
 }
 
@@ -493,8 +500,8 @@ fn flushMemory(io: Io, path: []const u8, generation: u64, batch: *const Batch) !
     const sampled = if (batch.sample) |s| &batch.records[s.client_index] else null;
     var trigger = sampled orelse &batch.records[0];
     for (batch.records[0..batch.len]) |*r| {
-        if (r.start_ns == 0) continue;
-        if (trigger.start_ns == 0 or r.phase == .input_route or r.phase == .switch_published or r.phase == .switch_published_input_rejected) trigger = r;
+        if (r.startNs() == 0) continue;
+        if (trigger.startNs() == 0 or r.phase == .input_route or r.phase == .switch_published or r.phase == .switch_published_input_rejected) trigger = r;
     }
     var heap: memory.Heap = .{};
     const terminal = memory.Reading.capture(&heap);
@@ -502,7 +509,7 @@ fn flushMemory(io: Io, path: []const u8, generation: u64, batch: *const Batch) !
         .unix_ms = Io.Clock.real.now(io).toMilliseconds(),
         .participant = trigger.participant,
         .phase = trigger.phase,
-        .trigger_ns = trigger.start_ns,
+        .trigger_ns = trigger.startNs(),
         .events = batch.len,
         .terminal = terminal,
         .attempt = if (sampled) |r| r.attempt else 0,
@@ -764,6 +771,46 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
     try t.expectEqual(0, info.records);
 }
 
+test "profile read names known requests without exposing a Host timestamp or labeling SDK attempts" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &path_buf);
+    const generation = (try storage.testConfigure(t.io, path, .timings)).generation;
+    testStart();
+    defer testStop();
+    const started = begin();
+    recordAttempt(.{ .start = started, .elapsed = 50, .id = 1, .request = .inspect_session, .timing = .{ .queue_ns = 1, .handler_ns = 3, .store_ns = 2 } });
+    recordAttempt(.{ .start = started, .elapsed = 60, .id = 2, .timing = null });
+    recordAttempt(.{ .start = started, .elapsed = 70, .id = 3, .request = .activity_page, .timing = null });
+    var batch: Batch = .{};
+    try t.expectEqual(0, take(&batch));
+    try storage.append(t.io, path, generation, batch.records[0..batch.len], 0);
+    const Row = struct { start_ns: u64, request: ?[]const u8 = null };
+    for ([_]usize{ 8, 5, 1 }) |last| {
+        var output: Io.Writer.Allocating = .init(t.allocator);
+        defer output.deinit();
+        try writeRecent(t.io, home, t.allocator, last, &output.writer);
+        var lines = std.mem.tokenizeScalar(u8, output.written(), '\n');
+        _ = lines.next().?;
+        for (8 - last..8) |index| {
+            const row = try std.json.parseFromSlice(Row, t.allocator, lines.next().?, .{ .ignore_unknown_fields = true });
+            defer row.deinit();
+            try t.expectEqual(if (index == 0 or index == 4 or index == 6) started else 0, row.value.start_ns);
+            switch (index) {
+                0...3 => try t.expectEqualStrings("inspect_session", row.value.request.?),
+                4, 5 => try t.expect(row.value.request == null),
+                else => try t.expectEqualStrings("activity_page", row.value.request.?),
+            }
+        }
+        try t.expect(lines.next() == null);
+    }
+}
+
 test "profile modes reconcile an open client with CLI changes and retain both histories" {
     const t = std.testing;
     var changes: Changes = .{};
@@ -826,7 +873,7 @@ test "profile memory transitions keep queued and in-flight timings until Off" {
     var attempts: [2]Attempt = undefined;
     var cutoff: u64 = 0;
     for ([_]Mode{ .timings_memory, .timings }, &attempts) |mode, *attempt| {
-        attempt.* = Attempt.begin(t.io);
+        attempt.* = Attempt.begin(t.io, "/v1/activity-page");
         attempt.memory = requestMemory(attempt.start);
         try t.expectEqual(mode == .timings, attempt.memory);
         end(attempt.start, .paint, attempt.id);
@@ -838,7 +885,7 @@ test "profile memory transitions keep queued and in-flight timings until Off" {
     try t.expect(stopChecked());
     try t.expectEqual(cutoff, (try storage.memory(t.io, path, t.allocator, 0)).status.records);
     try start(t.io, home);
-    const prior = Attempt.begin(t.io);
+    const prior = Attempt.begin(t.io, "/v1/activity-page");
     try setMode(t.io, home, .off, &changes);
     try t.expectEqual(0, begin());
     try setMode(t.io, home, .timings, &changes);
@@ -854,7 +901,7 @@ test "profile memory transitions keep queued and in-flight timings until Off" {
         try t.expectEqual(phase, record.phase);
         try t.expectEqual(attempt.id, record.attempt);
         try t.expectEqual(history.records[0].participant, record.participant);
-        if (phase != .host_unavailable) try t.expectEqual(attempt.start, record.start_ns);
+        if (phase != .host_unavailable) try t.expectEqual(attempt.start, record.startNs());
     }
 }
 

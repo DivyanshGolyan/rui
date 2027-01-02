@@ -3727,9 +3727,9 @@ test "TUI profile departure settlement includes the held old reader and excludes
     try std.testing.expect(old.self.back(true) == .overview);
     const recorded = timing.testRecord(.departure_settle) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(0, recorded.attempt);
-    try std.testing.expect(recorded.start_ns >= old.self.reader.result.started);
-    try std.testing.expect(recorded.start_ns <= old.self.reader.result.finished);
-    const ended = recorded.start_ns + recorded.duration_ns;
+    try std.testing.expect(recorded.startNs() >= old.self.reader.result.started);
+    try std.testing.expect(recorded.startNs() <= old.self.reader.result.finished);
+    const ended = recorded.startNs() + recorded.duration_ns;
     try std.testing.expect(ended >= old.self.reader.result.finished);
 
     const reader = &next.self.reader;

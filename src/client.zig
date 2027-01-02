@@ -80,25 +80,49 @@ pub const ReadContext = struct {
 const recorder = @import("profile.zig");
 const profile_header = @import("profile_header.zig");
 
+const host_info_path = "/v1/host-info";
+
+fn requestKind(path: []const u8) ?recorder.Request {
+    const operations = comptime blk: {
+        const kinds = std.enums.values(recorder.Request);
+        var entries: [kinds.len]struct { []const u8, recorder.Request } = undefined;
+        for (kinds, &entries) |kind, *entry| {
+            const tag = @tagName(kind);
+            var name = tag[0..tag.len].*;
+            std.mem.replaceScalar(u8, &name, '_', '-');
+            const operation = name;
+            entry.* = .{ &operation, kind };
+        }
+        break :blk std.StaticStringMap(recorder.Request).initComptime(entries);
+    };
+    return operations.get(std.fs.path.basenamePosix(path));
+}
+
+test "profile request names match the published HTTP operations and omit unknown operations" {
+    inline for (@import("openapi.zig").routes) |route| {
+        try std.testing.expectEqualStrings(@tagName(route.kind), @tagName(requestKind(route.path).?));
+    }
+    try std.testing.expect(requestKind("/v1/unknown-operation") == null);
+}
+
 pub const Attempt = struct {
     start: u64,
     id: u64,
+    request: ?recorder.Request = null,
     timing: ?profile_header.Timing = null,
     memory: bool = false,
     sample: ?@import("profile_memory.zig").HostSample = null,
 
-    pub fn begin(io: std.Io) Attempt {
+    pub fn begin(io: std.Io, path: []const u8) Attempt {
         const start = recorder.begin();
-        var id: u64 = 0;
-        if (start != 0) {
-            io.random(std.mem.asBytes(&id));
-            if (id == 0) id = 1;
-        }
-        return .{ .start = start, .id = id };
+        if (start == 0) return .{ .start = 0, .id = 0 };
+        var id: u64 = undefined;
+        io.random(std.mem.asBytes(&id));
+        return .{ .start = start, .id = if (id == 0) 1 else id, .request = requestKind(path) };
     }
 
-    fn beginSampled(io: std.Io) Attempt {
-        var attempt = begin(io);
+    fn beginSampled(io: std.Io, path: []const u8) Attempt {
+        var attempt = begin(io, path);
         attempt.memory = recorder.requestMemory(attempt.start);
         return attempt;
     }
@@ -109,6 +133,7 @@ pub const Attempt = struct {
             .start = self.start,
             .elapsed = recorder.begin() -| self.start,
             .id = self.id,
+            .request = self.request,
             .timing = self.timing,
             .requested_sample = if (self.memory) self.sample orelse .{} else null,
         });
@@ -187,7 +212,7 @@ pub const Requests = struct {
     const HostInfoReply = union(enum) { current: protocol_reply.CommandReply, foreign: protocol.Bounded(8) };
 
     fn probeHost(requests: Requests, probe: HostProbe, buffer: *ReplyBuffer, comptime connect: anytype) !HostInfoReply {
-        var attempt = Attempt.begin(requests.io);
+        var attempt = Attempt.begin(requests.io, host_info_path);
         defer attempt.finish();
         const bound = requests.measured(&attempt);
         const fd = try connect(bound, probe.address, probe.until);
@@ -200,7 +225,7 @@ pub const Requests = struct {
         var body: protocol.FixedJsonBuffer(protocol.max_host_info_request_bytes) = .{};
         try body.appendShape(protocol.host_info_request, .{store});
         var header_buffer: [512]u8 = undefined;
-        const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .attempt = if (self.attempt) |a| a.id else 0, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
+        const header = try requestHead(&header_buffer, .{ .route = host_info_path, .attempt = if (self.attempt) |a| a.id else 0, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
         try writeAllRequest(self, fd, header, until);
         const envelope = try self.finishHostInfo(fd, body.slice(), until);
         if (!envelope.wire_matches and mode == .strict) return error.WrongWireVersion;
@@ -3398,7 +3423,7 @@ const Read = struct {
 };
 
 fn openRead(requests: Requests, paths: *const platform.Paths, comptime route: []const u8, body: []const u8, until: ?i128) !Read {
-    const attempt = Attempt.beginSampled(requests.io);
+    const attempt = Attempt.beginSampled(requests.io, route);
     errdefer attempt.finish();
     const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
     const fd = try connectRequest(requests, address, until);
@@ -3493,7 +3518,7 @@ fn sendSource(
     reply_buffer: anytype,
     until: ?i128,
 ) Stepped(SendError, protocol_reply.CommandReply) {
-    var attempt = Attempt.beginSampled(requests.io);
+    var attempt = Attempt.beginSampled(requests.io, route);
     defer attempt.finish();
     const address = std.Io.net.UnixAddress.init(paths.socket.slice()) catch |err| return .fail(.endpoint, err);
     const fd = connectRequest(requests, address, until) catch |err| return .fail(.connect, err);
@@ -4302,15 +4327,15 @@ const empty_test_response =
 
 test "profile records matched timings once and marks old or unmatched replies client-only" {
     const io = std.testing.io;
-    try std.testing.expectEqual(0, Attempt.begin(io).id);
+    try std.testing.expectEqual(0, Attempt.begin(io, "/v1/inspect-session").id);
     recorder.testStart();
     defer recorder.testStop();
-    const previous = Attempt.begin(io);
+    const previous = Attempt.begin(io, "/v1/inspect-session");
     for ([_]u64{ 0, previous.id, 1 }) |echo| {
         const sockets = try socketPair();
         defer closeTestDescriptor(sockets[0]);
         defer closeTestDescriptor(sockets[1]);
-        var attempt = Attempt.begin(io);
+        var attempt = Attempt.begin(io, "/v1/inspect-session");
         defer attempt.finish();
         try std.testing.expect(attempt.id != 0 and attempt.id != previous.id);
         var buffer: [512]u8 = undefined;
@@ -4324,6 +4349,9 @@ test "profile records matched timings once and marks old or unmatched replies cl
     try std.testing.expectEqual(1, recorder.testCount(.host_queue));
     try std.testing.expectEqual(1, recorder.testCount(.host_handler));
     try std.testing.expectEqual(1, recorder.testCount(.host_store));
+    for ([_]recorder.Phase{ .host_queue, .host_handler, .host_store, .host_unavailable }) |phase| {
+        try std.testing.expectEqual(recorder.Request.inspect_session, recorder.testRecord(phase).?.request().?);
+    }
 }
 
 test "profile Host probes bind one attempt before delayed connection, refusal or cancellation" {
@@ -4357,6 +4385,7 @@ test "profile Host probes bind one attempt before delayed connection, refusal or
     try t.expectError(error.Cancelled, (Requests{ .io = t.io, .cancellation = &token }).probeHost(probe, &buffer, connectRequest));
     try t.expectEqual(3, recorder.testCount(.client_attempt));
     try t.expectEqual(3, recorder.testCount(.host_unavailable));
+    try t.expectEqual(recorder.Request.host_info, recorder.testRecord(.host_unavailable).?.request().?);
 }
 
 test "upgrade Host observation encoder sends exactly the current read-only request" {
